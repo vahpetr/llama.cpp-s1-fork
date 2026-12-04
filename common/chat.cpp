@@ -341,7 +341,8 @@ struct common_chat_templates {
     std::unique_ptr<common_chat_template> template_tool_use;
 };
 
-common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::string & tool_choice) {
+common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(
+        const common_json & tool_choice, const std::vector<common_chat_tool> & tools) {
     if (tool_choice == "auto") {
         return COMMON_CHAT_TOOL_CHOICE_AUTO;
     }
@@ -351,7 +352,55 @@ common_chat_tool_choice common_chat_tool_choice_parse_oaicompat(const std::strin
     if (tool_choice == "required") {
         return COMMON_CHAT_TOOL_CHOICE_REQUIRED;
     }
-    throw std::invalid_argument("Invalid tool_choice: " + tool_choice);
+    // OpenAI named and allowed choices narrow the parser, while the prompt keeps all tool definitions.
+    if (!tool_choice.is_object()) {
+        throw std::invalid_argument("Invalid tool_choice: " + tool_choice.dump());
+    }
+    common_chat_tool_choice choice;
+    auto add_function = [&](const json & entry) {
+        if (!entry.is_object() || !entry.contains("type") || entry.at("type") != "function" ||
+                !entry.contains("function") || !entry.at("function").is_object()) {
+            throw std::invalid_argument("tool_choice entries must have type function and a function name");
+        }
+        const auto & function = entry.at("function");
+        if (!function.contains("name") || !function.at("name").is_string()) {
+            throw std::invalid_argument("tool_choice function name must be a string");
+        }
+        const auto name = function.at("name").get<std::string>();
+        if (name.empty() || std::count_if(tools.begin(), tools.end(), [&](const common_chat_tool & tool) {
+                return tool.name == name;
+            }) != 1) {
+            throw std::invalid_argument("tool_choice function name must match exactly one supplied tool: " + name);
+        }
+        choice.allowed.push_back(name);
+    };
+    const auto type = tool_choice.value("type", json());
+    if (type == "function") {
+        choice.mode = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        add_function(tool_choice);
+    } else if (type == "allowed_tools") {
+        if (!tool_choice.contains("allowed_tools") || !tool_choice.at("allowed_tools").is_object()) {
+            throw std::invalid_argument("tool_choice requires an allowed_tools object");
+        }
+        const auto & allowed = tool_choice.at("allowed_tools");
+        const auto mode = allowed.value("mode", json());
+        if ((mode != "required" && mode != "auto") || !allowed.contains("tools") || !allowed.at("tools").is_array()) {
+            throw std::invalid_argument("allowed_tools requires mode auto or required and a tools array");
+        }
+        choice.mode = mode == "required" ? COMMON_CHAT_TOOL_CHOICE_REQUIRED : COMMON_CHAT_TOOL_CHOICE_AUTO;
+        for (const auto & function : allowed.at("tools")) {
+            add_function(function);
+        }
+        if (choice.allowed.empty()) {
+            if (choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+                throw std::invalid_argument("Required allowed_tools must contain at least one function");
+            }
+            choice.mode = COMMON_CHAT_TOOL_CHOICE_NONE;
+        }
+    } else {
+        throw std::invalid_argument("Invalid tool_choice: " + tool_choice.dump());
+    }
+    return choice;
 }
 
 bool common_chat_templates_support_enable_thinking(const common_chat_templates * chat_templates) {
@@ -945,8 +994,9 @@ static std::string common_chat_template_direct_apply_impl(
         {"eos_token", tmpl.eos_token()},
         {"enable_thinking", inputs.enable_thinking},
     };
-    if (tools_override.has_value() || !inputs.tools.empty()) {
-        inp["tools"] = tools_override.has_value() ? *tools_override : inputs.tools;
+    const auto & prompt_tools = inputs.prompt_tools.is_null() ? inputs.tools : inputs.prompt_tools;
+    if (tools_override.has_value() || !prompt_tools.empty()) {
+        inp["tools"] = tools_override.has_value() ? *tools_override : prompt_tools;
     }
     if (inputs.extra_context.is_object()) {
         // TODO: do we need to merge, or replacing is fine?
@@ -1265,11 +1315,18 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto generation_prompt = p.literal(GEN_PREFIX);
 
+        const bool restricted_required = !inputs.tool_choice.allowed.empty() &&
+            inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED && inputs.continue_final_message == COMMON_CHAT_CONTINUATION_NONE;
         auto reasoning = p.eps();
         if (supports_reasoning && extract_reasoning) {
             reasoning = p.optional("<think>" + p.space() +
                                    p.reasoning(p.until_one_of({ "</think>", "<tool_call>" })) +
                                    (p.literal("</think>") | p.peek(p.literal("<tool_call>"))));
+        }
+
+        // The eager grammar also consumes the thinking tags prefilled by the template.
+        if (restricted_required && supports_reasoning && !extract_reasoning) {
+            reasoning = p.optional(p.content(p.literal("<think>") + p.until("</think>") + "</think>"));
         }
 
         // Response format parser
@@ -1336,6 +1393,9 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
             auto calls      = inputs.parallel_tool_calls ? tool_call_first + p.zero_or_more(tool_call) : tool_call_first;
             auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(calls, min_calls, 1));
 
+            if (restricted_required) {
+                return generation_prompt + (reasoning << tool_calls);
+            }
             return generation_prompt +
                    (reasoning << p.content(p.until_one_of(tool_call_starts)) << tool_calls);
         }
@@ -3641,6 +3701,17 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
                                                             const struct common_chat_templates_inputs & inputs) {
     autoparser::generation_params params;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
+    if (!inputs.tool_choice.allowed.empty()) {
+        params.prompt_tools = std::move(params.tools);
+        params.tools = json::array();
+        const auto & allowed = inputs.tool_choice.allowed;
+        for (const auto & tool : params.prompt_tools) {
+            const auto name = tool.at("function").at("name").get<std::string>();
+            if (std::find(allowed.begin(), allowed.end(), name) != allowed.end()) {
+                params.tools.push_back(tool);
+            }
+        }
+    }
     const auto & tmpl =
         params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
     const auto & src             = tmpl.source();

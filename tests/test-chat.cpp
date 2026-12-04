@@ -7235,7 +7235,7 @@ static void test_reasoning_budget_message_per_request() {
 }
 
 static void test_qwen4_server_request() {
-    server_chat_params opt;
+    server_chat_params opt{};
     opt.tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
     opt.use_jinja = true;
     opt.enable_thinking = true;
@@ -7274,6 +7274,78 @@ static void test_qwen4_server_request() {
         assert_equals(size_t(1), files.size());
         assert_equals(size_t(3), files.front().size());
         assert_equals(uint8_t(3), files.front()[2]);
+    }
+}
+
+static void test_qwen4_tool_choice() {
+    server_chat_params opt{};
+    opt.tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+    opt.use_jinja = true;
+    opt.enable_thinking = false;
+    auto function = [](const std::string & name) -> json {
+        return {{"type", "function"}, {"function", {{"name", name}}}};
+    };
+    json tools = json::array();
+    for (const std::string name : {"first_action", "second_action"}) {
+        json tool = function(name);
+        tool["function"]["parameters"] = {{"type", "object"}, {"properties", json::object()}};
+        tools.push_back(tool);
+    }
+    auto request = [&](const json & choice) {
+        json body = {{"messages", json::array({{{"role", "user"}, {"content", "Use a tool"}}})},
+                     {"tools", tools}, {"tool_choice", choice}, {"parallel_tool_calls", false}};
+        std::vector<raw_buffer> files;
+        return oaicompat_chat_params_parse(body, opt, files);
+    };
+
+    const auto named = request(function("second_action"));
+    const auto full_prompt = request("auto").at("prompt").get<std::string>();
+    assert_equals(full_prompt, named.at("prompt").get<std::string>());
+    assert_contains(full_prompt, "first_action");
+    assert_contains(full_prompt, "second_action");
+    auto check_rules = [](const json & params, bool first, bool second, bool lazy) {
+        const std::string grammar = params.at("grammar").get<std::string>();
+        assert_equals(first, grammar.find("first_action") != std::string::npos);
+        assert_equals(second, grammar.find("second_action") != std::string::npos);
+        assert_equals(lazy, params.at("grammar_lazy").get<bool>());
+    };
+    check_rules(named, false, true, false);
+    auto accepted = [](const json & params, const std::string & generated) {
+        auto grammar = build_grammar(params.at("grammar").get<std::string>());
+        return match_string_detailed(params.at("generation_prompt").get<std::string>() + generated, grammar.get()).success;
+    };
+    const std::string required_call = "<tool_call>\n<function=second_action>\n</function>\n</tool_call>";
+    const std::string other_call = "<tool_call>\n<function=first_action>\n</function>\n</tool_call>";
+    assert_equals(true, accepted(named, required_call));
+    assert_equals(false, accepted(named, other_call));
+    assert_equals(false, accepted(named, "Here is a tool: " + required_call));
+    for (auto format : {COMMON_REASONING_FORMAT_DEEPSEEK, COMMON_REASONING_FORMAT_NONE}) {
+        opt.reasoning_format = format;
+        opt.enable_thinking = true;
+        const auto thinking = request(function("second_action"));
+        assert_equals(true, accepted(thinking, "Need to look it up.</think>" + required_call));
+        assert_equals(false, accepted(thinking, "Need to look it up.</think>" + other_call));
+    }
+    opt.enable_thinking = false;
+
+    check_rules(request("auto"), true, true, true);
+    check_rules(request("required"), true, true, false);
+    assert_equals(false, request("none").contains("grammar"));
+
+    auto subset = [&](const char * mode, const json & functions) -> json {
+        return {{"type", "allowed_tools"}, {"allowed_tools", {{"mode", mode}, {"tools", functions}}}};
+    };
+    check_rules(request(subset("auto", json::array({function("first_action")}))), true, false, true);
+    check_rules(request(subset("required", json::array({function("second_action")}))), false, true, false);
+    assert_equals(false, request(subset("auto", json::array())).contains("grammar"));
+
+    for (const auto & invalid : {function("missing_name"), function(""), json::object(),
+                                 subset("required", json::array()), subset("bogus", json::array()),
+                                 subset("auto", json::array({function("missing_name")}))}) {
+        try {
+            request(invalid);
+            throw std::runtime_error("Invalid tool_choice accepted: " + invalid.dump());
+        } catch (const std::invalid_argument &) {}
     }
 }
 
@@ -7456,6 +7528,7 @@ int main(int argc, char ** argv) {
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_qwen4_server_request();
+        test_qwen4_tool_choice();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();
         test_template_output_peg_parsers(detailed_debug);

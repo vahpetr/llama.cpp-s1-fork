@@ -1415,6 +1415,8 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 
 `parse_tool_calls`: Whether to parse the generated tool call.
 
+`tool_choice` accepts `"auto"`, `"none"`, `"required"`, or a named function such as `{"type":"function","function":{"name":"get_weather"}}`. To restrict calls to a subset, use `{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"get_weather"}}]}}`. The subset mode can also be `"required"`. Each name must identify exactly one entry in `tools`.
+
 `parallel_tool_calls` : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).
 
 For multimodal input (typed content, `messages[i].content[j]`):
