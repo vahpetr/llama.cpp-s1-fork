@@ -234,7 +234,8 @@ static void init_env(mtp_env & env, gguf_context * meta, const env_cfg & cfg) {
     common_set_env("LLAMA_MTP_CATCHUP_ATTN", "");                 // empty = unset
     GGML_ASSERT(env.ctx_dft && "MTP context failed");
 
-    env.params.types                  = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    // The server's explicit --spec-type appends to the default NONE sentinel.
+    env.params.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
     env.params.draft.n_max            = 4;
     env.params.draft.n_min            = cfg.n_min;
     env.params.draft.p_min            = cfg.p_min;
@@ -1652,6 +1653,7 @@ int main(int argc, char ** argv) {
     gguf_context_ptr meta = make_meta(4096);
 
     if (argc >= 2 && strcmp(argv[1], "--device-rows") == 0) {
+        common_log_set_verbosity_thold(3);
         device_rows_case(meta.get());
         llama_backend_free();
         printf("test-mtp-catchup --device-rows: %s (%d checks)\n", n_fail ? "FAILED" : "OK", n_ok);

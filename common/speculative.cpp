@@ -1579,6 +1579,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // off since the up1 gate 2026-09-30: with it on, drafted census rows oracle_unresolved 10 -> 12 vs v35 (R46)
     bool carrier_zero = false;
     bool device_prefill = false;
+    bool reported_device_prefill = false;
 
     // [TAG_B68_DRAFT_KNOBS] all off by default (= v67). They only shorten a draft, never change a drafted token:
     //   H3 LLAMA_SPEC_DRAFT_STOP_EOG=1   the chain ends after a drafted end-of-generation token (the verifier never
@@ -1610,7 +1611,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
 
-    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq, bool sole_speculator)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
     {
@@ -1693,9 +1694,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         this->n_max = this->params.n_max;
 
         const char * device_rows = getenv("LLAMA_MTP_DEVICE_ROWS");
-        if (device_rows && strcmp(device_rows, "1") == 0 && n_seq == 1 &&
-            params.types.size() == 1 && this->n_max > 0 && !is_mem_shared && !chain_heads) {
-            device_prefill = llama_mtp_prefill_enable(ctx_tgt, ctx_dft);
+        if (device_rows && strcmp(device_rows, "1") == 0) {
+            device_prefill = n_seq == 1 && sole_speculator && this->n_max > 0 && !is_mem_shared && !chain_heads &&
+                    llama_mtp_prefill_enable(ctx_tgt, ctx_dft);
             SPC_WRN("Qwen MTP device prefill rows: %s\n", device_prefill ? "enabled" : "using host fallback");
         }
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
@@ -1955,6 +1956,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     verify_h[seq_id].data() + (size_t) (n_rows - 1) * n_embd, row_bytes);
         }
 
+        if (use_device && !reported_device_prefill) {
+            SPC_WRN("Qwen MTP device prefill consumed rows=%d pos=%d width=%d\n", n_tokens, (int) batch_in.pos[0], n_embd);
+            reported_device_prefill = true;
+        }
         return true;
     }
 
@@ -3148,7 +3153,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP: {
-                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq));
+                impls.push_back(std::make_unique<common_speculative_impl_draft_mtp>(config.params, n_seq, configs.size() == 1));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH: {
