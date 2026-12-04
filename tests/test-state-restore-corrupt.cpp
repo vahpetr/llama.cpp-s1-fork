@@ -33,8 +33,11 @@
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-memory-hybrid.h"
+#include "../src/llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -331,6 +334,30 @@ int main() {
 
     const auto P0 = tokens(40, 11);
     const auto P1 = tokens(60, 12);
+
+    // A free recurrent row can contain NaNs left by the previous sequence (#31913).
+    // Starting a new sequence must clear the row before the first convolution and GDN step.
+    {
+        auto poisoned = make_env();
+        auto clean = make_env();
+        auto * hybrid = dynamic_cast<llama_memory_hybrid *>(llama_get_memory(poisoned->ctx_tgt.get()));
+        GGML_ASSERT(hybrid);
+        auto * recurrent = hybrid->get_mem_recr();
+        size_t n_poisoned = 0;
+        for (const auto * layers : { &recurrent->r_l, &recurrent->s_l }) {
+            for (ggml_tensor * tensor : *layers) {
+                if (tensor) {
+                    ggml_backend_tensor_memset(tensor, 0xff, 0, ggml_nbytes(tensor));
+                    ++n_poisoned;
+                }
+            }
+        }
+        GGML_ASSERT(n_poisoned > 0);
+        const auto expected = feed(*clean, 0, { P0.front() }, 0);
+        const auto actual = feed(*poisoned, 0, { P0.front() }, 0);
+        check(std::all_of(actual.begin(), actual.end(), [](float x) { return std::isfinite(x); }) && eq(actual, expected),
+                "GDN: a fresh sequence starts with clean logits after poisoning the free recurrent rows");
+    }
 
     fixture fx;
     fx.e = make_env();
