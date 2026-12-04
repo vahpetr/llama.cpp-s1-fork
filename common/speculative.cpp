@@ -1578,6 +1578,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // starts (upstream #28333, opt-in); 0 / unset = the fork's old behaviour (the previous request's last row). Default
     // off since the up1 gate 2026-09-30: with it on, drafted census rows oracle_unresolved 10 -> 12 vs v35 (R46)
     bool carrier_zero = false;
+    bool device_prefill = false;
 
     // [TAG_B68_DRAFT_KNOBS] all off by default (= v67). They only shorten a draft, never change a drafted token:
     //   H3 LLAMA_SPEC_DRAFT_STOP_EOG=1   the chain ends after a drafted end-of-generation token (the verifier never
@@ -1691,6 +1692,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         this->n_max = this->params.n_max;
 
+        const char * device_rows = getenv("LLAMA_MTP_DEVICE_ROWS");
+        if (device_rows && strcmp(device_rows, "1") == 0 && n_seq == 1 &&
+            params.types.size() == 1 && this->n_max > 0 && !is_mem_shared && !chain_heads) {
+            device_prefill = llama_mtp_prefill_enable(ctx_tgt, ctx_dft);
+            SPC_WRN("Qwen MTP device prefill rows: %s\n", device_prefill ? "enabled" : "using host fallback");
+        }
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
         {
@@ -1725,6 +1732,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        if (device_prefill) {
+            llama_mtp_prefill_disable(this->params.ctx_tgt, this->params.ctx_dft);
+        }
         if (contig_checks > 0) {
             print_contiguity();
         }
@@ -1841,6 +1851,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        const bool use_device = device_prefill && llama_mtp_prefill_available(ctx_tgt, batch_in);
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
             common_batch_clear(batch);
@@ -1854,7 +1865,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem
             // [TAG_MULTISLOT] asserted above ([mtp-contiguity]); the row at each run start is replaced by its carry below
-            {
+            if (!use_device) {
                 const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
                 std::memcpy(batch.embd + (size_t) 1 * n_embd, h_tgt, row_bytes * (n_tokens-1));
             }
@@ -1878,7 +1889,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
                 }
 
-                set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
+                if (!use_device) {
+                    set_h(i_batch_beg[seq_id], pending_h[seq_id].data());
+                }
             }
 
             auto * mem_dft = llama_get_memory(ctx_dft);
@@ -1896,7 +1909,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
-                const int32_t rc = llama_decode(ctx_dft, batch);
+                const int32_t rc = use_device ? llama_mtp_prefill_decode(ctx_dft, ctx_tgt, batch, pending_h[0].data())
+                                              : llama_decode(ctx_dft, batch);
                 if (rc != 0) {
                     SPC_ERR("llama_decode(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.pos[0]);
@@ -1920,6 +1934,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
             verify_h_rows[seq_id] = n_rows;
+            if (use_device) {
+                // Any accepted draft can pick one of rows 0..n_max. Save those plus the last carry,
+                // so subsequent target calls, cache clears and checkpoint restores cannot invalidate them.
+                const int32_t n_verify = n_max < n_rows ? n_max + 1 : n_rows;
+                verify_h[seq_id].resize((size_t) n_verify * n_embd);
+                llama_mtp_prefill_read(ctx_tgt, 0, n_verify, verify_h[seq_id].data());
+                llama_mtp_prefill_read(ctx_tgt, n_rows - 1, 1, pending_h[seq_id].data());
+                verify_h_rows[seq_id] = n_verify;
+                continue;
+            }
             verify_h[seq_id].resize((size_t) n_rows * n_embd);
 
             for (int32_t i = 0; i < n_rows; ++i) {

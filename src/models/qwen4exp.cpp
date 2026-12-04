@@ -1632,6 +1632,11 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     if (cparams.embeddings_nextn) {
         cb(res_hc, "h_nextn", -1);
         res->t_h_nextn = res_hc;
+        if (params.mtp_write) {
+            const int64_t width = hparams.n_embd_out();
+            auto * dst = ggml_view_2d(ctx0, params.mtp_write, width, n_tokens, params.mtp_write->nb[1], params.mtp_write->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, res_hc, width, n_tokens), dst));
+        }
 
         // deferred from the last layer: collapse to the output rows now that the export is taken
         if (!cparams.embeddings_nextn_masked && inp_out_ids) {
@@ -1758,9 +1763,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc_dim, n_tokens);
     ggml_set_input(inp->embd);
 
-    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc_dim, n_tokens);
-    ggml_set_input(inp->h);
-    ggml_set_name(inp->h, "mtp_h_input");
+    if (params.mtp_read) {
+        inp->h = ggml_view_2d(ctx0, params.mtp_read, hc_dim, n_tokens, params.mtp_read->nb[1],
+                params.mtp_read_offset * params.mtp_read->nb[1]);
+        ggml_set_name(inp->h, "mtp_h_device");
+    } else {
+        inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hc_dim, n_tokens);
+        ggml_set_input(inp->h);
+        ggml_set_name(inp->h, "mtp_h_input");
+    }
 
     ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
     ggml_tensor * tok_embd   = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);

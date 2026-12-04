@@ -89,6 +89,12 @@ struct llama_context {
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
 
+    bool enable_mtp_prefill(llama_context & draft);
+    void disable_mtp_prefill(llama_context & draft);
+    bool has_mtp_prefill(const llama_batch & batch) const;
+    int decode_mtp_prefill(llama_context & target, const llama_batch & batch, const float * carry);
+    void read_mtp_prefill(int32_t first, int32_t count, float * out);
+
     float * get_embeddings_layer_inp(uint32_t lid);
 
     llama_token * get_sampled_tokens() const;
@@ -316,6 +322,20 @@ private:
     // populated only when cparams.embeddings_nextn is enabled and the model graph
     // sets llm_graph_result::t_h_nextn
     buffer_view<float> embd_nextn = {nullptr, 0};
+    // Only the target owns the persistent row buffer. Its first row is the carried hidden state.
+    ggml_context_ptr mtp_rows_ctx;
+    ggml_backend_buffer_ptr mtp_rows_buf;
+    ggml_tensor * mtp_rows = nullptr;
+    int32_t mtp_rows_count = 0;
+    llama_pos mtp_first_pos = -1;
+    std::vector<llama_token> mtp_tokens;
+    bool mtp_enabled = false;
+    bool mtp_host_valid = false;
+    bool mtp_writing = false;
+    ggml_tensor * mtp_source = nullptr; // borrowed from the paired target while speculative MTP is enabled
+    bool mtp_reading = false;
+    llama_pos mtp_read_pos = -1;
+    int32_t mtp_read_offset = -1; // active only while building/executing a real draft ubatch
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
