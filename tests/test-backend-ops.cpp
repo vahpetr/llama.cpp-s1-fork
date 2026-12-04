@@ -14632,6 +14632,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Flipped coopmat1 prefill (#31323): dense Q8 cache, partial final Q tile,
+    // both accumulation modes. The backend harness compares with the reference CPU implementation.
+    for (ggml_prec prec : { GGML_PREC_DEFAULT, GGML_PREC_F32 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 512, 65, true, false, 0, 0,
+                                                        prec, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    }
+
     // Speculative-decode verify rounds at the Flash-Next attention shape (2 KV heads, GQA 12,
     // HSK = HSV = 256, q8_0 or f16 KV, long KV).  The upstream matrix only ever runs the GQA
     // decode path at nb == 1, so nothing covered a batch of drafted tokens; the Vulkan coopmat1

@@ -608,10 +608,11 @@ struct vk_fa_pipeline_state {
     ggml_type v_type;
     // [TAG_KQ_VIS] spec constant 16 (VisNSwa): the SWA window of a metadata-masked FA, 0 otherwise
     uint32_t vis_n_swa;
+    bool flip; // Separate SPIR-V module with subgroup ownership of Q rows (upstream #31323).
 
     bool operator<(const vk_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type, vis_n_swa) <
-               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type, b.vis_n_swa);
+        return std::tie(HSK, HSV, Br, Bc, D_split, row_split, shmem_staging, path, workgroup_size, subgroup_size, aligned, f32acc, flags, limit_occupancy_shmem, k_type, v_type, vis_n_swa, flip) <
+               std::tie(b.HSK, b.HSV, b.Br, b.Bc, b.D_split, b.row_split, b.shmem_staging, b.path, b.workgroup_size, b.subgroup_size, b.aligned, b.f32acc, b.flags, b.limit_occupancy_shmem, b.k_type, b.v_type, b.vis_n_swa, b.flip);
     }
 };
 
@@ -947,6 +948,7 @@ struct vk_device_struct {
     bool coopmat_support_16x16x16_f16acc {};
     bool coopmat_support_16x16x16_f32acc {};
     bool coopmat1_fa_support {};
+    bool fa_flip_kvsep = false;
     uint32_t coopmat_m;
     uint32_t coopmat_n;
     uint32_t coopmat_k;
@@ -2779,6 +2781,12 @@ static std::string vk_pipeline_stats_filter;
 // feature *on*, which is a foot-gun for a benchmark matrix that sets every knob to 0 or 1.
 // Only 0 and 1 are meaningful; any other integer reads as 1 and any non-numeric value as 0.
 // Note that every caller below caches the result, so changing the environment later has no effect.
+static bool ggml_vk_is_gfx1151(const vk_device& device) {
+    const char * name = device->properties.deviceName.data();
+    return device->vendor_id == VK_VENDOR_ID_AMD &&
+           (strstr(name, "STRIX_HALO") || strstr(name, "GFX1151") || strstr(name, "gfx1151"));
+}
+
 static bool ggml_vk_env_bool(const char * name, bool def) {
     const char * s = getenv(name);
     if (s == nullptr || *s == '\0') {
@@ -5396,7 +5404,7 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
 static vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, ggml_type k_type, ggml_type v_type,
                                                   bool gqa_tokens = false, uint32_t vis_flags = 0, uint32_t vis_n_swa = 0,
-                                                  bool indexed = false, bool dense_rows = false) {
+                                                  bool indexed = false, bool dense_rows = false, bool flip = false) {
     const bool old_amd_windows = device->vendor_id == VK_VENDOR_ID_AMD && device->driver_id == vk::DriverId::eAmdProprietary &&
                                  (device->architecture == AMD_GCN || device->architecture == AMD_RDNA1 || device->architecture == AMD_RDNA2);
 
@@ -5430,10 +5438,10 @@ static vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const
                      (indexed           ? 256 : 0) | // [TAG_QSA_INDEXED_FA] FLASH_ATTN_EXT src[5] kv ids
                      // [TAG_FA1] 16384 SFPV_ALIAS, 32768 V_CHUNK (coopmat1 layouts, bit-identical)
                      // dense_rows: the caller's "no kv ids, no GQA fold" (one query row per Q row of one head)
-                     (ggml_vk_fa_cm1_sfpv_alias(params, f32acc, k_type, dense_rows) ? 16384 : 0) |
+                     (!flip && ggml_vk_fa_cm1_sfpv_alias(params, f32acc, k_type, dense_rows) ? 16384 : 0) |
                      // V_CHUNK only on aligned pipelines: with Clamp every V tile is staged, and per-chunk barriers
                      // on every KV tile would cost more than the occupancy gives back
-                     (ggml_vk_fa_cm1_v_chunk(params, v_type, dense_rows && aligned) ? 32768 : 0) |
+                     (!flip && ggml_vk_fa_cm1_v_chunk(params, v_type, dense_rows && aligned) ? 32768 : 0) |
                      // [TAG_KQ_VIS] 512 VIS, 1024 causal, 2048 alibi, 4096/8192 swa type (flash_attn_vis.glsl)
                      vis_flags;
 
@@ -5446,7 +5454,7 @@ static vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const
                      << ", shmem_staging=" << params.shmem_staging << ", indexed=" << indexed << ")");
     }
 
-    return vk_fa_pipeline_state{hsk, hsv, params.block_rows, params.block_cols, params.d_split, params.row_split, params.shmem_staging, params.path, params.workgroup_size, subgroup_size, aligned, f32acc, flags, params.limit_occupancy_shmem, k_type, v_type, vis_n_swa};
+    return vk_fa_pipeline_state{hsk, hsv, params.block_rows, params.block_cols, params.d_split, params.row_split, params.shmem_staging, params.path, params.workgroup_size, subgroup_size, aligned, f32acc, flags, params.limit_occupancy_shmem, k_type, v_type, vis_n_swa, flip};
 }
 
 // Bytes per buffer block for the FaBlockBytesK/V spec constants. F32 is fed as
@@ -6446,6 +6454,10 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #else
                 continue;
 #endif
+            } else if (fa.first.flip) {
+                spv_data = f32acc ? flash_attn_f32_f16_flip_cm1_data : flash_attn_f32_f16_flip_f16acc_cm1_data;
+                spv_size = f32acc ? flash_attn_f32_f16_flip_cm1_len  : flash_attn_f32_f16_flip_f16acc_cm1_len;
+                name = "flash_attn_f32_f16_flip_cm1";
             } else {
                 if (f32acc) { spv_data = flash_attn_f32_f16_cm1_data;        spv_size = flash_attn_f32_f16_cm1_len; }
                 else        { spv_data = flash_attn_f32_f16_f16acc_cm1_data; spv_size = flash_attn_f32_f16_f16acc_cm1_len; }
@@ -9437,6 +9449,11 @@ static vk_device ggml_vk_get_device(size_t idx) {
             }
         }
 
+        // Opt in to the staged, separate-K/V variant of upstream #31323 on Strix Halo.
+        const char * force_fa_flip = getenv("GGML_VK_FORCE_FA_FLIP");
+        device->fa_flip_kvsep = force_fa_flip && strcmp(force_fa_flip, "kvsep") == 0 &&
+                                !getenv("GGML_VK_DISABLE_FA_FLIP") && device->uma && ggml_vk_is_gfx1151(device);
+
         // [TAG_QSA_TOPK_V2] which kernel runs the QSA selection (GGML_OP_QSA_TOP_K and the topk_qsa fusion).
         // GGML_VK_QSA_TOPK=v1 keeps topk_radix_select.comp (one workgroup per query row); v2 (the default) is
         // topk_radix_select_v2.comp (tiles x 256 invocations). Both give byte-identical ids and order. v2 needs
@@ -9535,10 +9552,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
             // default ON on gfx1151 (Strix Halo: RADV names it STRIX_HALO / GFX1151), OFF elsewhere; an explicit 0/1 always wins
             const char *   op_env = getenv("GGML_VK_QSA_TOPK_ONEPASS");
             const bool     op_env_set = op_env != nullptr && *op_env != '\0';
-            const std::string op_dev = device->properties.deviceName.data();
-            const bool     op_gfx1151 = device->vendor_id == VK_VENDOR_ID_AMD &&
-                                        (op_dev.find("STRIX_HALO") != std::string::npos || op_dev.find("GFX1151") != std::string::npos ||
-                                         op_dev.find("gfx1151") != std::string::npos);
+            const bool     op_gfx1151 = ggml_vk_is_gfx1151(device);
             const bool     op_req = ggml_vk_env_bool("GGML_VK_QSA_TOPK_ONEPASS", op_gfx1151);
             const uint32_t op_lds = VK_QSA_TOPK_ONEPASS_CAP * 4 + 2048;
             const bool     op_lds_ok = device->properties.limits.maxComputeSharedMemorySize >= op_lds;
@@ -15190,6 +15204,21 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         nbv3_eff = (uint32_t)((uint64_t)HSV * KV * nev2 * sizeof(ggml_fp16_t));
     }
 
+    // The staged, 16-byte K/V loads in the flipped kernel only see the dense,
+    // aligned f16 scratch from Q8_0. Indexed and folded attention keep their own kernels.
+    // For this fixed tile the worst case (wave32, f32 accumulation, VIS) fits in 32 KiB.
+    const bool flip = ctx->device->fa_flip_kvsep && tuning_params.path == FA_COOPMAT1 &&
+                      use_dequant_kv && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+                      ids == nullptr && gqa_ratio == 1 && !gqa_tokens && N >= 64 &&
+                      HSK == 256 && HSV == 256 && neq2 == 24 && nek2 == 2 && nev2 == 2 && neq3 == 1 &&
+                      (tuning_params.subgroup_size == 32 || tuning_params.subgroup_size == 64) &&
+                      ctx->device->properties.limits.maxComputeSharedMemorySize >= 32u * 1024u &&
+                      KV % 16 == 0 && (q_stride & 7) == 0;
+    if (flip) {
+        tuning_params.block_rows = 64;
+        tuning_params.block_cols = 16;
+    }
+
     const uint32_t alignment = tuning_params.block_cols;
     bool aligned = (KV % alignment) == 0 &&
                    // the "aligned" shader variant will forcibly align strides, for performance
@@ -15222,7 +15251,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    has_mask, use_mask_opt, logit_softcap != 0, k_type_eff, v_type_eff,
                                                                    gqa_tokens, vis_flags, (uint32_t) vis_n_swa, ids != nullptr,
-                                                                   /* [TAG_FA1] dense_rows */ ids == nullptr && !gqa_tokens && gqa_ratio == 1);
+                                                                   /* [TAG_FA1] dense_rows */ ids == nullptr && !gqa_tokens && gqa_ratio == 1, flip);
     GGML_ASSERT(!vis || fa_pipeline_state.path != FA_COOPMAT2);
 
     vk_pipeline pipeline = nullptr;
@@ -15513,6 +15542,19 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         }
     }
 
+    // Report command recording, after the attention (and any split reduction) dispatch.
+    // One notice per mask form also makes an indexed control observable without tracing every layer.
+    if (ctx->device->fa_flip_kvsep && (flip || ids != nullptr)) {
+        static std::atomic<bool> recorded[4]{};
+        const unsigned notice = (ids != nullptr ? 2u : 0u) + (vis ? 1u : 0u);
+        if (!recorded[notice].exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("ggml_vulkan: [fa-flip] %s N=%u KV=%u HSK=%u HSV=%u heads=%u/%u mask=%s "
+                          "stage=%s acc=%s Br=%u Bc=%u split=%u wave=%u\n",
+                          flip ? "dispatched" : "indexed fallback", N, KV, HSK, HSV, (uint32_t)neq2, (uint32_t)nek2,
+                          vis ? "vis" : mask ? "plane" : "none", use_dequant_kv ? "q8-to-f16" : "none",
+                          f32acc ? "f32" : "f16", Br, Bc, split_k, tuning_params.subgroup_size);
+        }
+    }
     if (use_dequant_kv) {
         ctx->prealloc_x_need_sync = true;
     }
