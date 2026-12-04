@@ -1179,6 +1179,21 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
 
     auto is_qwen3_coder  = !supports_reasoning;
 
+    // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the
+    // "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is turned off.
+    bool compact_think = false;
+    if (supports_reasoning) {
+        autoparser::generation_params probe;
+        probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
+        probe.add_generation_prompt = true;
+        probe.enable_thinking       = false;
+        try {
+            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
+        } catch (const std::exception &) {
+            // a template that cannot render without thinking keeps the default layout
+        }
+    }
+
     if (supports_reasoning) {
         data.thinking_start_tag = "<think>";
         // Support both </think> and <tool_call> as reasoning end sequences.
@@ -1191,6 +1206,7 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
+        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
     };
@@ -1205,7 +1221,12 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
 
         data.generation_prompt = GEN_PREFIX;
         if (supports_reasoning) {
-            if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+            if (compact_think) {
+                data.generation_prompt += "<think>" + msg.reasoning_content;
+                if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+                    data.generation_prompt += "</think>";
+                }
+            } else if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
                 // render the boundary as generated: the parser keeps the trailing whitespace of the
                 // reasoning (the model emits "\n</think>" or "\n\n</think>"). One normalisation, the same as
                 // models/templates/qwen3.8-flash-next-preserve-ws.jinja: lstrip; a reasoning ending in '\n' is
@@ -3925,12 +3946,14 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     return msg;
 }
 
-std::map<std::string, bool> common_chat_templates_get_caps(const common_chat_templates * chat_templates) {
+common_json common_chat_templates_get_caps(const common_chat_templates * chat_templates) {
     GGML_ASSERT(chat_templates != nullptr);
     GGML_ASSERT(chat_templates->template_default != nullptr);
-    if (chat_templates->template_tool_use != nullptr) {
-        // take the more expressive template when available
-        return chat_templates->template_tool_use->caps.to_map();
-    }
-    return chat_templates->template_default->caps.to_map();
+    // take the more expressive template when available
+    const auto & caps = chat_templates->template_tool_use != nullptr ? chat_templates->template_tool_use->caps
+                                                                      : chat_templates->template_default->caps;
+    common_json result = caps.to_map();
+    result["reasoning_effort_levels"] = caps.reasoning_effort_levels;
+    result["reasoning_effort_rejected"] = caps.reasoning_effort_rejected;
+    return result;
 }

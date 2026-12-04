@@ -1425,8 +1425,8 @@ For multimodal input (typed content, `messages[i].content[j]`):
     - Either `input_audio.data` or `input_audio.url` can be specified, can be a remote URL, raw base64 or path to local file
     - Accepts formats supported by `miniaudio` (mp3, wav, flac)
     - `input_audio.format` will be ignored, the file format will be determined automatically
-- If `type == "input_video"`:
-    - Either `input_video.data` or `input_video.url` can be specified, can be a remote URL, raw base64 or path to local file
+- If `type == "input_video"` or `type == "video_url"`:
+    - Under the matching key, specify `data` or `url`. Supported inputs include a remote URL, raw base64, a `data:video/...;base64,...` URI, or a local file URL.
     - Accepts formats supported by `ffmpeg`
 - Note: for local file, make sure to set `--media-path`. File path must be prefixed by `file://`
 
