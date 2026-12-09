@@ -1,0 +1,168 @@
+# s1 / Radeon 8060S. ggml-org/Qwen4-35B-A3B-GGUF at 06c1bf24df22f0045948928730f4ac8169a81f30.
+# The first target shard resolves the other two in the same directory. The GGUF supplies the template, native RoPE and QSA metadata.
+# BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh downloads and verifies this profile's GGUFs.
+name: llama-s1-brain-qwen4
+services:
+  llama:
+    build:
+      context: ../..
+      dockerfile: .devops/vulkan.Dockerfile
+      target: server
+    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v78-qwen4}
+    container_name: llama-s1-brain-qwen4
+    restart: unless-stopped
+    stop_grace_period: 90s
+    devices: ["/dev/dri:/dev/dri"]
+    group_add: ["${VIDEO_GID:-44}", "${RENDER_GID:-992}"]
+    ports: ["${QWEN4_BIND:-127.0.0.1}:${QWEN4_PORT:-8000}:8000"]
+    post_start:
+      - command:
+          - /bin/sh
+          - -ec
+          - |
+            [ "$$QWEN4_WARM_PLE" = 1 ] || exit 0
+            shard=/models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf
+            [ "$$(stat -c %s "$$shard")" = 27989660224 ]
+            i=0
+            until curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1; do
+              i=$$((i + 1)); [ "$$i" -lt 300 ] || exit 1; sleep 2
+            done
+            # Pinned shard header: per_layer_token_embd.weight, data start + tensor offset, tensor length (bytes).
+            dd if="$$shard" of=/dev/null bs=4M iflag=skip_bytes,count_bytes skip=302031424 count=11520258048 status=none
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 300s
+      retries: 3
+    environment:
+      QWEN4_VISION: "${QWEN4_VISION:-1}"
+      QWEN4_MTP: "${QWEN4_MTP:-0}"
+      QWEN4_MTP_P_MIN: "${QWEN4_MTP_P_MIN:-0.7}"
+      QWEN4_WARM_PLE: "${QWEN4_WARM_PLE:-1}"
+      GGML_VK_DISABLE_MMQ_CM1: "1"
+      GGML_VK_QSA_SCRATCH_PRESIZE: "1"
+      GGML_VK_QSA_SCRATCH_PRESIZE_FA: "1"
+      GGML_VK_QSA_FUSED_SELECT: "1"
+      LLAMA_KQ_VIS: "1"
+      LLAMA_KQ_VIS_MIN_TOKENS: "64"
+      LLAMA_QSA_CHUNK: "128"
+      LLAMA_QSA_POOLED_CACHE: "1"
+      LLAMA_QSA_COMPACT_BIAS: "1"
+      LLAMA_QSA_PREFILL: indexed
+      LLAMA_QSA_VIS: "1"
+      LLAMA_QSA_CENSUS_INC: "1"
+      LLAMA_QSA_INPUTS_INC: "1"
+      LLAMA_MTP_QSA: "1"
+      LLAMA_MTP_CATCHUP_ATTN: "${QWEN4_MTP_CATCHUP_ATTN:-0}"
+      LLAMA_MTP_DEVICE_ROWS: "${QWEN4_MTP_DEVICE_ROWS:-0}"
+      LLAMA_GTT_ADMISSION_MIB: "${LLAMA_GTT_ADMISSION_MIB:-109216}"
+      LLAMA_GTT_ADMISSION_MAX_WAIT_S: "300"
+      LLAMA_GTT_USED_PATH: "${LLAMA_GTT_USED_PATH:-/sys/bus/pci/devices/0000:bd:00.0/mem_info_gtt_used}"
+      GGML_VK_FREE_WAIT_IDLE: "1"
+      LLAMA_RESERVE_RUNTIME_SHAPE: "1"
+      GGML_VK_FA_GQA_TOKENS: "0"
+      GGML_VK_SUBALLOCATION_BLOCK_SIZE: "4294967296"
+    volumes:
+      - ${MODELS_DIR:-./models}/qwen4-35b-a3b:/models/qwen4-35b-a3b:ro
+      - ${SLOTS_DIR:-./slots}/qwen4-${QWEN4_CTX:-1048576}-v${QWEN4_VISION:-1}-mtp${QWEN4_MTP:-0}:/slots
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        case "$$QWEN4_VISION" in
+          1) set -- "$$@" --mmproj /models/qwen4-35b-a3b/mmproj-Qwen4-35B-A3B-Q8_0.gguf ;;
+          0) set -- "$$@" --no-mmproj ;;
+          *) echo 'QWEN4_VISION must be 0 or 1' >&2; exit 2 ;;
+        esac
+        case "$$QWEN4_MTP" in
+          1) set -- "$$@" --spec-type draft-mtp --model-draft /models/qwen4-35b-a3b/mtp-Qwen4-35B-A3B-Q4_0.gguf --spec-draft-n-max 5 --spec-draft-p-min "$$QWEN4_MTP_P_MIN" --spec-draft-sampling probabilistic ;;
+          0) ;;
+          *) echo 'QWEN4_MTP must be 0 or 1' >&2; exit 2 ;;
+        esac
+        exec /app/llama-server "$$@"
+      - llama-server
+    command:
+      - -m
+      - /models/qwen4-35b-a3b/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+      - -ngl
+      - "999"
+      - -ot
+      - per_layer_token_embd=CPU
+      - --load-mode
+      - mmap
+      - --tensor-read-lazy
+      - auto
+      - -fa
+      - "on"
+      - -b
+      - "2048"
+      - -ub
+      - "2048"
+      - -t
+      - "16"
+      - -tb
+      - "16"
+      - --fit
+      - "off"
+      - --parallel
+      - "1"
+      - --kv-unified
+      - -c
+      - "${QWEN4_CTX:-1048576}"
+      - -ctk
+      - q8_0
+      - -ctv
+      - q8_0
+      - --kv-graph-span
+      - "0"
+      - --ctx-checkpoints
+      - "4"
+      - --checkpoint-min-step
+      - "4096"
+      - --cache-ram
+      - "0"
+      - --slot-save-path
+      - /slots
+      - --cache-disk
+      - /slots/prompt-cache/qwen4-35b-a3b-brain-1m
+      - --cache-disk-gib
+      - "200"
+      - --cache-disk-min-tokens
+      - "4096"
+      - --cache-disk-ttl-days
+      - "14"
+      - --cache-disk-ckpt-ratio
+      - "0.125"
+      - --cache-disk-ckpt-max
+      - "32"
+      - --cache-disk-incr
+      - --cache-disk-async
+      - "1024"
+      - --cache-align-bytes
+      - "on"
+      - --slot-prompt-similarity
+      - "0.5"
+      - --no-context-shift
+      - --jinja
+      - --reasoning
+      - auto
+      - --reasoning-format
+      - deepseek
+      - --temp
+      - "1.0"
+      - --top-p
+      - "0.95"
+      - --top-k
+      - "20"
+      - --min-p
+      - "0"
+      - --presence-penalty
+      - "0.0"
+      - --repeat-penalty
+      - "1.0"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --metrics

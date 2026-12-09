@@ -5,6 +5,7 @@
 #
 #   deploy/s1/setup-brain.sh                    # 1M context (default; needs GTT 108 GiB)
 #   BRAIN_CTX=524k deploy/s1/setup-brain.sh     # 524k context (fits GTT 104 GiB)
+#   BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh  # native Qwen4-35B-A3B, vision on, optional QWEN4_MTP=1
 #   deploy/s1/setup-brain.sh --dry-run          # print every step and size, change nothing
 #   deploy/s1/setup-brain.sh --only download    # or --only up
 #
@@ -16,11 +17,13 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../setup-common.sh
 source "$HERE/../setup-common.sh"
 
-usage() { sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -/ { /^set -/!p; }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 parse_args "$@"
 [ "$ONLY" = encode ] && die "the brain has no encode step (--only download | up)"
 
+BRAIN_MODEL="${BRAIN_MODEL:-qwen38}"
 BRAIN_CTX="${BRAIN_CTX:-1m}"
+PORT=8000
 case "$BRAIN_CTX" in
     1m)   COMPOSE="$HERE/docker-compose.brain-1m.yml";   CONTAINER=llama-s1-brain-1m;   NEED_GTT_MIB=110592
           EXPECT="GTT 104 538 MiB after load on v73, peak 105 364 MiB over a full 1M fill; cold fill 0 -> 1M 26.60 min on v73; prefill 642.0 t/s on a cold 32k prompt" ;;
@@ -28,10 +31,26 @@ case "$BRAIN_CTX" in
           EXPECT="the 524k profile has no v73 measurements" ;;
     *) die "BRAIN_CTX must be 1m or 524k" ;;
 esac
+case "$BRAIN_MODEL" in
+    qwen38) ;;
+    qwen4)
+        COMPOSE="$HERE/docker-compose.brain-qwen4-1m.yml"
+        CONTAINER=llama-s1-brain-qwen4
+        ctx=1048576
+        [ "$BRAIN_CTX" = 524k ] && ctx=525312
+        export QWEN4_CTX="${QWEN4_CTX:-$ctx}"
+        export QWEN4_VISION="${QWEN4_VISION:-1}"
+        export QWEN4_MTP="${QWEN4_MTP:-0}"
+        [[ "$QWEN4_CTX" =~ ^[1-9][0-9]*$ ]] || die "QWEN4_CTX must be a positive token count"
+        [[ "$QWEN4_VISION" =~ ^[01]$ && "$QWEN4_MTP" =~ ^[01]$ ]] || die "QWEN4_VISION and QWEN4_MTP must each be 0 or 1"
+        PORT="${QWEN4_PORT:-8000}"
+        EXPECT="native Qwen4, one slot of $QWEN4_CTX tokens, vision=$QWEN4_VISION MTP=$QWEN4_MTP"
+        ;;
+    *) die "BRAIN_MODEL must be qwen38 or qwen4" ;;
+esac
 export MODELS_DIR="${MODELS_DIR:-$HERE/models}"
 export SLOTS_DIR="${SLOTS_DIR:-$HERE/slots}"
-export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v77}"
-PORT=8000
+export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v78-qwen4}"
 
 # ---- weights, sha256 as published on Hugging Face (LFS oid) and checked against my local files, as of 2026-10-10 ----------
 # Target: mradermacher's imatrix Q4_K_M of orcarouter/Qwen3.8-Flash-Next-Uncensored, published as 3 parts to concatenate.
@@ -53,7 +72,7 @@ DRAFT=Qwen3.8-Flash-Next-MTP-Q4_K_M.gguf
 DRAFT_SHA=1f2a6991237d5412c9582b654e89e3aaa5a0fd33206d2b6d1813b15c475f4c02; DRAFT_SIZE=2622313344
 
 # ---- 1. prerequisites ----------------------------------------------------------------------------------------------------
-log "prerequisites ($BRAIN_CTX profile, models in $MODELS_DIR)"
+log "prerequisites ($BRAIN_MODEL $BRAIN_CTX profile, models in $MODELS_DIR)"
 check_docker
 want download && find_hf
 command -v curl >/dev/null || die "curl is missing"
@@ -65,17 +84,56 @@ if [ "$GTT_TOTAL_MIB" -gt 0 ]; then
     info "GTT admission bar for this host: $LLAMA_GTT_ADMISSION_MIB MiB (GTT - 3 424; = 107 168 on a 108 GiB cap, while s1's compose pins 109 216 from the 110 GiB era)"
 fi
 [ -n "${GTT_USED_PATH:-}" ] && export LLAMA_GTT_USED_PATH="$GTT_USED_PATH"
-if want download; then
+# check_disk creates its path. A dry run can check the same filesystem through the nearest existing parent.
+check_model_space() {
+    local dir="$1"
+    if [ "$DRY_RUN" = 1 ]; then
+        while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done
+    fi
+    check_disk "$dir" "$2"
+}
+weight_files=("$TARGET" "$MMPROJ" "$DRAFT")
+if [ "$BRAIN_MODEL" = qwen4 ]; then
+    # These are independent GGUF shards. llama-server opens all three from the first filename.
+    repo=ggml-org/Qwen4-35B-A3B-GGUF
+    rev=06c1bf24df22f0045948928730f4ac8169a81f30
+    model_dir="$MODELS_DIR/qwen4-35b-a3b"
+    weight_files=()
+    hashes=()
+    need=0
+    while read -r kind size sha file; do
+        [ "$kind" = vision ] && [ "$QWEN4_VISION" = 0 ] && continue
+        [ "$kind" = mtp ] && [ "$QWEN4_MTP" = 0 ] && continue
+        weight_files+=("qwen4-35b-a3b/$file")
+        hashes+=("$sha")
+        [ -f "$model_dir/$file" ] || need=$(( need + size ))
+    done <<'WEIGHTS'
+target 10948032 3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+target 27989660224 5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634 Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf
+target 4897230240 70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7 Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf
+vision 614194208 a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491 mmproj-Qwen4-35B-A3B-Q8_0.gguf
+mtp 1069870752 8dd9648352fd1f95c83998acac8850aa993dc24ced00209708212c1aa08a35a1 mtp-Qwen4-35B-A3B-Q4_0.gguf
+WEIGHTS
+    if want download; then
+        check_model_space "$model_dir" "$need"
+        log "Qwen4 weights at $rev"
+        for i in "${!weight_files[@]}"; do
+            file="$MODELS_DIR/${weight_files[$i]}"
+            if [ "$DRY_RUN" = 0 ] && [ -f "$file" ] && sha_ok "$file" "${hashes[$i]}"; then
+                info "ok: ${file##*/}"
+                continue
+            fi
+            run "$HF" download "$repo" "${file##*/}" --revision "$rev" --local-dir "$model_dir"
+            [ "$DRY_RUN" = 1 ] || sha_ok "$file" "${hashes[$i]}" || die "$file failed its sha256 check"
+        done
+    fi
+elif want download; then
     # the biggest moment: the concatenated file grows while one 40 GB part still sits next to it
     need=0
     [ -f "$MODELS_DIR/$TARGET" ] || need=$(( 119150723360 + 39728447488 ))
     [ -f "$MODELS_DIR/$MMPROJ" ] || need=$(( need + MMPROJ_SIZE ))
     [ -f "$MODELS_DIR/$DRAFT" ] || need=$(( need + DRAFT_SIZE ))
-    check_disk "$MODELS_DIR" "$need"
-fi
-
-# ---- 2. download + verify ------------------------------------------------------------------------------------------------
-if want download; then
+    check_model_space "$MODELS_DIR" "$need"
     log "weights"
     if [ -f "$MODELS_DIR/$TARGET" ] && [ ! -f "$MODELS_DIR/$TARGET.assembling" ] && [ "$DRY_RUN" = 0 ] \
         && sha_ok "$MODELS_DIR/$TARGET" "$TARGET_SHA"; then
@@ -125,7 +183,7 @@ if want up; then
         info "present"
     fi
     check_vulkan "$LLAMA_S1_IMAGE"
-    for f in "$TARGET" "$MMPROJ" "$DRAFT"; do
+    for f in "${weight_files[@]}"; do
         [ "$DRY_RUN" = 1 ] || [ -f "$MODELS_DIR/$f" ] || die "missing $MODELS_DIR/$f (run without --only up first)"
     done
     log "start ($COMPOSE)"
