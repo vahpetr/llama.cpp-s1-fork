@@ -14,6 +14,12 @@ tools/ui/node_modules/
 
 models/*
 
+# Weights, saved slots and prompt caches created by the public deployment profiles.
+deploy/s1/models/
+deploy/s1/slots/
+deploy/balkon/models/
+deploy/balkon/slots/
+
 /llama-cli
 /llama-quantize
 
