@@ -1,5 +1,23 @@
 # Release notes
 
+## v78-qwen4 · s1 brain
+
+Use `vahpetr/llama-cpp-s1-fork:v78-qwen4` for the Qwen3.8 Flash-Next 1M/524k profiles
+or native Qwen4-35B-A3B at 1M. The engine revision is `ffb9df672388e9be8819e4bf5e66e5a95579550b`.
+The numbered stable release and `:latest` are v77; hands use v77k.
+
+| Engine revision | Changes carried into the brain image |
+|---|---|
+| `eb659d2e1` (v78-s) | Byte-aligned prefix reuse with a vision projector, cache-alignment tests, and a drafter-state reset when clearing a slot or recomputing the full prompt. |
+| `b04dacd07` | Native Qwen4 conversion, tokenizer and graph support, recurrent-state initialization, embedded template and reasoning-effort handling, video requests, named and allowed tool selection, and MTP prefill fixes. |
+| `ffb9df672` | Optional staged Vulkan flash attention for dense Flash-Next prefill on gfx1151. The measured Qwen3.8 configuration uses the existing dispatch. |
+
+On s1, Qwen4 at `b04dacd07` retrieved both planted strings from one cold 1,044,065-token prompt.
+In the 72k-input tool-call trial, MTP off took 54.96 s and the official Q4_0 head with KV-only catch-up
+took 56.78 s. Warm prose decode was 45.05 and 47.90 tokens/s, respectively.
+These runs used the native Qwen4 profile with a separate cache. The final `ffb9df672` Qwen3.8 run
+restored a 7,102-token conversation on the 1M profile. [Deployment](DEPLOY.md) · [Weights](WEIGHTS.md#qwen4-35b-a3b)
+
 ## v77
 
 Fork revision `ba604efa9` (`p16f-tool-limits` = v76 `65e3d8e7f` + ten commits, patches 0496–0505). Images

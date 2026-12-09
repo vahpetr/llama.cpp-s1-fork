@@ -1,13 +1,14 @@
-# Deploying v77, step by step
+# Deploying the s1 brain and 780M hands
 
-The short version is two commands (`deploy/s1/setup-brain.sh`, `deploy/balkon/setup-hands.sh`, see
+The short version is two commands (`deploy/s1/setup-brain.sh`, `bash deploy/balkon/setup-hands.sh`, see
 [deploy/README.md](../../deploy/README.md)); this page is the long version, with the upgrade, the rollback and the checks after
 a switch.
 
 | box | profile | compose file | image | context | GTT after load |
 |---|---|---|---|---|---|
-| s1: Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB | brain, 1M | `deploy/s1/docker-compose.brain-1m.yml` | `:v77` | 1 048 576, 1 slot | 104 538 MiB on v73 (needs the 108 GiB GTT setting) |
-| s1 | brain, 524k | `deploy/s1/docker-compose.brain-524k.yml` | `:v77` | 525 312, 1 slot | not measured on v73 |
+| s1: Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB | Qwen3.8 brain, 1M | `deploy/s1/docker-compose.brain-1m.yml` | `:v78-qwen4` | 1 048 576, 1 slot | 104 538 MiB on v73 (needs the 108 GiB GTT setting) |
+| s1 | Qwen3.8 brain, 524k | `deploy/s1/docker-compose.brain-524k.yml` | `:v78-qwen4` | 525 312, 1 slot | not measured on v73 |
+| s1 | native Qwen4 | `deploy/s1/docker-compose.brain-qwen4-1m.yml` | `:v78-qwen4` | 1 048 576, 1 slot | — |
 | balkon: Ryzen 9 7940HS + Radeon 780M (gfx1103), 96 GB | hands | `deploy/balkon/docker-compose.hands.yml` | `:v77k` | 917 504 pool, 5 slots | not measured on v73 |
 
 ## 1. Images
@@ -16,24 +17,26 @@ a switch.
 
 | tag | use | revision |
 |---|---|---|
-| `:v77` | brain (s1), this release (`:latest`) | `ba604efa9` (`p16f-tool-limits`) |
-| `:v77k` | hands (780M), this release (the same image as `:v77`) | `ba604efa9` |
+| `:v78-qwen4` | all three s1 brain profiles | `ffb9df672` |
+| `:v77` | stable Qwen3.8 brain (`:latest`) | `ba604efa9` (`p16f-tool-limits`) |
+| `:v77k` | stable hands (780M) (the same image as `:v77`) | `ba604efa9` |
 | `:v75` / `:v75k` | rollback (same disk-cache key, same compose files; v76 has no tag) | `4a55d9173` |
 
-The images are built with upstream's `.devops/vulkan.Dockerfile`, target `server` (since v76 plus `openssh-client`, `git`, `ripgrep` in the runtime stage) ("The image" in deploy/README.md; `BUILD=1`
-in the setup scripts builds it from this tree). Build with no model loaded on the GPU.
+For a local brain build, stream a Git archive to the `server` target from `.devops/vulkan.Dockerfile`.
+This keeps local weights and saved slots out of the build context. Pull the pinned image to use the
+distributed runtime. [Build instructions](../../deploy/README.md#the-image)
 
-## 2. s1: the 1M brain
+## 2. s1 Qwen3.8 Flash-Next
 
 1. **Host.** Apply [HOST-TUNING.md](HOST-TUNING.md), section s1: `ttm.pages_limit=28311552 ttm.page_pool_size=28311552`
    (108 GiB GTT), `amd_iommu=off`, `amdgpu.lockup_timeout=600000`, the dirty-page caps and swap. Reboot and check
    `cat /sys/bus/pci/devices/<bdf>/mem_info_gtt_total` (115 964 116 992 bytes = 110 592 MiB). With less GTT use the 524k
    profile.
-2. **Checkout.** `git clone https://github.com/vahpetr/llama.cpp-s1-fork && cd llama.cpp-s1-fork` (branch `s1-public`).
+2. **Checkout.** `git clone -b s1-public https://github.com/vahpetr/llama.cpp-s1-fork && cd llama.cpp-s1-fork` (branch `s1-public`).
 3. **Dry run.** `deploy/s1/setup-brain.sh --dry-run` prints every step, file and size. About 160 GB free disk is needed for the
    weights (the target comes as three 40 GB parts that the script appends one by one).
 4. **Run.** `deploy/s1/setup-brain.sh`: checks docker, the Hugging Face CLI, disk, GTT and the Vulkan device, downloads and
-   sha256-checks the weights ([WEIGHTS.md](WEIGHTS.md)), pulls `:v77`, starts the compose file, waits for `/health` (the first
+   sha256-checks the weights ([WEIGHTS.md](WEIGHTS.md)), pulls `:v78-qwen4`, starts the compose file, waits for `/health` (the first
    start pre-reads the 33 GiB PLE range) and runs the smoke checks below. For the 524k profile:
    `BRAIN_CTX=524k deploy/s1/setup-brain.sh`.
 5. **By hand** instead: put the files into `deploy/s1/models/`, then
@@ -46,10 +49,36 @@ in the setup scripts builds it from this tree). Build with no model loaded on th
 What to expect on v73 (1M profile): GTT 104 538 MiB after load, up to 105 364 MiB over a full 1M fill; the admission bar on my
 host is 109 216 MiB. Measured speeds: [BENCHMARKS.md](BENCHMARKS.md).
 
+### Native Qwen4-35B-A3B
+
+Stop the active brain profile before starting another model on the same GPU. From the repository root:
+
+```sh
+BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh --dry-run
+BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh
+```
+
+The script fetches three Q4_K_M shards and the Q8_0 projector, verifies their SHA-256 hashes and
+starts a single native 1,048,576-token slot at `http://127.0.0.1:8000`. Choose a different port
+with `QWEN4_PORT` or a shorter context with `QWEN4_CTX` (tokens).
+Set `QWEN4_VISION=0` for text only or `QWEN4_MTP=1` to fetch and enable the Q4_0 draft head.
+For a manual start, place the [weights](WEIGHTS.md#qwen4-35b-a3b) under
+`deploy/s1/models/qwen4-35b-a3b/` and run:
+
+```sh
+docker compose -f deploy/s1/docker-compose.brain-qwen4-1m.yml up -d
+curl -fsS http://127.0.0.1:8000/health
+```
+
+The target GGUF provides the Qwen4 chat template, RoPE settings and sparse-attention ratios.
+Qwen4 stores slots and prompt-cache entries separately by context, vision and MTP setting.
+To return to Flash-Next, run `docker compose -f deploy/s1/docker-compose.brain-qwen4-1m.yml down`,
+then start the 1M or 524k Flash-Next profile. Each model retains its own slot files.
+
 ## 3. balkon: the 780M hands
 
 1. **Host.** [HOST-TUNING.md](HOST-TUNING.md), section balkon: GTT 78 GiB, `amd_iommu=off`.
-2. **Run.** `deploy/balkon/setup-hands.sh --dry-run`, then `deploy/balkon/setup-hands.sh`. It downloads SC117's IQ3_S shards,
+2. **Run.** `bash deploy/balkon/setup-hands.sh --dry-run`, then `bash deploy/balkon/setup-hands.sh`. It downloads SC117's IQ3_S shards,
    re-encodes the BF16 hyper-connection weights and the LM head to Q8_0 with `tools/s1/gguf_hc_q8.py` (CPU, a few minutes),
    checks the result's sha256, pulls `:v77k` and starts the compose. About 150 GB free disk is needed; `PRUNE=1` deletes the
    59 GB of sources after a verified re-encode.
@@ -58,7 +87,12 @@ host is 109 216 MiB. Measured speeds: [BENCHMARKS.md](BENCHMARKS.md).
 
 ## 4. Upgrading
 
-**From v60–v76: same disk-cache key.** Pull `:v77` and recreate the container with the v77 compose files (or set
+**From v77 to the Qwen-capable brain.** Stop the running brain, keep its weights and slot
+directory, and run the setup command for the chosen model. For Qwen3.8, keep the same context
+and auxiliary GGUFs when reusing slots. Check `GET /disk-cache` for the namespace actually
+opened by the server. Native Qwen4 starts with its own cache.
+
+**Historical upgrade to v77 from v60–v76: same disk-cache key.** Pull `:v77` and recreate the container with the v77 compose files (or set
 `LLAMA_S1_IMAGE=vahpetr/llama-cpp-s1-fork:v77` with your compose). Stored conversations stay readable; no adopt step. The v77
 composes (= the v75 ones with the new tag; the v76 / v77 flags `--cache-align-bytes`, `--tools*` stay at their defaults) carry `LLAMA_SPEC_OVERLAP=1`, `--cache-disk-async 1024`, `--cache-disk-incr`, `--chat-template-file` with the
 `models/templates/` mount and, on the brain, `--drift-guard off` (none of them is in the disk-cache key).
@@ -78,14 +112,24 @@ If your compose has adopt lines for an older namespace, keep them.
 
 ## 5. Rollback
 
-To v75 (same key, nothing to do in the cache; the compose files are the same). v76 has no Hub tag.
+Stop the Qwen4 container first if it is running. Restore the original v77 compose as well as the image
+when rolling back Flash-Next. Its 1M profile keeps byte-aligned matching off when loading the projector.
+This command uses the existing model, slot and template directories. From the repository root:
 
 ```sh
-LLAMA_S1_IMAGE=vahpetr/llama-cpp-s1-fork:v75 docker compose -f deploy/s1/docker-compose.brain-1m.yml up -d
-LLAMA_S1_IMAGE=vahpetr/llama-cpp-s1-fork:v75k docker compose -f deploy/balkon/docker-compose.hands.yml up -d   # on the hands box
+git show 58d10027cc8ea8b22c203aee21b2823c94f1fc7d:deploy/s1/docker-compose.brain-1m.yml |
+  LLAMA_S1_IMAGE=vahpetr/llama-cpp-s1-fork:v77 docker compose --project-directory deploy/s1 -f - up -d
 ```
 
-v75 reads the conversations v77 saved. If you set `--cache-align-bytes` or a `--tools-*` limit flag, delete it first: v75 does not know them.
+For 524k, substitute `docker-compose.brain-524k.yml` in the `git show` command.
+For a historical rollback from v77 to v75, the v75 compose files and their image tags are at
+`381d4d730b9250624a7d6c0d1fa8ce18b6f615ab`. The v75 and v77 Flash-Next profiles share a cache key.
+For example, on the hands box:
+
+```sh
+git show 381d4d730b9250624a7d6c0d1fa8ce18b6f615ab:deploy/balkon/docker-compose.hands.yml |
+  LLAMA_S1_IMAGE=vahpetr/llama-cpp-s1-fork:v75k docker compose --project-directory deploy/balkon -f - up -d
+```
 
 ## 6. Smoke checks
 
@@ -108,7 +152,7 @@ docker logs llama-s1-brain-1m 2>&1 | grep -E 'n_ctx *=|qsa_topk: |qsa_bias_fold:
 - Admission: `admission: GTT headroom admission on: bar = <N> MiB, ...` and no `headroom admission disabled` line. The
   disabled line means `LLAMA_GTT_USED_PATH` points at a file that does not exist; the server still serves without GTT
   protection on long prompts.
-- Startup lines on gfx1151 (engine unchanged since v73): `qsa_topk: onepass on`, `qsa_topk: v3 on (... from 2 rows ...)`, `qsa_bias_fold: on`,
+- Qwen3.8 startup lines on gfx1151: `qsa_topk: onepass on`, `qsa_topk: v3 on (... from 2 rows ...)`, `qsa_bias_fold: on`,
   `gdn_replay: on (default on gfx1151)`, `hc_tail_fuse: on`, `add_rms_rows: on`, `qwen4exp merge plan: on (default on gfx1151)`,
   `prewarm_shapes: on`, `qsa_idx_f16_decode: off`, `decode_fuse: on (GGML_VK_DECODE_FUSE, default on)`. On the 780M the merge plan, top-k v3 and GDN replay say `off (default off: not gfx1151)`. An `off` line names the reason or the environment variable that switched it off
   ([KNOBS.md](KNOBS.md)).

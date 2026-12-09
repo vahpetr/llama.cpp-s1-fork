@@ -7,9 +7,22 @@ read once at start (or at context/memory creation). Upstream flags I rely on but
 Class: **EXACT** = outputs and state bytes identical with the knob on and off (proven by a gate); **COMPOSITION** = same math per
 op but a different batching / selection route, so near-ties can flip a token (classified by replay, see AGENTS.md); **LOSSY**
 = changes numerics; **SCHED** = scheduling or memory only, never outputs; **DIAG** = logging / checks / test-only.
-This page describes v77 (fork revision `ba604efa9`, `p16f-tool-limits`). "prod" = the value in my s1 brain composes
+The historical tables describe v77 (fork revision `ba604efa9`, `p16f-tool-limits`). "prod" = the value in my s1 brain composes
 (`deploy/s1/`, v77); "-" = unset (the default). Rows marked (?) I have not re-checked
 against the code for this table.
+
+## v78-qwen4 brain profiles
+
+| Setting | Default | Effect |
+|---|---|---|
+| `BRAIN_MODEL` | `qwen38` | Select `qwen4` in `deploy/s1/setup-brain.sh` to provision native Qwen4. |
+| `QWEN4_CTX` | `1048576` | Native Qwen4 context length in tokens. |
+| `QWEN4_BIND`, `QWEN4_PORT` | `127.0.0.1`, `8000` | Host address and port for the Qwen4 service. |
+| `QWEN4_VISION` | `1` | Load the Q8_0 vision projector. Set to `0` for text only. |
+| `QWEN4_MTP` | `0` | Set to `1` to use the Q4_0 MTP head with up to five draft tokens. |
+| `QWEN4_MTP_P_MIN` | `0.7` | Minimum draft probability with Qwen4 MTP enabled. |
+| `QWEN4_MTP_CATCHUP_ATTN`, `QWEN4_MTP_DEVICE_ROWS` | `0`, `0` | Opt in to full draft catch-up attention or on-device prefill rows. |
+| `GGML_VK_FORCE_FA_FLIP` | unset | Experimental engine variable. Passing `kvsep` to the server opts into staged flash attention for supported dense gfx1151 prefill shapes. On Qwen3.8 it slowed PP512 by 0.48–3.74% and changed the greedy continuation at three measured depths. |
 
 ## Server flags
 
@@ -154,7 +167,7 @@ is the provenance.
 | `--chat-template-file FILE` (upstream flag) | GGUF template | (0475/0476/0478, v75): the composes pass `models/templates/qwen3.8-flash-next-preserve-ws.jinja` (brain) or `qwen3.8-flash-next-gsq-preserve-ws.jinja` (hands), the GGUF template with the reasoning/content boundary kept as generated; byte-identical to the GGUF template for trimmed or empty reasoning. Needs `--jinja` before it. Not in the disk-cache key (0478) | prompt rendering changes by design for untrimmed reasoning | preserve-ws template |
 | `GGML_VK_SYNC_READ_CHUNK_MIB=N` | 64 | `[TAG_VK_READ_CHUNK]` (0487-0488, v76): a synchronous staged device read larger than N MiB streams through a two-slot ring (2 x N/2 MiB) in the device's sync staging buffer instead of growing that buffer to the whole read (a 1M slot save used to keep about 545 MiB of staging GTT); `0` = whole-read staging (v75). Startup line `sync_read_staging: chunked, N MiB ring (...)` or `whole read (GGML_VK_SYNC_READ_CHUNK_MIB=0)`. Exact-listed in CACHE_ENV_EXACT (0495, not in the disk-cache key) | EXACT | - |
 | `--cache-align-bytes on\|off` (env `LLAMA_ARG_CACHE_ALIGN_BYTES`) | off | (0489-0494, v76): byte-aligned prompt-cache matching - a text prompt that repeats a cached reply with another (canonical) token segmentation of the same bytes keeps the cached ids up to the last joint token boundary before a special token, instead of re-processing from the first re-segmented token. Fingerprint-neutral. Not in my composes | outputs can differ on the re-segmented spans (KV math unchanged) | - |
-| `--tools-runtime ssh:<user>@<host>` (upstream flag, env `LLAMA_ARG_TOOLS_RUNTIME`) | none (host) | upstream #26774: the webui built-in tools (`--tools`) run on a remote POSIX host over ssh (key auth, trusted host key); also `docker:<image>`, `podman:<image>`, `docker-container:<id>`. The images since v76 carry `openssh-client`, `git` and `ripgrep` for it. My private brain runs `--tools all --tools-runtime ssh:<a dedicated user>@<the host>`; the public composes enable no tools | SCHED (tools only) | - |
+| `--tools-runtime ssh:<user>@<host>` (upstream flag, env `LLAMA_ARG_TOOLS_RUNTIME`) | none (host) | upstream #26774: the webui built-in tools (`--tools`) run on a remote POSIX host over ssh (key auth, trusted host key); also `docker:<image>`, `podman:<image>`, `docker-container:<id>`. For SSH mode the runtime needs an SSH client. My private brain runs `--tools all --tools-runtime ssh:<a dedicated user>@<the host>`; the public composes enable no tools | SCHED (tools only) | - |
 | `--tools-read-max BYTES` | 262144 | (0496, 0499, v77): largest file `read_file` returns whole; larger files must be read by line range; min 4096 | tools only | - |
 | `--tools-exec-timeout SEC` / `--tools-exec-timeout-max SEC` | 60 / 600 | (0497, 0499-0501, v77): `exec_shell_command` timeout when the model gives none / the clamp for a requested one; a timeout kills the process group and returns exit code 124 with `[exit due to timed out]`. Startup refuses max < default | tools only | - |
 | `--tools-exec-output BYTES` / `--tools-exec-output-max BYTES` | 65536 / 262144 | (0497, 0499, v77): `exec_shell_command` output cap when the model gives none / the clamp for a requested `max_output_size`. No env aliases (the tool limits never reach the disk-cache fingerprint) | tools only | - |

@@ -1,15 +1,21 @@
-# llama.cpp for Strix Halo: Qwen3.8-Flash-Next at 1M context on Vulkan
+# llama.cpp for Strix Halo — Qwen4 and Qwen3.8 Flash-Next on Vulkan
 
-This is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) for one machine: an AMD Ryzen AI Max+ 395 ("Strix Halo",
-Radeon 8060S iGPU, gfx1151, 128 GB unified memory) on Vulkan (RADV), not ROCm. The model is Qwen3.8-Flash-Next (`qwen4exp`), a
-177B-parameter MoE with about 6B active parameters per token, an MTP head and vision. Stock llama.cpp runs this model with a
-dense window of at most 262 144 tokens and no working speculative decoding. This fork runs it with a 1 048 576-token context in
-one slot, with sparse attention, MTP drafting and a disk prompt cache. This README describes release v77 (fork revision
-`ba604efa9`, `p16f-tool-limits`; it includes v76, which was not published separately). The engine numbers below are the v73
-measurement: v76 added upstream ports and a chunked staging ring, proven EXACT by the full oracle on v77; v77 changes only the
-server tools, chat rendering of one request shape and the webui (libggml and libllama byte-identical to v76).
+The s1 brain image `vahpetr/llama-cpp-s1-fork:v78-qwen4` runs Qwen4-35B-A3B and Qwen3.8-Flash-Next
+on an AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151, 128 GB) with Vulkan/RADV. Each brain profile uses one slot.
 
-## Measured on v73, by context depth
+| Model | Context | Setup |
+|---|---:|---|
+| Qwen4-35B-A3B Q4_K_M | 1,048,576 native | `BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh` |
+| Qwen3.8-Flash-Next Uncensored i1-Q4_K_M | 1,048,576 with YaRN | `deploy/s1/setup-brain.sh` |
+| Qwen3.8-Flash-Next Uncensored i1-Q4_K_M | 525,312 with YaRN | `BRAIN_CTX=524k deploy/s1/setup-brain.sh` |
+
+Qwen4 uses its embedded template, native sparse-attention metadata and vision projector. MTP is opt-in.
+The separate Qwen3.8 profiles use the Flash-Next template and MTP head. The `:v78-qwen4` engine
+(`ffb9df672`) includes the v78 drafter-reset fixes, native Qwen4 support and an optional Vulkan prefill kernel.
+The numbered stable image and `:latest` are v77, and the Radeon 780M hands use `:v77k`.
+[Deployment and rollback](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
+
+## Qwen3.8 Flash-Next performance on v73, by context depth
 
 | depth | prefill or step, t/s | decode with MTP, t/s (ms/token) | draft acceptance | TTFT after slot restore |
 |---|---:|---:|---:|---:|
@@ -84,36 +90,36 @@ Short-context prefill is below Strata and halogen (×0.5–0.7 of theirs); the f
 - webui for long agent sessions: auto-compaction, continuation from the stop point, per-chat reasoning levels, timing per reply.
 
 Numbered changes, including upstream back-ports: [docs/s1/PATCHES.md](docs/s1/PATCHES.md). Flags and environment knobs:
-[docs/s1/KNOBS.md](docs/s1/KNOBS.md). QSA, GDN replay and the MTP work are `qwen4exp`-only; the graph cache, disk cache, GTT
+[docs/s1/KNOBS.md](docs/s1/KNOBS.md). The optimizations described above were measured on Flash-Next (`qwen4exp`); the graph cache, disk cache, GTT
 admission and webui are backend-generic; the Vulkan kernels were measured on gfx1151 and gfx1103 only. ROCm/HIP and NVIDIA are
 not tested.
 
 ## Running it
 
 ```sh
-git clone https://github.com/vahpetr/llama.cpp-s1-fork && cd llama.cpp-s1-fork    # branch s1-public
+git clone -b s1-public https://github.com/vahpetr/llama.cpp-s1-fork && cd llama.cpp-s1-fork
 deploy/s1/setup-brain.sh --dry-run && deploy/s1/setup-brain.sh           # Strix Halo: 1M brain (BRAIN_CTX=524k for 524k)
-deploy/balkon/setup-hands.sh --dry-run && deploy/balkon/setup-hands.sh   # Radeon 780M: 5-slot hands
+bash deploy/balkon/setup-hands.sh --dry-run && bash deploy/balkon/setup-hands.sh   # Radeon 780M: 5-slot hands
 ```
 
-Images on Docker Hub, `vahpetr/llama-cpp-s1-fork`: `:v77` (brain) and `:v77k` (hands) are this release, one image;
-`:v75` / `:v75k` are the rollback. Host settings: [docs/s1/HOST-TUNING.md](docs/s1/HOST-TUNING.md). Upgrade, rollback
-and disk-cache keys: [docs/s1/DEPLOY.md](docs/s1/DEPLOY.md). Compose files and flags: [deploy/README.md](deploy/README.md).
+Choose one brain profile per GPU. Qwen4 can also be started directly with its
+[compose file](deploy/s1/docker-compose.brain-qwen4-1m.yml) after downloading the
+[weights](docs/s1/WEIGHTS.md#qwen4-35b-a3b). Host settings are in [HOST-TUNING.md](docs/s1/HOST-TUNING.md).
 
 ## For AI agents
 
 1. Entry points: `deploy/s1/setup-brain.sh` (brain), `deploy/balkon/setup-hands.sh` (hands), `deploy/setup-common.sh` (shared
    checks), `deploy/README.md` (what the scripts do, by-hand route).
 2. Compose files: `deploy/s1/docker-compose.brain-1m.yml` (1M), `deploy/s1/docker-compose.brain-524k.yml` (524k),
-   `deploy/balkon/docker-compose.hands.yml` (hands).
+   `deploy/s1/docker-compose.brain-qwen4-1m.yml` (native Qwen4), `deploy/balkon/docker-compose.hands.yml` (hands).
 3. Run every script with `--dry-run` first: it prints each check, file and size and changes nothing.
 4. The scripts check docker and the compose plugin, the Hugging Face CLI, free disk, the GTT limit and the Vulkan device; they
    download the weights, check sha256, (hands) re-encode with `tools/s1/gguf_hc_q8.py`, pull the image, start the compose and
    smoke-test it.
 5. Hardware for the 1M brain: Strix Halo with 128 GB and GTT 108 GiB (`ttm.pages_limit=28311552`). For the hands: a Radeon
    780M-class box with 96 GB and GTT 78 GiB.
-6. Weights and sha256: [docs/s1/WEIGHTS.md](docs/s1/WEIGHTS.md). About 160 GB free disk for the brain, 150 GB for the hands.
-7. Docker Hub tags: `:v77` brain, `:v77k` hands (same image), `:v75` / `:v75k` rollback. `BUILD=1` builds the image from this tree instead.
+6. Weights and sha256: [docs/s1/WEIGHTS.md](docs/s1/WEIGHTS.md). About 160 GB free disk for Flash-Next brain downloads and 150 GB for the hands. Qwen4 sizes are listed with its weights.
+7. Docker Hub tags: `:v78-qwen4` for the s1 brain, `:v77` / `:latest` for the previous Flash-Next engine, `:v77k` for the hands. For an s1 source build, use the [tracked-source build recipe](deploy/README.md#the-image).
 8. Verify: `curl -sf http://127.0.0.1:8000/health`, `/props` shows `n_ctx` 1048576, then one chat request
    ([docs/s1/DEPLOY.md](docs/s1/DEPLOY.md), "Smoke checks").
 9. Flags and environment knobs with defaults and classes: [docs/s1/KNOBS.md](docs/s1/KNOBS.md).

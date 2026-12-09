@@ -1,15 +1,33 @@
 # Weights: what I run, why, and how it was checked
 
 I upload no weights. Everything below is a third-party upload on Hugging Face (mradermacher, SC117, dzannotti, kingjones777,
-orcarouter, unsloth) under its own license and model card; you download it yourself. The setup scripts
+orcarouter, unsloth, ggml-org) under its own license and model card; you download it yourself. The setup scripts
 (`deploy/s1/setup-brain.sh`, `deploy/balkon/setup-hands.sh`) do the downloads, the sha256 checks and the local re-encode; this
-page explains the choices. Hashes are the files' full sha256 as of 2026-10-10 (they equal the HF LFS ids).
+page explains the choices. The Qwen4 checksums below refer to a pinned GGUF revision. The Flash-Next hashes were checked on 2026-10-10.
 
-The model family is Qwen3.8-Flash-Next (architecture `qwen4exp`): 48 layers (12 x [3 Gated-DeltaNet + 1 attention]), 512
+The Flash-Next model family is Qwen3.8-Flash-Next (architecture `qwen4exp`): 48 layers (12 x [3 Gated-DeltaNet + 1 attention]), 512
 experts top-10 + 1 shared, 125B parameters + a 51B per-layer n-gram embedding table (PLE) + a 4B MTP head, ~6B active per token,
 native context 262 144.
 
-## 1. Brain (s1, Ryzen AI Max+ 395, 128 GB)
+## Qwen4-35B-A3B
+
+The native Qwen4 profile loads three Q4_K_M shards from
+[`ggml-org/Qwen4-35B-A3B-GGUF`, revision `06c1bf24df22f0045948928730f4ac8169a81f30`](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/06c1bf24df22f0045948928730f4ac8169a81f30).
+Keep the shard filenames and place them together in `deploy/s1/models/qwen4-35b-a3b/`; the loader
+opens the first shard and discovers the other two. The three shards plus the default Q8_0 projector
+occupy 33.51 GB. Add 1.07 GB for the optional Q4_0 MTP head. The GGUF contains the chat template.
+
+Each row gives the SHA-256 and local filename. The setup script verifies the selected files automatically.
+
+```text
+3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c  Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634  Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf
+70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7  Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf
+a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491  mmproj-Qwen4-35B-A3B-Q8_0.gguf
+8dd9648352fd1f95c83998acac8850aa993dc24ced00209708212c1aa08a35a1  mtp-Qwen4-35B-A3B-Q4_0.gguf
+```
+
+## 1. Flash-Next brain (s1, Ryzen AI Max+ 395, 128 GB)
 
 | file | repo | size | sha256 (first 16) |
 |---|---|---|---|

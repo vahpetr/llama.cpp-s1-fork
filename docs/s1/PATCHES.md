@@ -11,8 +11,7 @@ Status column:
 - **v63**: in this tree since v63 (released 2026-10-21; in production 2026-10-21 06:32 to 22:12); "v63, on" / "v63, off" = the default of its knob.
 - **v64**: in this tree since v64 (released 2026-10-21); "v64, on" = on by default.
 
-This tree is v77: fork revision `ba604efa9` (`p16f-tool-limits`), image `vahpetr/llama-cpp-s1-fork:v77`. Every row
-below is still in it. The rows after 0265 (v65-v77, up to 0505) give the title, the patch file and the commit; the status column is the first
+The v77 baseline is fork revision `ba604efa9` (`p16f-tool-limits`), image `vahpetr/llama-cpp-s1-fork:v77`. The v78-qwen4 additions follow the v77 rows. The rows after 0265 (v65-v77, up to 0505) give the title, the patch file and the commit; the status column is the first
 image that carried it. Their knobs are in docs/s1/KNOBS.md, section "Added after patch 0265".
 - **lab image vNN, status unverified**: built into lab image vNN (v19-v30, before the v31 production build); I have not
   re-checked that each of these reached production unchanged.
@@ -478,6 +477,12 @@ records and upstream status live in my private repo; ask if you want one.
 | 0503 | webui: Continue in a conversation with tools runs as the first turn of the agentic flow (a continuation ending in a tool call keeps the call) (`0503-webui-continue-agentic-flow.patch`, 767e24da2) | v77 (class webui) |
 | 0504 | chat: the empty-continuation fresh turn applies to an assistant message only (review r1) (`0504-chat-empty-continuation-assistant-only.patch`, 8756d0b4c) | v77 (class prompt rendering) |
 | 0505 | webui: resumed reply - literal emptiness, saved request settings, plain Continue semantics (review r1) (`0505-webui-resume-literal-empty-snapshot-echo.patch`, ba604efa9) | v77 (class webui) |
+| 0509–0510 | Allow byte-aligned prefix matching with a vision projector and test continuation and cache reuse. Clear speculative state on a slot reset or full prompt recompute (through `eb659d2e1`). | v78-qwen4 |
+| 0512 | Native Qwen4 tokenizer, model graph and GGUF conversion (`bda2a28cc`) | v78-qwen4 |
+| 0513 | Clear the recurrent state at sequence start (`4f9a6738d`) | v78-qwen4 |
+| 0514–0515 | Qwen4 chat template, reasoning efforts and video requests (`947fe129e`), named and allowed tool choices (`e17f89f85`) | v78-qwen4 |
+| 0516–0517 | Optional device-resident MTP prefill rows (`221a283e3`), active-speculator qualification and device-row accounting (`b04dacd07`) | v78-qwen4 |
+| 0518–0519 | Staged Vulkan flash attention with visibility masks (`a85568019`) and opt-in dispatch on supported dense gfx1151 prefill shapes (`ffb9df672`) | v78-qwen4, off by default |
 
 **0227-0240 apply order** on v59 (`a1b6c324e`): 0227, 0228, 0229, 0230, 0231, 0232, **0234, 0233**, 0235, 0236, 0237, 0238,
 0239, 0240 (0233 sits on 0234). Applied with a strict `git am` in that order they reproduce the v60 tree (`845c6fbcd`,

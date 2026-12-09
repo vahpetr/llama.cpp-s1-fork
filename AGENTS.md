@@ -5,9 +5,9 @@ contributor rules for llama.cpp itself are in
 [upstream AGENTS.md](https://github.com/ggml-org/llama.cpp/blob/master/AGENTS.md); they apply to anything sent upstream from here.
 Read README.md first, then docs/s1/KNOBS.md (every flag and env knob) and docs/s1/PATCHES.md (every change, numbered).
 
-This tree is **v77**: fork revision `ba604efa9` (`p16f-tool-limits` = v76 `65e3d8e7f` + patches 0496-0505; v76 = v75 `4a55d9173` + patches 0459-0468, 0487-0495)
-plus the docs and deploy files of this `s1-public` branch. Images `vahpetr/llama-cpp-s1-fork:v77` (brain) and `:v77k` (hands), one image; rollback `:v75` / `:v75k` (v76 was not published). Deploy steps in docs/s1/DEPLOY.md, what the release contains in
-docs/s1/RELEASE-NOTES.md.
+The engine in this tree is `ffb9df672`. The `vahpetr/llama-cpp-s1-fork:v78-qwen4` image serves the
+Qwen3.8 and Qwen4 s1 brain profiles. The numbered stable image and `:latest` use v77 (`ba604efa9`),
+and the hands use `:v77k`. [Deploy steps](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
 
 ## Where the fork's code lives
 

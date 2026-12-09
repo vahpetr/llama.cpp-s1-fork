@@ -1,12 +1,14 @@
 # Running it: two commands per box
 
-Release v77: `:v77` (brain) and `:v77k` (hands) are one image; the composes are the v75 ones with the new tag. The composes mount `models/templates/` of this tree and pass
-`--chat-template-file` (patches 0475/0476); the brain composes also pass `--drift-guard off`.
+The s1 brain profiles use `vahpetr/llama-cpp-s1-fork:v78-qwen4` (engine `ffb9df672`).
+Qwen3.8 uses this checkout's `models/templates/` and a separate MTP head. Native Qwen4 uses the template
+and sparse-attention metadata in its target GGUF. The hands use the stable `:v77k` image.
 
 | file | box | context | image | GTT after load | needs GTT |
 |---|---|---|---|---|---|
-| `s1/docker-compose.brain-1m.yml` | Ryzen AI Max+ 395, 128 GB | 1 048 576, 1 slot | `:v77` | 104 538 MiB (v73 deploy smoke) | 108 GiB |
-| `s1/docker-compose.brain-524k.yml` | Ryzen AI Max+ 395, 128 GB | 525 312, 1 slot | `:v77` | not measured on v73 | less than the 1M profile |
+| `s1/docker-compose.brain-1m.yml` | Ryzen AI Max+ 395, 128 GB | 1 048 576, 1 slot | `:v78-qwen4` | 104 538 MiB (v73 deploy smoke) | 108 GiB |
+| `s1/docker-compose.brain-524k.yml` | Ryzen AI Max+ 395, 128 GB | 525 312, 1 slot | `:v78-qwen4` | not measured on v73 | less than the 1M profile |
+| `s1/docker-compose.brain-qwen4-1m.yml` | Ryzen AI Max+ 395, 128 GB | 1 048 576 native, 1 slot | `:v78-qwen4` | — | tested with 108 GiB |
 | `balkon/docker-compose.hands.yml` | Ryzen 9 7940HS + 780M, 96 GB | 917 504 pool, 5 slots | `:v77k` | not measured on v73 | 78 GiB |
 
 First set the host up ([docs/s1/HOST-TUNING.md](../docs/s1/HOST-TUNING.md)): without the GTT change none of these load.
@@ -17,10 +19,12 @@ Step by step, the upgrade (v60–v76 share v77's disk-cache key; v59 needs an ad
 ## The scripts
 
 ```sh
-git clone https://github.com/vahpetr/llama.cpp-s1-fork && cd llama.cpp-s1-fork
+git clone -b s1-public https://github.com/vahpetr/llama.cpp-s1-fork && cd llama.cpp-s1-fork
 
+BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh  # choose Qwen4 on s1
+# Or choose Qwen3.8 Flash-Next on s1:
 deploy/s1/setup-brain.sh             # s1: 1M brain   (BRAIN_CTX=524k deploy/s1/setup-brain.sh for 524k)
-deploy/balkon/setup-hands.sh         # 780M box: hands
+bash deploy/balkon/setup-hands.sh    # 780M box: hands
 ```
 
 Both are idempotent and resumable (re-run after an interrupted download; finished steps are skipped) and take
@@ -31,9 +35,10 @@ Both are idempotent and resumable (re-run after an interrupted download; finishe
    the profile needs and sets the admission bar to GTT - 3 424 MiB), the Vulkan device on the host and inside the image.
 2. **Download and verify** each file with `hf download <repo> <file> --local-dir models/`, then sha256 against the values
    embedded in the script (as of 2026-10-10; equal to the HF LFS ids). A verified file is not re-hashed unless it changes.
-   - The MTP draft head is dzannotti's full-vocabulary export. My production draft head is a vocabulary-pruned variant built
+   - Qwen4 downloads the pinned GGUF shards and the auxiliary files needed by its selected settings. See [weights and checksums](../docs/s1/WEIGHTS.md#qwen4-35b-a3b).
+   - The Flash-Next MTP draft head is dzannotti's full-vocabulary export. My production draft head is a vocabulary-pruned variant built
      from my own traffic (not published), so the README decode numbers are an upper bound for the public setup.
-   - Brain: mradermacher's i1-Q4_K_M comes as three 40 GB parts. The script downloads one part, appends it, deletes it, then the
+   - Flash-Next brain: mradermacher's i1-Q4_K_M comes as three 40 GB parts. The script downloads one part, appends it, deletes it, then the
      next, so the peak is the 119 GB file + one part (~160 GB free needed in total). Plus the vision projector (0.9 GB) and the
      MTP draft head (2.6 GB).
    - Hands: SC117's IQ3_S shards (55 + 29 GB), a Q8_0 export of the official MTP head (4.1 GB, only as the source of the Q8_0
@@ -42,7 +47,7 @@ Both are idempotent and resumable (re-run after an interrupted download; finishe
 3. **Re-encode (hands only, CPU, a few minutes):** `tools/s1/gguf_hc_q8.py` turns the 290 BF16 `hc_*` tensors into Q8_0 and
    copies `output.weight` + `token_embd.weight` from the Q8_0 head, in one pass. The script checks that exactly those 292
    tensors changed type, compares the result with my file's sha256, and hardlinks the untouched PLE shard (no 29 GB copy).
-4. **Image:** `docker pull vahpetr/llama-cpp-s1-fork:v77` (s1) or `:v77k` (balkon). `BUILD=1` builds it from this tree instead.
+4. **Image:** `docker pull vahpetr/llama-cpp-s1-fork:v78-qwen4` (s1) or `:v77k` (balkon). For a local build, use the archive recipe below.
 5. **Start** the compose file, wait for `/health` (up to 15-20 min; the brain's first start pre-reads the 33 GiB PLE range),
    print the expected GTT and fill time, and smoke-test: `/props` n_ctx, one short completion, `/disk-cache` own key and entries.
 
@@ -51,26 +56,33 @@ Defaults: models in `deploy/<box>/models`, slots and the disk prompt cache in `d
 
 ## The image
 
-The prebuilt images are this tree built with upstream's `.devops/vulkan.Dockerfile`, target `server`; since v76 the runtime
-stage also carries `openssh-client`, `git` and `ripgrep` (for the webui tools and `--tools-runtime ssh:`):
+Pull the profile image for the distributed binaries and runtime. A local Vulkan build uses the `server` target
+from `.devops/vulkan.Dockerfile`. Its runtime package list includes Mesa, Vulkan, ffmpeg and curl. From the
+repository root, with the GPU free, pass only tracked source to Docker. After provisioning weights, select
+your local tag when starting the desired profile:
 
 ```sh
-git archive <rev> | docker build -f .devops/vulkan.Dockerfile --build-arg APP_REVISION=<rev> --label llama.rev=<rev> \
-  --target server -t vahpetr/llama-cpp-s1-fork:v77 -
+git archive HEAD | docker build -f .devops/vulkan.Dockerfile --target server \
+  --build-arg APP_REVISION="$(git rev-parse HEAD)" -t llama-s1:local -
+LLAMA_S1_IMAGE=llama-s1:local docker compose -f deploy/s1/docker-compose.brain-1m.yml up -d --no-build --pull never
 ```
 
-`:v77` = `:v77k` = `:latest` = digest `sha256:2246036010b99dfe036f2ebd2d5e6b6a60cea3d077f10f3d053f207cdf9eee7b`, rev `ba604efa9` (`p16f-tool-limits`; this branch adds docs, deploy files and `tools/s1` on top).
-`:v75` / `:v75k` are the rollback (rev `4a55d9173`, digest `sha256:2294d64d4fc0faa11a57534844aa092fea0f5a7f75506d0bf8d06d95b375a0d6`, same disk-cache key, same compose files):
-`LLAMA_S1_IMAGE=vahpetr/llama-cpp-s1-fork:v75`. v76 has no Hub tag.
-Build with no model loaded on the GPU: on the 128 GB box a build next to a loaded model has run it out of memory.
-`docker compose -f <file> build` does the same from a checkout.
+The stable `:v77`, `:v77k` and `:latest` tags share digest
+`sha256:2246036010b99dfe036f2ebd2d5e6b6a60cea3d077f10f3d053f207cdf9eee7b` (engine `ba604efa9`).
+The previous `:v75` and `:v75k` digest is
+`sha256:2294d64d4fc0faa11a57534844aa092fea0f5a7f75506d0bf8d06d95b375a0d6` (engine `4a55d9173`).
+Use each historical image with its matching [compose revision](../docs/s1/DEPLOY.md#5-rollback).
 
 ## By hand
 
 The compose files work without the scripts: put the files the script would download into `models/` (names in the scripts and
-in docs/s1/WEIGHTS.md), then `docker compose -f <file> up -d`.
+in [WEIGHTS.md](../docs/s1/WEIGHTS.md)), then `docker compose -f <file> up -d`. For Qwen4, place the files under
+`deploy/s1/models/qwen4-35b-a3b/` and run `docker compose -f deploy/s1/docker-compose.brain-qwen4-1m.yml up -d`.
+The endpoint defaults to `http://127.0.0.1:8000`. Set `QWEN4_PORT` for a different port. The compose creates a
+separate slot directory for each Qwen4 context, vision and MTP configuration. Use `QWEN4_CTX` for a shorter
+context, `QWEN4_VISION=0` for text only, or `QWEN4_MTP=1` to enable the Q4_0 draft head.
 
-## First start: what to expect
+## First start with Flash-Next
 
 - **GTT after load** (`cat /sys/bus/pci/devices/<bdf>/mem_info_gtt_used`): brain-1m 104 538 MiB on v73, up to 105 364 MiB over a
   full 1M fill (admission bar 109 216 MiB on my host). `--kv-graph-span 0` reserves the compute buffers for the full span at
