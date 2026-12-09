@@ -234,7 +234,8 @@ static void init_env(mtp_env & env, gguf_context * meta, const env_cfg & cfg) {
     common_set_env("LLAMA_MTP_CATCHUP_ATTN", "");                 // empty = unset
     GGML_ASSERT(env.ctx_dft && "MTP context failed");
 
-    env.params.types                  = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    // The server's explicit --spec-type appends to the default NONE sentinel.
+    env.params.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
     env.params.draft.n_max            = 4;
     env.params.draft.n_min            = cfg.n_min;
     env.params.draft.p_min            = cfg.p_min;
@@ -340,6 +341,66 @@ static void cmp_snap(mtp_env & a, mtp_env & b, const std::string & what) {
     const snap sb = snapshot(b);
     check(eq(sa.dft, sb.dft),     what + ": draft state stream (" + std::to_string(sa.dft.size()) + " B)");
     check(eq(sa.carry, sb.carry), what + ": speculative carry (" + std::to_string(sa.carry.size()) + " B)");
+}
+
+// Compare the GGML row view with the legacy host transfer, including transitions back to split/short batches.
+static void device_rows_case(gguf_context * meta) {
+    mtp_env host, device;
+    const env_cfg cfg = { "0", GGML_TYPE_Q8_0, 512, false };
+    common_set_env("LLAMA_MTP_DEVICE_ROWS", "0");
+    init_env(host, meta, cfg);
+    common_set_env("LLAMA_MTP_DEVICE_ROWS", "1");
+    init_env(device, meta, cfg);
+    common_set_env("LLAMA_MTP_DEVICE_ROWS", "");
+    llama_pos pos = 0;
+    for (const int n : { 64, 64, 101, 3, 64 }) {
+        auto t = tokens(n, 17 + pos);
+        const auto logits_host = feed(host, t, pos);
+        const auto logits_device = feed(device, t, pos);
+        const std::string what = "MTP device prefill " + std::to_string(n) + " @" + std::to_string(pos);
+        check(eq(logits_host, logits_device), what + " target logits");
+        cmp_snap(host, device, what);
+
+        llama_batch b = llama_batch_init(n, 0, 1);
+        for (int i = 0; i < n; ++i) {
+            common_batch_add(b, t[i], pos + i, { 0 }, true);
+        }
+        check(!llama_mtp_prefill_available(host.ctx_tgt.get(), b), what + " host control");
+        check(llama_mtp_prefill_available(device.ctx_tgt.get(), b) == (n == 64), what + " capture/fallback");
+        if (n == 64) {
+            const size_t width = llama_model_n_embd_out(device.model.get());
+            const float * a = llama_get_embeddings_nextn_ith(host.ctx_tgt.get(), n / 2);
+            const float * b_row = llama_get_embeddings_nextn_ith(device.ctx_tgt.get(), n / 2);
+            check(memcmp(a, b_row, width * sizeof(float)) == 0, what + " lazy host row");
+            check(memcmp(llama_get_embeddings_nextn(host.ctx_tgt.get()), llama_get_embeddings_nextn(device.ctx_tgt.get()),
+                    n * width * sizeof(float)) == 0, what + " full host export");
+            b.token[n / 2] = (b.token[n / 2] + 1) % N_VOCAB;
+            check(!llama_mtp_prefill_available(device.ctx_tgt.get(), b), what + " mismatched target batch");
+        }
+        llama_batch_free(b);
+        pos += n;
+        auto dh = draft(host, pos, 7);
+        auto dd = draft(device, pos, 7);
+        check(dh.toks == dd.toks && eq(dh.logits, dd.logits), what + " next draft");
+        common_speculative_accept(host.spec, 0, 2);
+        common_speculative_accept(device.spec, 0, 2);
+        cmp_snap(host, device, what + " accepted carrier");
+    }
+
+    // The media hook carries no text tokens. It must leave the checkpoint carrier untouched.
+    llama_batch media = llama_batch_init(64, llama_model_n_embd_out(device.model.get()), 1);
+    media.n_tokens = 64;
+    const auto before = snapshot(device);
+    check(!llama_mtp_prefill_available(device.ctx_tgt.get(), media), "media bypasses the device row view");
+    check(common_speculative_process(device.spec, media), "media follows the ordinary catch-up hook");
+    const auto after = snapshot(device);
+    check(eq(before.dft, after.dft) && eq(before.carry, after.carry), "media preserves draft KV and MPTH");
+    llama_batch_free(media);
+
+    common_speculative_free(device.spec);
+    device.spec = common_speculative_init(device.params, 1);
+    const auto after_detach = tokens(64, 800);
+    check(eq(feed(host, after_detach, pos), feed(device, after_detach, pos)), "detach releases cached device graphs");
 }
 
 static int argmax(const float * l) {
@@ -1591,6 +1652,13 @@ int main(int argc, char ** argv) {
 
     gguf_context_ptr meta = make_meta(4096);
 
+    if (argc >= 2 && strcmp(argv[1], "--device-rows") == 0) {
+        common_log_set_verbosity_thold(3);
+        device_rows_case(meta.get());
+        llama_backend_free();
+        printf("test-mtp-catchup --device-rows: %s (%d checks)\n", n_fail ? "FAILED" : "OK", n_ok);
+        return n_fail ? 1 : 0;
+    }
     if (argc >= 3 && strcmp(argv[1], "--neg") == 0) {
         return neg_child(meta.get(), argv[2]); // [TAG_MULTISLOT] disposable negative-case process
     }

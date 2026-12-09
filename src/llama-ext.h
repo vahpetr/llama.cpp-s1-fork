@@ -109,6 +109,13 @@ LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 // LLAMA_API float * llama_get_embeddings_ith(struct llama_context * ctx, int32_t i);
 LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
 
+// Single-slot Qwen MTP staging API: contiguous text prefill, unchanged host carry/slot serialization.
+LLAMA_API bool llama_mtp_prefill_enable(struct llama_context * target, struct llama_context * draft);
+LLAMA_API void llama_mtp_prefill_disable(struct llama_context * target, struct llama_context * draft);
+LLAMA_API bool llama_mtp_prefill_available(struct llama_context * target, struct llama_batch batch);
+LLAMA_API int  llama_mtp_prefill_decode(struct llama_context * draft, struct llama_context * target, struct llama_batch batch, const float * carry);
+LLAMA_API void llama_mtp_prefill_read(struct llama_context * target, int32_t first, int32_t count, float * out);
+
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 

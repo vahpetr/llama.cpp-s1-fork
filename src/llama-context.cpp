@@ -1750,13 +1750,101 @@ float * llama_context::get_embeddings_seq(llama_seq_id seq_id) {
     return it->second.data();
 }
 
+static constexpr uint32_t MTP_PREFILL_MIN_TOKENS = 64;
+
+bool llama_context::enable_mtp_prefill(llama_context & draft) {
+    if (model.arch != LLM_ARCH_QWEN4EXP || draft.model.arch != model.arch ||
+        cparams.n_seq_max != 1 || draft.cparams.n_seq_max != 1 || draft.cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP ||
+        mtp_enabled || draft.mtp_source || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE ||
+        !cparams.embeddings_nextn || cparams.embeddings_nextn_masked ||
+        model.hparams.n_embd_out() != draft.model.hparams.n_embd_out() ||
+        model.dev_output() != draft.model.dev_output() || !model.dev_output()) {
+        return false;
+    }
+
+    if (!mtp_rows) {
+        const int64_t rows = std::min(n_ubatch(), draft.n_ubatch());
+        const ggml_init_params init = { ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(init));
+        if (!ctx) {
+            return false;
+        }
+        auto * tensor = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), rows + 1);
+        ggml_set_name(tensor, "mtp_prefill_rows");
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_dev_buffer_type(model.dev_output())));
+        if (!buf) {
+            return false;
+        }
+        mtp_rows_ctx = std::move(ctx);
+        mtp_rows_buf = std::move(buf);
+        mtp_rows = tensor;
+    }
+    mtp_enabled = true;
+    draft.mtp_source = mtp_rows;
+    sched_need_reserve = draft.sched_need_reserve = true;
+    return true;
+}
+
+void llama_context::disable_mtp_prefill(llama_context & draft) {
+    mtp_enabled = false;
+    // Release cached draft graphs which reference this target's row buffer before the contexts can be separated.
+    draft.synchronize();
+    draft.graph_cache_clear();
+    ggml_backend_sched_reset(draft.sched.get());
+    draft.gf_res_prev->reset();
+    draft.gf_res_reserve->reset();
+    draft.mtp_source = nullptr;
+}
+
+bool llama_context::has_mtp_prefill(const llama_batch & batch) const {
+    if (!mtp_enabled || mtp_rows_count == 0 || batch.n_tokens != mtp_rows_count || !batch.pos || !batch.token) {
+        return false;
+    }
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.pos[i] != mtp_first_pos + i || batch.token[i] != mtp_tokens[i] ||
+            (batch.n_seq_id && batch.n_seq_id[i] != 1) || (batch.seq_id && (!batch.seq_id[i] || batch.seq_id[i][0] != 0))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void llama_context::read_mtp_prefill(int32_t first, int32_t count, float * out) {
+    GGML_ASSERT(first >= 0 && count > 0 && first <= mtp_rows_count - count);
+    synchronize();
+    ggml_backend_tensor_get(mtp_rows, out, (first + 1)*mtp_rows->nb[1], count*mtp_rows->nb[1]);
+}
+
+int llama_context::decode_mtp_prefill(llama_context & target, const llama_batch & input, const float * carry) {
+    GGML_ASSERT(target.has_mtp_prefill(input) && mtp_source == target.mtp_rows && carry && !mtp_reading);
+    target.synchronize(); // includes the graph copy of target rows 1..N
+    ggml_backend_tensor_set(target.mtp_rows, carry, 0, target.mtp_rows->nb[1]);
+    llama_batch batch = input;
+    batch.embd = nullptr; // token input with the hidden states provided by the device view
+    mtp_reading = true;
+    mtp_read_pos = batch.pos[0];
+    const int rc = decode(batch);
+    synchronize(); // release the borrowed rows on success, partial decode, or abort
+    mtp_reading = false;
+    return rc;
+}
+
 float * llama_context::get_embeddings_nextn() {
+    if (mtp_rows_count > 0 && !mtp_host_valid) {
+        read_mtp_prefill(0, mtp_rows_count, embd_nextn.data);
+        mtp_host_valid = true;
+    }
     output_reorder();
 
     return embd_nextn.data;
 }
 
 float * llama_context::get_embeddings_nextn_ith(int32_t i) {
+    if (mtp_rows_count > 0 && !mtp_host_valid && i >= 0 && i < mtp_rows_count) {
+        float * out = embd_nextn.data + (size_t) i * model.hparams.n_embd_out();
+        read_mtp_prefill(i, 1, out);
+        return out;
+    }
     output_reorder();
 
     try {
@@ -3188,6 +3276,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    mtp_rows_count = 0;
+    mtp_host_valid = false;
     const bool prof = sched_prof_enabled();
 
     // pre = batch init + memory init_batch (slot search) + output_reserve, ubatches = the ubatch loop,
@@ -3414,7 +3504,24 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
         ggml_status status;
 
+        // A token-only prefill in a single contiguous ubatch has the same row order in both contexts.
+        mtp_writing = mtp_enabled && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
+                batch_inp.token && !batch_inp.embd && batch_inp.pos && ubatch.token && !ubatch.embd &&
+                ubatch.n_tokens >= MTP_PREFILL_MIN_TOKENS &&
+                (int32_t) ubatch.n_tokens == batch_inp.n_tokens && ubatch.n_tokens < mtp_rows->ne[1] &&
+                ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == 0;
+        for (uint32_t i = 0; mtp_writing && i < ubatch.n_tokens; ++i) {
+            mtp_writing = ubatch.pos[i] == batch_inp.pos[0] + (llama_pos) i &&
+                    ubatch.pos[i] == batch_inp.pos[i] && ubatch.token[i] == batch_inp.token[i];
+        }
+        if (mtp_reading) {
+            mtp_read_offset = ubatch.pos[0] - mtp_read_pos;
+            GGML_ASSERT(mtp_read_offset >= 0 && mtp_read_offset + ubatch.n_tokens <= (uint32_t) batch_inp.n_tokens);
+        }
+        const bool wrote_mtp = mtp_writing;
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        mtp_writing = false;
+        mtp_read_offset = -1;
 
         int64_t t_prof_outputs_us = 0;
         if (prof) {
@@ -3549,7 +3656,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
             const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
 
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+            if (wrote_mtp && t_h_nextn) {
+                mtp_rows_count = (int32_t) ubatch.n_tokens;
+                mtp_first_pos = ubatch.pos[0];
+                mtp_tokens.assign(ubatch.token, ubatch.token + ubatch.n_tokens);
+            } else if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
@@ -4054,7 +4165,14 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    if (n_seqs == 1 && n_tokens >= MTP_PREFILL_MIN_TOKENS) {
+        if (mtp_enabled && n_tokens < mtp_rows->ne[1]) {
+            gparams.mtp_write = mtp_rows;
+        } else if (mtp_source && n_tokens < mtp_source->ne[1]) {
+            gparams.mtp_read = mtp_source;
+        }
+    }
 
     res->reset();
 
@@ -4099,6 +4217,9 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.mtp_write   =*/ mtp_writing ? mtp_rows : nullptr,
+        /*.mtp_read    =*/ mtp_read_offset >= 0 ? mtp_source : nullptr,
+        /*.mtp_read_offset =*/ std::max(0, mtp_read_offset),
     };
 }
 
@@ -5523,6 +5644,22 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
+}
+
+bool llama_mtp_prefill_enable(llama_context * target, llama_context * draft) {
+    return target->enable_mtp_prefill(*draft);
+}
+void llama_mtp_prefill_disable(llama_context * target, llama_context * draft) {
+    target->disable_mtp_prefill(*draft);
+}
+bool llama_mtp_prefill_available(llama_context * target, llama_batch batch) {
+    return target->has_mtp_prefill(batch);
+}
+int llama_mtp_prefill_decode(llama_context * draft, llama_context * target, llama_batch batch, const float * carry) {
+    return draft->decode_mtp_prefill(*target, batch, carry);
+}
+void llama_mtp_prefill_read(llama_context * target, int32_t first, int32_t count, float * out) {
+    target->read_mtp_prefill(first, count, out);
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {

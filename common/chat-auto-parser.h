@@ -53,7 +53,8 @@ namespace autoparser {
 
 struct generation_params {
     json                                  messages;
-    json                                  tools;
+    json                                  tools;          // functions accepted by the parser
+    json                                  prompt_tools;   // all declared tools when a choice restricts the parser
     common_chat_tool_choice               tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
     json                                  json_schema;
     bool                                  parallel_tool_calls = true;

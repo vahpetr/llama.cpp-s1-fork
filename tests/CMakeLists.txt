@@ -234,6 +234,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # [TAG_MTP_QSA] the same paired replay over the sparse MTP draft memory (indexer K in the draft state; stage 3), with
     # the prod QSA env; -mu0: LLAMA_MTP_QSA_MAX_UBATCH=0, the old graph runs every catch-up through the QSA selection
     set(MTP_QSA_TEST_ENV "LLAMA_MTP_QSA=1;LLAMA_QSA_POOLED_CACHE=1;LLAMA_QSA_COMPACT_BIAS=1;LLAMA_QSA_CENSUS_INC=1;LLAMA_QSA_INPUTS_INC=1;LLAMA_QSA_POOL_REMAP=copy;LLAMA_QSA_CHUNK=256;LLAMA_KQ_VIS=1;LLAMA_QSA_VIS=1;LLAMA_QSA_PREFILL=indexed")
+    llama_test(test-mtp-catchup NAME test-mtp-device-rows ARGS --device-rows LABEL mtp)
+    llama_test(test-mtp-catchup NAME test-mtp-device-rows-qsa ARGS --device-rows LABEL mtp)
+    set_tests_properties(test-mtp-device-rows-qsa PROPERTIES ENVIRONMENT "${MTP_QSA_TEST_ENV}")
     llama_test(test-mtp-catchup NAME test-mtp-catchup-qsa LABEL mtp)
     set_tests_properties(test-mtp-catchup-qsa PROPERTIES ENVIRONMENT "${MTP_QSA_TEST_ENV}")
     llama_test(test-mtp-catchup NAME test-mtp-catchup-qsa-mu0 LABEL mtp)

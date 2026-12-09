@@ -862,6 +862,11 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // Single-slot Qwen MTP prefill. The target writes rows 1..N and the draft reads rows 0..N-1.
+    ggml_tensor * mtp_write = nullptr;
+    ggml_tensor * mtp_read  = nullptr;
+    int64_t mtp_read_offset = 0;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -929,6 +934,7 @@ struct llm_graph_params {
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
+            mtp_write == other.mtp_write && mtp_read == other.mtp_read && mtp_read_offset == other.mtp_read_offset &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             arch  == other.arch  &&
             gtype == other.gtype &&

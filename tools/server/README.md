@@ -1415,6 +1415,8 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 
 `parse_tool_calls`: Whether to parse the generated tool call.
 
+`tool_choice` accepts `"auto"`, `"none"`, `"required"`, or a named function such as `{"type":"function","function":{"name":"get_weather"}}`. To restrict calls to a subset, use `{"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[{"type":"function","function":{"name":"get_weather"}}]}}`. The subset mode can also be `"required"`. Each name must identify exactly one entry in `tools`.
+
 `parallel_tool_calls` : Whether to enable parallel/multiple tool calls (only supported on some models, verification is based on jinja template).
 
 For multimodal input (typed content, `messages[i].content[j]`):
@@ -1425,8 +1427,8 @@ For multimodal input (typed content, `messages[i].content[j]`):
     - Either `input_audio.data` or `input_audio.url` can be specified, can be a remote URL, raw base64 or path to local file
     - Accepts formats supported by `miniaudio` (mp3, wav, flac)
     - `input_audio.format` will be ignored, the file format will be determined automatically
-- If `type == "input_video"`:
-    - Either `input_video.data` or `input_video.url` can be specified, can be a remote URL, raw base64 or path to local file
+- If `type == "input_video"` or `type == "video_url"`:
+    - Under the matching key, specify `data` or `url`. Supported inputs include a remote URL, raw base64, a `data:video/...;base64,...` URI, or a local file URL.
     - Accepts formats supported by `ffmpeg`
 - Note: for local file, make sure to set `--media-path`. File path must be prefixed by `file://`
 

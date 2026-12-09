@@ -807,6 +807,13 @@ struct server_slot {
 
         mem.seq_rm(id, -1, -1);
 
+        // [TAG_SPEC_RESET] (W4 2026-11-08) a cleared sequence starts with the drafter's construction state: the carry and
+        //   verify rows of the previous request must not survive an erase, a new-task reuse or an eviction (with MTP on
+        //   at T=0 the output depended on the previous request). disk_load() restores the entry's carry after this
+        if (spec) {
+            common_speculative_reset_state(spec, id);
+        }
+
         prompt.clear();
     }
 
@@ -3115,7 +3122,7 @@ private:
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
                 auto it = params_base.default_template_kwargs.find("preserve_reasoning");
-                bool supported = caps.at("supports_preserve_reasoning");
+                bool supported = caps.at("supports_preserve_reasoning").get<bool>();
                 bool enabled = it != params_base.default_template_kwargs.end();
                 if (supported && !enabled) {
                     SRV_INF("%s", "chat template supports preserving reasoning, consider enabling it via --reasoning-preserve\n");
@@ -3494,8 +3501,8 @@ private:
         if (!m.active() || slot.prompt.tokens.empty()) {
             return;
         }
-        const llama_tokens & C = slot.prompt.tokens.get_tokens();
-        const llama_tokens & N = task.tokens.get_tokens();
+        const llama_tokens & C = slot.prompt.tokens.get_raw_tokens(); // media -> LLAMA_TOKEN_NULL
+        const llama_tokens & N = task.tokens.get_raw_tokens();
         const size_t n_lcp = slot.prompt.tokens.get_common_prefix(task.tokens);
 
         // (review r1 6) the selection's walk of this very pair when the slot's cache did not change since
@@ -7256,6 +7263,12 @@ private:
                             slot.prompt.partial      = false; // [TAG_PARTIAL_PROMPT] the draft side is rebuilt too
                             slot.prompt.draft_gap    = 0;     // [TAG_DRAFT_PARTIAL]
                             slot.prompt.adopted_from.clear(); // [TAG_DISK_ADOPT] recomputed, not the adopted state
+                            // [TAG_SPEC_RESET] (astra 0510 r1 M1) a full recompute (cache_prompt false, no common prefix)
+                            //   starts the drafter from its construction state as prompt_clear() does; a prefix kept at
+                            //   n_past > 0 keeps its carry (R241: equal draft state only)
+                            if (slot.spec) {
+                                common_speculative_reset_state(slot.spec, slot.id);
+                            }
                         }
 
                         // [TAG_TURN_BOUNDARY] the user-message starts of the prompt this slot is about to hold: the
@@ -7346,6 +7359,9 @@ private:
                         slot.prompt.draft_gap    = 0;     // [TAG_DRAFT_PARTIAL]
                         slot.prompt.adopted_from.clear(); // [TAG_DISK_ADOPT]
                         cache_pin_setup(slot, 0); // [TAG_CACHE_PIN] (review m1) re-arm: the prefix is re-processed
+                        if (slot.spec) {
+                            common_speculative_reset_state(slot.spec, slot.id); // [TAG_SPEC_RESET] full recompute from 0
+                        }
 
                         slot.stats.n_prompt_cached = 0;
 
