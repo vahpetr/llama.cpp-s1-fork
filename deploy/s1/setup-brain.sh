@@ -196,8 +196,9 @@ if want up; then
     run docker compose -f "$COMPOSE" up -d
     info "expected: $EXPECT"
     if [ "$DRY_RUN" = 0 ]; then
-        wait_health "$PORT" 900
-        smoke "$PORT"
+        # Probe this server directly, including when its published port is bound to a specific interface.
+        wait_health 8000 900 docker exec "$CONTAINER"
+        smoke 8000 docker exec "$CONTAINER"
     fi
     log "done - webui at http://<this host>:$PORT/ , logs: docker logs -f $CONTAINER"
 fi

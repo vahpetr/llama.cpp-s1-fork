@@ -14,7 +14,10 @@ services:
     stop_grace_period: 90s
     devices: ["/dev/dri:/dev/dri"]
     group_add: ["${VIDEO_GID:-44}", "${RENDER_GID:-992}"]
-    ports: ["${QWEN4_BIND:-127.0.0.1}:${QWEN4_PORT:-8000}:8000"]
+    ports:
+      - target: 8000
+        published: "${QWEN4_PORT:-8000}"
+        host_ip: "${QWEN4_BIND:-127.0.0.1}"
     post_start:
       - command:
           - /bin/sh

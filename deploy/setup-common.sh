@@ -139,25 +139,28 @@ fetch() {
 
 # ---- start + smoke ---------------------------------------------------------------------------------------------------
 
-# wait_health PORT TIMEOUT_S
+# wait_health PORT TIMEOUT_S [command prefix, e.g. docker exec CONTAINER]
 wait_health() {
     local port="$1" t="$2" i=0
-    info "waiting for http://127.0.0.1:$port/health (up to $t s) ..."
+    shift 2
+    info "waiting for http://127.0.0.1:$port/health${*:+ via $*} (up to $t s) ..."
     while [ $i -lt "$t" ]; do
-        if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then info "healthy after ${i}s"; return 0; fi
+        if "$@" curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then info "healthy after ${i}s"; return 0; fi
         sleep 5; i=$((i + 5))
     done
     die "the server did not become healthy; check: docker logs $CONTAINER"
 }
 
+# smoke PORT [command prefix]
 smoke() {
     local port="$1"
+    shift
     log "smoke test"
-    info "n_ctx: $(curl -s "http://127.0.0.1:$port/props" | python3 -c 'import sys, json; d = json.load(sys.stdin); print(d.get("default_generation_settings", {}).get("n_ctx", "?"))' 2>/dev/null || echo '?')"
-    info "reply: $(curl -s "http://127.0.0.1:$port/v1/chat/completions" -H 'Content-Type: application/json' \
+    info "n_ctx: $("$@" curl -s "http://127.0.0.1:$port/props" | python3 -c 'import sys, json; d = json.load(sys.stdin); print(d.get("default_generation_settings", {}).get("n_ctx", "?"))' 2>/dev/null || echo '?')"
+    info "reply: $("$@" curl -s "http://127.0.0.1:$port/v1/chat/completions" -H 'Content-Type: application/json' \
         -d '{"messages":[{"role":"user","content":"Reply with one word: ready"}],"max_tokens":16,"temperature":0}' \
         | python3 -c 'import sys, json; print(json.load(sys.stdin)["choices"][0]["message"]["content"].strip()[:60])' 2>/dev/null || echo FAILED)"
-    info "disk cache: $(curl -s "http://127.0.0.1:$port/disk-cache" | python3 -c 'import sys, json; d = json.load(sys.stdin); print("own key", d.get("key", d.get("own_key", "?")), "entries", d.get("n_entries", d.get("entries", "?")))' 2>/dev/null || echo 'not enabled')"
+    info "disk cache: $("$@" curl -s "http://127.0.0.1:$port/disk-cache" | python3 -c 'import sys, json; d = json.load(sys.stdin); print("own key", d.get("key", d.get("own_key", "?")), "entries", d.get("n_entries", d.get("entries", "?")))' 2>/dev/null || echo 'not enabled')"
     if [ -n "${GTT_USED_PATH:-}" ] && [ -r "$GTT_USED_PATH" ]; then
         info "GTT used now: $(( $(cat "$GTT_USED_PATH") / 1048576 )) MiB"
     fi
