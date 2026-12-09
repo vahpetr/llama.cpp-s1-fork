@@ -1,8 +1,11 @@
-# Running it: two commands per box
+# Running the Qwen3.8 Flash-Next brain and 780M hands
 
-The s1 brain profiles use `vahpetr/llama-cpp-s1-fork:v78-qwen4` (engine `ffb9df672`).
-Qwen3.8 uses this checkout's `models/templates/` and a separate MTP head. Native Qwen4 uses the template
-and sparse-attention metadata in its target GGUF. The hands use the stable `:v77k` image.
+On s1, `deploy/s1/setup-brain.sh` starts **Qwen3.8 Flash-Next at 1M** by default. Use
+`BRAIN_CTX=524k` for its smaller context. To select the optional native Qwen4 profile in setup, use
+`BRAIN_MODEL=qwen4`. All three profiles run with image `vahpetr/llama-cpp-s1-fork:v78-qwen4`
+(engine `ffb9df672`). Flash-Next uses this checkout's templates and a separate MTP head.
+Native Qwen4 reads the template and sparse-attention metadata from its target GGUF.
+The Radeon 780M hands use the stable `:v77k` image.
 
 | file | box | context | image | GTT after load | needs GTT |
 |---|---|---|---|---|---|
@@ -21,11 +24,12 @@ Step by step, the upgrade (v60–v76 share v77's disk-cache key; v59 needs an ad
 ```sh
 git clone -b s1-public https://github.com/vahpetr/llama.cpp-s1-fork && cd llama.cpp-s1-fork
 
-BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh  # choose Qwen4 on s1
-# Or choose Qwen3.8 Flash-Next on s1:
-deploy/s1/setup-brain.sh             # s1: 1M brain   (BRAIN_CTX=524k deploy/s1/setup-brain.sh for 524k)
-bash deploy/balkon/setup-hands.sh    # 780M box: hands
+deploy/s1/setup-brain.sh                # on s1: default Qwen3.8 Flash-Next, 1M
 ```
+
+For the 524k Flash-Next profile, run `BRAIN_CTX=524k deploy/s1/setup-brain.sh`.
+To select native Qwen4 instead, run `BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh`.
+On the 780M hands box, run `bash deploy/balkon/setup-hands.sh`.
 
 Both are idempotent and resumable (re-run after an interrupted download; finished steps are skipped) and take
 `--dry-run` (print every step and size, change nothing) and `--only download|encode|up`. What they do:

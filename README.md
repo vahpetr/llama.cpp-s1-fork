@@ -1,17 +1,19 @@
-# llama.cpp for Strix Halo — Qwen4 and Qwen3.8 Flash-Next on Vulkan
+# llama.cpp for Strix Halo — Qwen3.8 Flash-Next on Vulkan
 
-The s1 brain image `vahpetr/llama-cpp-s1-fork:v78-qwen4` runs Qwen4-35B-A3B and Qwen3.8-Flash-Next
-on an AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151, 128 GB) with Vulkan/RADV. Each brain profile uses one slot.
+The default s1 brain runs **Qwen3.8-Flash-Next Uncensored i1-Q4_K_M** in one 1,048,576-token slot on an
+AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151, 128 GB) with Vulkan/RADV. Run `deploy/s1/setup-brain.sh`
+for this profile. Choose `BRAIN_CTX=524k` for the smaller Flash-Next context. The same engine image,
+`vahpetr/llama-cpp-s1-fork:v78-qwen4`, also supports **Qwen4-35B-A3B** when explicitly selected.
 
 | Model | Context | Setup |
 |---|---:|---|
-| Qwen4-35B-A3B Q4_K_M | 1,048,576 native | `BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh` |
-| Qwen3.8-Flash-Next Uncensored i1-Q4_K_M | 1,048,576 with YaRN | `deploy/s1/setup-brain.sh` |
+| Qwen3.8-Flash-Next Uncensored i1-Q4_K_M (default) | 1,048,576 with YaRN | `deploy/s1/setup-brain.sh` |
 | Qwen3.8-Flash-Next Uncensored i1-Q4_K_M | 525,312 with YaRN | `BRAIN_CTX=524k deploy/s1/setup-brain.sh` |
+| Qwen4-35B-A3B Q4_K_M (optional) | 1,048,576 native | `BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh` |
 
-Qwen4 uses its embedded template, native sparse-attention metadata and vision projector. MTP is opt-in.
-The separate Qwen3.8 profiles use the Flash-Next template and MTP head. The `:v78-qwen4` engine
-(`ffb9df672`) includes the v78 drafter-reset fixes, native Qwen4 support and an optional Vulkan prefill kernel.
+Both Flash-Next profiles use the Flash-Next template and MTP head. Engine `ffb9df672` includes the
+v78 drafter-reset fixes and an optional Vulkan prefill kernel for Flash-Next. The native Qwen4
+profile uses its embedded template, sparse-attention metadata and vision projector. Qwen4 MTP is opt-in.
 The numbered stable image and `:latest` are v77, and the Radeon 780M hands use `:v77k`.
 [Deployment and rollback](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
 
@@ -98,7 +100,7 @@ not tested.
 
 ```sh
 git clone -b s1-public https://github.com/vahpetr/llama.cpp-s1-fork && cd llama.cpp-s1-fork
-deploy/s1/setup-brain.sh --dry-run && deploy/s1/setup-brain.sh           # Strix Halo: 1M brain (BRAIN_CTX=524k for 524k)
+deploy/s1/setup-brain.sh --dry-run && deploy/s1/setup-brain.sh           # Strix Halo: default Qwen3.8 Flash-Next 1M brain
 bash deploy/balkon/setup-hands.sh --dry-run && bash deploy/balkon/setup-hands.sh   # Radeon 780M: 5-slot hands
 ```
 
