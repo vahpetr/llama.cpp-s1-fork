@@ -43,6 +43,242 @@ static server_cache_key_parts parts() {
     return p;
 }
 
+// [TAG_DISK_DIRECT] Feed the real map reader the callback cuts used by the library, without a GPU or model.
+// Independent format-8 vectors: one inline byte 0x27, a 4 MiB blob of 0xa5 and a 64 KiB tail of 0x5a.
+struct server_disk_read_test {
+    static void overlap(const std::string & fp, const fs::path & root) {
+        // Real files, seals, header checks and decoding. Only the allocator is
+        // synthetic. No model, GPU, server or intentional resource pressure.
+        using pair = server_disk_cache::ckpt_pair;
+        setenv("LLAMA_DISK_CACHE_DIRECT_BLOCK", "1", 1);
+        setenv("LLAMA_DISK_CACHE_TIMING", "1", 1);
+        setenv("LLAMA_Q38_CKPT_OVERLAP", "abba", 1);
+        server_disk_cache s(root.string(), 1ull << 30, 8, 30, fp, false, 0.5f, 8, 8);
+        s.init();
+        s.set_test_hooks(false);
+        CHECK(!s.overlap_enabled());
+        s.set_test_hooks(true);
+        for (bool on : { false, true, true, false, false, true, true, false }) {
+            CHECK(s.overlap_enabled() == on && s.direct_blocks());
+            ++s.n_loads;
+        }
+        s.n_loads = 1;
+        s.desc_key = "0123456789abcdef";
+        s.desc_tgt_full = "1234567890abcdef";
+        s.desc_dft_full = "abcdef1234567890";
+        server_disk_cache_entry e;
+        e.id = "0000000000000001";
+        e.version = 8;
+        e.desc_full = s.desc_key;
+        e.bytes = 2ull << 30;
+        e.has_dft = true;
+        e.draft_cover = 8192;
+        e.tokens = server_tokens(llama_tokens(8192, 77), false);
+        const auto envelope = [&](const char * ext, const std::string & h) {
+            std::ofstream m(s.path(e.id, ext), std::ios::binary | std::ios::trunc);
+            const auto put = [&](auto n) { m.write(reinterpret_cast<const char *>(&n), sizeof(n)); };
+            put(uint32_t(0x3350414d)); put(uint32_t(2)); put(uint32_t(h.size())); m << h; put(uint64_t(1) << 30);
+            CHECK(m.good());
+        };
+        common_prompt_checkpoint c = {};
+        c.pos_min = 0;
+        c.data_tgt.assign(5000, 17);
+        c.data_spec = { 4, 5, 6 };
+        for (int n : { 64, 128 }) {
+            c.n_tokens = n; c.pos_max = n - 1;
+            const std::string key = e.tokens.prefix_keys({(size_t)n})[0];
+            bool written = false;
+            CHECK(s.ckpt_store(key, c, &written) && written);
+            e.ckpt_keys.push_back(key);
+        }
+        int checks = 0, binds = 0, releases = 0;
+        bool pressure = true, fail_bind = false;
+        const auto prepare = [&](pair & work) {
+            work.discard = [&] { ++releases; };
+            return s.prefetch_pair(work, e, e.ckpt_keys, [&](uint32_t n, uint64_t bytes, bool check) {
+                CHECK(n == 8192 && bytes == (1ull << 30));
+                if (check) { ++checks; return !pressure; }
+                ++binds;
+                return !fail_bind;
+            });
+        };
+        envelope(".tgt", "wrong");
+        envelope(".dft", s.desc_dft_full);
+        { pair w; CHECK(!prepare(w)); }
+        envelope(".tgt", s.desc_tgt_full);
+        e.adopted_from = "foreign";
+        { pair w; CHECK(!prepare(w)); }
+        e.adopted_from.clear();
+        --e.draft_cover;
+        { pair w; CHECK(!prepare(w)); }
+        ++e.draft_cover;
+        CHECK(checks == 0 && binds == 0);
+        { pair w; CHECK(!prepare(w)); }
+        CHECK(checks == 1 && binds == 0);
+        pressure = false;
+        fail_bind = true;
+        bool refused = false;
+        try { pair w; prepare(w); } catch (const std::runtime_error &) { refused = true; }
+        CHECK(refused && binds == 1 && releases == 0);
+        fail_bind = false;
+        {
+            pair w;
+            CHECK(prepare(w));
+            for (int i : {0,1}) {
+                common_prompt_checkpoint a, b;
+                const auto & key = e.ckpt_keys[i];
+                CHECK(s.deep_get(key, a) && s.deep_get_checked(key, b, nullptr, false, &w.files[i]));
+                CHECK(a.n_tokens == b.n_tokens && a.pos_min == b.pos_min && a.pos_max == b.pos_max &&
+                      a.flags_tgt == b.flags_tgt && a.flags_dft == b.flags_dft &&
+                      a.data_tgt == b.data_tgt && a.data_dft == b.data_dft && a.data_spec == b.data_spec);
+            }
+            w.bound = false; // success transfers ownership to the live slot
+        }
+        CHECK(binds == 2 && releases == 0);
+        {
+            pair w; CHECK(prepare(w));
+            common_prompt_checkpoint out;
+            bool io = false;
+            CHECK(!s.deep_get_checked(e.ckpt_keys[0], out, &io, false, &w.files[1]) && io);
+        }
+        CHECK(releases == 1);
+        const auto key = e.ckpt_keys.back();
+        const auto path = s.ckpt_path(key);
+        fs::resize_file(path, 31);
+        {
+            pair w; CHECK(prepare(w));
+            common_prompt_checkpoint out;
+            bool io = false;
+            CHECK(!s.deep_get_checked(key, out, &io, false, &w.files[1]) && !io && !fs::exists(path));
+        }
+        CHECK(releases == 2);
+        const auto keep = e.ckpt_keys.front();
+        // A stale size in the index must not cause an unbounded allocation or deletion.
+        fs::resize_file(s.ckpt_path(keep), (128u << 20) + 1);
+        bool written = false;
+        CHECK(s.ckpt_store(key, c, &written) && written);
+        {
+            pair w; CHECK(prepare(w));
+            common_prompt_checkpoint out;
+            bool io = false;
+            CHECK(!s.deep_get_checked(keep, out, &io, false, &w.files[0]) && io && s.ckpts.count(keep));
+        }
+        CHECK(releases == 3);
+        unsetenv("LLAMA_Q38_CKPT_OVERLAP");
+        printf("Q38 overlap: sealed pair, ABBA, bounds, pressure, admission rollback, IO and corruption checked\n");
+    }
+
+    static void run(const std::string & fp) {
+        const std::string large = "3969be055c643963bd95989f01e16ae2-4194304";
+        const std::string tail  = "a66e657439eef5059dd4d7f6a9703c37-65536";
+        const std::string first(4u << 20, char(0xa5)), last(64u << 10, char(0x5a));
+        const std::string expected = char(0x27) + first + last;
+        for (const char * name : { "LLAMA_DISK_CACHE_DIRECT_BLOCK", "LLAMA_DISK_CACHE_TIMING", "LLAMA_Q38_PP_TRACE",
+                                   "LLAMA_Q38_CKPT_RECYCLE", "LLAMA_Q38_CKPT_OVERLAP" }) {
+            CHECK(server_disk_cache_env_neutral(std::string(name) + "=1"));
+            CHECK(server_cache_env_digest({std::string(name) + "=1"}) == "-");
+        }
+        CHECK(!server_disk_cache_env_neutral("LLAMA_TOOL_PREFILL=1"));
+        CHECK(server_cache_env_digest({"LLAMA_TOOL_PREFILL=1"}) != "-");
+        CHECK(server_cache_env_digest({"LLAMA_TOOL_PREFILL=1", "LLAMA_DISK_CACHE_DIRECT_BLOCK=abba",
+                                       "LLAMA_DISK_CACHE_TIMING=1", "LLAMA_Q38_PP_TRACE=1"}) ==
+              server_cache_env_digest({"LLAMA_TOOL_PREFILL=1"}));
+        char tmp[] = "/tmp/llama-disk-read-XXXXXX";
+        if (!mkdtemp(tmp)) { CHECK(false); return; }
+        const fs::path root(tmp);
+        for (const char * mode : { "0", "1", "abba" }) {
+            setenv("LLAMA_DISK_CACHE_DIRECT_BLOCK", mode, 1);
+            setenv("LLAMA_DISK_CACHE_TIMING", "1", 1);
+            server_disk_cache s((root / mode).string(), 1ull << 30, 8, 30, fp, false, 0.5f, 8, 8);
+            s.init();
+            if (!strcmp(mode, "abba")) {
+                s.set_test_hooks(false);
+                CHECK(!s.direct_blocks());
+                s.set_test_hooks(true);
+                for (bool expected_direct : { false, true, true, false, false, true, true, false }) {
+                    CHECK(s.direct_blocks() == expected_direct);
+                    ++s.n_loads;
+                }
+                continue;
+            }
+            CHECK(s.direct_blocks() == !strcmp(mode, "1"));
+            const auto map = (root / "state.tgt").string();
+            const auto write_map = [&](size_t count) {
+                std::ofstream m(map, std::ios::binary | std::ios::trunc);
+                const auto put = [&](auto n) { m.write(reinterpret_cast<const char *>(&n), sizeof(n)); };
+                const auto str = [&](const std::string & v) { put(uint32_t(v.size())); m << v; };
+                put(uint32_t(0x3350414d)); put(uint32_t(2)); str("h"); put(uint64_t(count));
+                put(uint8_t(0)); put(uint64_t(1)); put(uint8_t(0x27)); str("b9a35e2723e2d5edf8c6cc19422e0feb-1");
+                put(uint8_t(1)); str(large); put(uint8_t(1)); str(tail); put(uint8_t(255));
+                CHECK(m.good());
+            };
+            const auto put_blob = [&](const std::string & key, const std::string & body) {
+                if (s.blk_own.insert(key).second) { s.blob_bytes += body.size(); }
+                s.blobs[key] = body.size();
+                std::ofstream(s.blob_path(key), std::ios::binary) << body;
+            };
+            put_blob(large, first);
+            put_blob(tail, last);
+            const server_disk_cache::stream_rule rule{"h", "", false, false};
+            const auto read = [&](size_t cut) {
+                std::string data(expected.size(), 0);
+                const auto result = s.read_stream(map, rule, [&](const llama_state_seq_reader & r) {
+                    if ((cut && !r.read(data.data(), cut)) || !r.read(data.data() + cut, data.size() - cut)) {
+                        return SERVER_DISK_LOAD_OTHER;
+                    }
+                    CHECK(data == expected);
+                    return SERVER_DISK_LOAD_OK;
+                });
+                return result;
+            };
+            write_map(expected.size());
+            for (size_t cut : { size_t(0), size_t(1), size_t(17), first.size(), first.size() + 1, expected.size() - 1 }) {
+                CHECK(read(cut) == SERVER_DISK_LOAD_OK);
+            }
+            CHECK(s.read_stream(map, rule, [](const llama_state_seq_reader &) { return SERVER_DISK_LOAD_CAPACITY; })
+                    == SERVER_DISK_LOAD_CAPACITY);
+            write_map(expected.size() + 1);
+            CHECK(read(0) == SERVER_DISK_LOAD_INVALID); // envelope length
+            write_map(expected.size());
+            std::ofstream(map, std::ios::app).put('x');
+            CHECK(read(0) == SERVER_DISK_LOAD_INVALID); // suffix
+            write_map(expected.size());
+            const std::string path = s.blob_path(large);
+            std::fstream(path, std::ios::binary | std::ios::in | std::ios::out).put('x');
+            CHECK(read(0) == SERVER_DISK_LOAD_INVALID && !fs::exists(path));
+            put_blob(large, first);
+            fs::resize_file(path, first.size() - 1);
+            CHECK(read(0) == SERVER_DISK_LOAD_INVALID && !fs::exists(path));
+            put_blob(large, first);
+            fs::remove(path);
+            fs::create_directory(path); // IO failure: neither eviction nor corruption
+            CHECK(read(0) == SERVER_DISK_LOAD_OTHER && s.blobs.count(large) && fs::is_directory(path));
+
+            server_prompt p;
+            p.tokens = server_tokens(llama_tokens(64, 55), false);
+            common_prompt_checkpoint c, restored;
+            c.n_tokens = 32; c.pos_min = 0; c.pos_max = 31;
+            c.data_tgt.assign(first.begin(), first.end());
+            c.data_dft.assign(last.begin(), last.end());
+            c.data_spec = { 1, 0, 2 };
+            s.deep_put(p, c, server_deep_ref::DEEP_KIND_ANCHOR);
+            CHECK(!p.deep.empty());
+            if (!p.deep.empty()) {
+                const auto key = p.deep.front().key;
+                CHECK(s.deep_get(key, restored) && restored.data_tgt == c.data_tgt &&
+                      restored.data_dft == c.data_dft && restored.data_spec == c.data_spec);
+                fs::resize_file(s.ckpt_path(key), first.size());
+                CHECK(!s.deep_get(key, restored));
+            }
+        }
+        overlap(fp, root / "overlap");
+        unsetenv("LLAMA_DISK_CACHE_DIRECT_BLOCK");
+        unsetenv("LLAMA_DISK_CACHE_TIMING");
+        fs::remove_all(root);
+        printf("direct disk reader: whole / split / sealed / IO / ABBA checked\n");
+    }
+};
+
 int main() {
     // a v1 (cheap) fingerprint as server_disk_cache_fingerprint writes it
     const std::string cheap_a = "1111111111111111 v7L|5:/m.gg|10@20|0:|0@0|ctx4096|k1|v1|dk1|dv1|0:|0@0|libllama.so=ab-1;|A=1;";
@@ -50,6 +286,7 @@ int main() {
 
     // key composition: the namespace key depends on the v2 parts only, never on the cheap identity
     const std::string fa = server_disk_cache_fingerprint_v2(cheap_a, parts());
+    server_disk_read_test::run(fa);
     const std::string fb = server_disk_cache_fingerprint_v2(cheap_b, parts());
     CHECK(fa.substr(0, 16) == fb.substr(0, 16));
     CHECK(fa != fb);
@@ -60,6 +297,15 @@ int main() {
     // the cheap body stays parseable for adopt eligibility, and equal structures stay equal
     CHECK(server_disk_cache_fingerprint_structure(fa) == server_disk_cache_fingerprint_structure(cheap_a));
     CHECK(!server_disk_cache_fingerprint_structure(fa).empty());
+    {
+        std::string mixed = cheap_a;
+        mixed.insert(mixed.find("|dv1|") + 4, "|sk1|sv1");
+        CHECK(!server_disk_cache_fingerprint_structure(mixed).empty());
+        for (bool draft : {false, true}) {
+            CHECK(server_disk_cache_fingerprint_structure(mixed, nullptr, draft) !=
+                  server_disk_cache_fingerprint_structure(cheap_a, nullptr, draft));
+        }
+    }
 
     // every component changes the key
     {
@@ -124,6 +370,12 @@ int main() {
         // the checkpoint schedule: argv and env give one digest
         CHECK(canon({ "-m", "x.gguf", "--ctx-checkpoints", "4" }, {}) ==
               canon({ "-m", "x.gguf" }, { { "LLAMA_ARG_CTX_CHECKPOINTS", "4" } }));
+        const auto hybrid = canon({ "-m", "x.gguf", "-ctk", "q4_1", "-ctv", "q4_1",
+                                    "--cache-type-k-swa", "f16", "--cache-type-v-swa", "f16" }, {});
+        CHECK(hybrid != "parse-failed");
+        CHECK(hybrid != canon({ "-m", "x.gguf", "-ctk", "q4_1", "-ctv", "q4_1" }, {}));
+        CHECK(hybrid == canon({ "-m", "x.gguf", "-ctk", "q4_1", "-ctv", "q4_1" },
+                              { { "LLAMA_ARG_CACHE_TYPE_K_SWA", "f16" }, { "LLAMA_ARG_CACHE_TYPE_V_SWA", "f16" } }));
     }
     // v1 fingerprints keep exact comparison; v1 vs v2 never match
     CHECK(server_disk_cache_same_identity(cheap_a, cheap_a));

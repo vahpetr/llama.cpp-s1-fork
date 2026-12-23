@@ -44,7 +44,9 @@ struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
             const llama_model & model,
-                  llama_context_params params);
+                  llama_context_params params,
+                  ggml_type type_k_swa,
+                  ggml_type type_v_swa);
 
     ~llama_context();
 
@@ -95,6 +97,10 @@ struct llama_context {
     int decode_mtp_prefill(llama_context & target, const llama_batch & batch, const float * carry);
     void read_mtp_prefill(int32_t first, int32_t count, float * out);
 
+    bool enable_dflash_rows(llama_context & draft);
+    void disable_dflash_rows(llama_context & draft);
+    int decode_dflash_rows(llama_context & target, llama_batch batch, int32_t first);
+
     float * get_embeddings_layer_inp(uint32_t lid);
 
     llama_token * get_sampled_tokens() const;
@@ -118,6 +124,7 @@ struct llama_context {
     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
+    int32_t decode_guarded(const llama_batch * batch, ggml_backend_submit_guard & guard);
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
@@ -149,7 +156,7 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch & batch_inp);
-    int decode(const llama_batch & batch_inp);
+    int decode(const llama_batch & batch_inp, int32_t dflash_first = -1);
 
     //
     // state save/load
@@ -291,7 +298,7 @@ private:
 
     // [TAG_GDN_REPLAY] commits the deferred gated delta net states of seq_id (-1: all): before a state is written into
     //   snapshots (the live state stays deferred), in place for seq_cp and before a decode without a rollback depth
-    void gdn_commit(llama_seq_id seq_id, bool in_place = false);
+    void gdn_commit(llama_seq_id seq_id, bool in_place = false, bool hint = false);
     size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
 
     //
@@ -336,6 +343,12 @@ private:
     bool mtp_reading = false;
     llama_pos mtp_read_pos = -1;
     int32_t mtp_read_offset = -1; // active only while building/executing a real draft ubatch
+
+    ggml_context_ptr dflash_rows_ctx;
+    ggml_backend_buffer_ptr dflash_rows_buf;
+    ggml_tensor * dflash_rows = nullptr;
+    ggml_tensor * dflash_source = nullptr; // borrowed from the paired target
+    int32_t dflash_valid = 0;
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
@@ -394,6 +407,7 @@ private:
     ggml_threadpool_t threadpool       = nullptr;
     ggml_threadpool_t threadpool_batch = nullptr;
 
+    bool guarded_decode = false;
     ggml_abort_callback abort_callback      = nullptr;
     void *              abort_callback_data = nullptr;
 

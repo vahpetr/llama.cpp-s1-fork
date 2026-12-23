@@ -9,11 +9,17 @@
 
 // TODO: replace with #include "llama-ext.h" in the future
 #include "../src/llama-arch.h"
+#include "../src/llama-ext.h"
+#include "../src/llama-kv-cache.h"
+#include "../ggml/src/ggml-vulkan/sparse-kv-guard.hpp"
 #include "../src/llama-model-saver.h"
+#include "../src/llama-muse-slot.h"
 
 #include <cinttypes>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <random>
@@ -421,6 +427,268 @@ static std::vector<float> get_logits(
     return ret;
 }
 
+static void test_muse_sparse_kv(llama_model * model) {
+    constexpr uint32_t cap = 1048576;
+    constexpr uint32_t step = llama_sparse_kv::step;
+    struct mock {
+        size_t bytes = 0;
+        int calls = 0;
+        bool fail = false;
+    } backend;
+    llama_sparse_kv p;
+    GGML_ASSERT(p.ensure(1, cap, 256) && p.committed == 0); // disabled
+    p.first = reinterpret_cast<ggml_backend_buffer_t>(&backend);
+    p.resize = [](ggml_backend_buffer_t first, size_t bytes) -> bool {
+        auto * mock_backend = reinterpret_cast<mock *>(first);
+        ++mock_backend->calls;
+        if (mock_backend->fail) {
+            return false;
+        }
+        mock_backend->bytes = bytes;
+        return true;
+    };
+    GGML_ASSERT(p.ensure(1, cap, 256) && p.committed == step);
+    GGML_ASSERT(p.ensure(step, cap, 256) && backend.calls == 1);
+    GGML_ASSERT(p.ensure(step+1, cap, 256) && p.committed == 2*step);
+    GGML_ASSERT(p.ensure(step-1, cap, 256) && backend.calls == 2); // rejected speculative tail
+    backend.fail = true;
+    GGML_ASSERT(!p.ensure(2*step+1, cap, 256) && p.committed == 2*step && backend.bytes == 2*step*512);
+    GGML_ASSERT(!p.ensure(0, cap, 256) && p.committed == 2*step);
+    backend.fail = false;
+    GGML_ASSERT(p.ensure(67584, cap, 256) && p.committed == 9*step);
+    GGML_ASSERT(p.ensure(2048, cap, 256) && p.committed == step);
+    GGML_ASSERT(p.ensure(0, cap, 256) && backend.bytes == 0);
+    GGML_ASSERT(p.ensure(cap, cap, 256) && backend.bytes == size_t(cap)*512);
+    GGML_ASSERT(!p.ensure(cap+1, cap, 256) && !p.ensure(1, cap-1, 256) && !p.ensure(1, cap, 300));
+    GGML_ASSERT(p.committed == cap);
+
+    // Physical-prefix accounting for Qwen4Exp. A denied prediction or
+    // resize never discards the previous usable prefix.
+    GGML_ASSERT(p.ensure(0, cap, 256));
+    p.row_bytes = 544;
+    p.check = [](ggml_backend_buffer_t first, size_t bytes) -> bool {
+        const auto * mock_backend = reinterpret_cast<mock *>(first);
+        return !mock_backend->fail && bytes % (llama_sparse_kv::step*544) == 0;
+    };
+    GGML_ASSERT(!p.admit(cap + 1, cap, 256));
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        GGML_ASSERT(p.admit(262144, cap, 256) && backend.bytes == 0);
+        for (uint32_t n = 1; n <= 262144; n += step) {
+            GGML_ASSERT(p.ensure(n, cap, 256) && backend.bytes == (n - 1 + step)*544);
+        }
+        GGML_ASSERT(p.ensure(32768, cap, 256) && backend.bytes == 32768*544);
+        backend.fail = true;
+        GGML_ASSERT(p.admit(32768, cap, 256) && !p.admit(32769, cap, 256));
+        GGML_ASSERT(!p.ensure(cap, cap, 256) && backend.bytes == 32768*544 && p.committed == 32768);
+        backend.fail = false;
+        GGML_ASSERT(p.ensure(cap, cap, 256) && backend.bytes == size_t(cap)*544);
+        GGML_ASSERT(p.ensure(0, cap, 256) && backend.bytes == 0);
+    }
+
+    auto admit = [](const char * bar, uint64_t used, unsigned free_mb, unsigned swap_mb,
+                    unsigned available_mb, const char * pressure) {
+        std::ostringstream fields;
+        fields << "MemFree: " << free_mb*1024 << " kB\nActive(file): 1024 kB\nInactive(file): 1024 kB\n"
+               << "SReclaimable: 1024 kB\nSwapFree: " << swap_mb*1024 << " kB\n"
+               << "MemAvailable: " << available_mb*1024 << " kB\n";
+        std::istringstream mem(fields.str()), psi(std::string("full avg10=") + pressure + " avg60=0.00\n"),
+                           gtt(std::to_string(used << 20) + "\n");
+        return ggml_vk_sparse_kv_admission(mem, psi, gtt, bar, 102ULL << 20, 102ULL << 20) == nullptr;
+    };
+    GGML_ASSERT( admit("109216", 109114, 6243, 8192, 204, "14.99"));
+    GGML_ASSERT(!admit(nullptr,  109114, 6243, 8192, 204, "0.00"));
+    GGML_ASSERT(!admit("0",      109114, 6243, 8192, 204, "0.00"));
+    GGML_ASSERT(!admit("109216", 109115, 6243, 8192, 204, "0.00"));
+    GGML_ASSERT(!admit("109216", 109114, 6242, 8192, 204, "0.00"));
+    GGML_ASSERT(!admit("109216", 109114, 6243, 8191, 204, "0.00"));
+    GGML_ASSERT(!admit("109216", 109114, 6243, 8192, 203, "0.00"));
+    GGML_ASSERT(!admit("109216", 109114, 6243, 8192, 204, "15.00"));
+    GGML_ASSERT(!admit("109216", 109114, 6243, 8192, 204, "bad"));
+
+#if defined(__linux__)
+    if (!std::getenv("LLAMA_KV_SPARSE")) {
+        // A CPU model must not be silently accepted as a sparse Vulkan model.
+        auto params = llama_context_default_params();
+        params.n_ctx = step;
+        params.n_seq_max = 1;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.offload_kqv = true;
+        params.swa_full = false;
+        params.type_k = params.type_v = GGML_TYPE_F16;
+        GGML_ASSERT(setenv("LLAMA_KV_SPARSE", "1", 1) == 0);
+        GGML_ASSERT(!llama_init_from_model(model, params));
+        params.type_k = params.type_v = GGML_TYPE_Q4_1;
+        GGML_ASSERT(!llama_init_from_model_swa(model, params, GGML_TYPE_F16, GGML_TYPE_F16));
+        params.type_k = params.type_v = GGML_TYPE_F16;
+        params.n_seq_max = 2;
+        GGML_ASSERT(!llama_init_from_model(model, params));
+        GGML_ASSERT(unsetenv("LLAMA_KV_SPARSE") == 0);
+    }
+#else
+    (void) model;
+#endif
+}
+
+// MSWA uses two independent rings. The miniature Muse model has a 16-token
+// window padded to 256 rows. Drive both contexts across two wraps, save the
+// standard sequence state, reload it and test the optional trailer separately.
+static void test_muse_slot_exact(llama_model * model) {
+    auto p = llama_context_default_params();
+    p.n_threads = p.n_threads_batch = 2;
+    p.n_ctx = 1024;
+    p.n_batch = 480;
+    p.n_ubatch = 240;
+    p.swa_full = false;
+    p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    p.type_k = p.type_v = GGML_TYPE_F16;
+    llama_context_ptr tgt(llama_init_from_model(model, p));
+    llama_context_ptr dft(llama_init_from_model(model, p));
+    GGML_ASSERT(tgt && dft);
+    const uint32_t n = 543;
+    const auto feed = [&](llama_context * ctx, uint32_t from, uint32_t until) {
+        for (uint32_t i = from; i < until; i += 64) {
+            std::vector<llama_token> tokens(std::min(64u, until - i));
+            for (uint32_t j = 0; j < tokens.size(); ++j) {
+                tokens[j] = 3 + (i + j) % 100;
+            }
+            GGML_ASSERT(llama_decode(ctx, llama_batch_get_one(tokens.data(), tokens.size())) == 0);
+        }
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(model));
+        GGML_ASSERT(logits && nv > 0);
+        std::vector<uint8_t> result((size_t) nv * sizeof(float));
+        memcpy(result.data(), logits, result.size());
+        return result;
+    };
+    const auto snapshot = [](llama_context * ctx) {
+        std::vector<uint8_t> bytes(llama_state_seq_get_size(ctx, 0));
+        GGML_ASSERT(!bytes.empty() && llama_state_seq_get_data(ctx, bytes.data(), bytes.size(), 0) == bytes.size());
+        return bytes;
+    };
+    feed(tgt.get(), 0, n);
+    feed(dft.get(), 0, n);
+    const auto t = snapshot(tgt.get());
+    const auto d = snapshot(dft.get());
+    std::vector<uint8_t> trailer;
+    GGML_ASSERT(llama_muse_slot_state(tgt.get(), dft.get(), n, "fixture", trailer, false));
+    const auto saved_min = llama_memory_seq_pos_min(llama_get_memory(tgt.get()), 0);
+    // Tool-prefill cancellation removes exactly one non-final ubatch.
+    // Like the production geometry, capacity == window + ubatch.
+    for (auto * ctx : { tgt.get(), dft.get() }) {
+        auto prefix = llama_batch_init(240, 0, 1);
+        for (int i = 0; i < 240; ++i) {
+            common_batch_add(prefix, 3 + i%100, n + i, {0}, false);
+        }
+        GGML_ASSERT(llama_decode(ctx, prefix) == 0);
+        llama_synchronize(ctx);
+        llama_batch_free(prefix);
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, n, -1));
+    }
+    GGML_ASSERT(llama_muse_slot_state(tgt.get(), dft.get(), n, "fixture", trailer, true));
+    GGML_ASSERT(snapshot(tgt.get()) == t && snapshot(dft.get()) == d);
+    fprintf(stderr, "tool_prefill: both rings exact after provisional ubatch rollback\n");
+    const auto ref = feed(tgt.get(), n, n + 29);
+    const auto ref_dft = feed(dft.get(), n, n + 29);
+    for (auto * ctx : { tgt.get(), dft.get() }) {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        const auto & state = ctx == tgt.get() ? t : d;
+        GGML_ASSERT(llama_state_seq_set_data(ctx, state.data(), state.size(), 0) == state.size());
+        GGML_ASSERT(llama_memory_seq_pos_min(llama_get_memory(ctx), 0) == (int32_t) n - llama_model_n_swa(model));
+        GGML_ASSERT(llama_memory_seq_pos_min(llama_get_memory(ctx), 0) > saved_min);
+    }
+
+    const auto restore = [&](std::vector<uint8_t> & bytes) {
+        return llama_muse_slot_state(tgt.get(), dft.get(), n, "fixture", bytes, true);
+    };
+    GGML_ASSERT(!llama_muse_slot_state(tgt.get(), dft.get(), n, "foreign", trailer, true));
+    GGML_ASSERT(!llama_muse_slot_state(tgt.get(), dft.get(), n - 1, "fixture", trailer, true));
+    for (size_t offset : { size_t(0), size_t(12), size_t(24), size_t(28), trailer.size() - 9, trailer.size() - 1 }) {
+        auto corrupt = trailer;
+        corrupt[offset] ^= 0x80;
+        GGML_ASSERT(!restore(corrupt));
+    }
+    auto truncated = trailer;
+    truncated.pop_back();
+    GGML_ASSERT(!restore(truncated));
+    GGML_ASSERT(snapshot(tgt.get()) == t && snapshot(dft.get()) == d);
+    GGML_ASSERT(restore(trailer));
+    GGML_ASSERT(llama_memory_seq_pos_min(llama_get_memory(tgt.get()), 0) == saved_min);
+    GGML_ASSERT(snapshot(tgt.get()) == t && snapshot(dft.get()) == d);
+    std::vector<uint8_t> again;
+    GGML_ASSERT(llama_muse_slot_state(tgt.get(), dft.get(), n, "fixture", again, false));
+    GGML_ASSERT(trailer == again);
+    GGML_ASSERT(feed(tgt.get(), n, n + 29) == ref);
+    GGML_ASSERT(feed(dft.get(), n, n + 29) == ref_dft);
+    // Compare a native multi-ubatch prompt with one staged first ubatch.
+    // Both contexts start with the same live prefix and identical weights.
+    const auto predict = [&](llama_context * ctx, bool staged) {
+        auto submit = [&](int begin, int end) {
+            auto b = llama_batch_init(end - begin, 0, 1);
+            for (int i = begin; i < end; ++i) {
+                common_batch_add(b, 3 + i%100, n + 29 + i, {0}, i == 255);
+            }
+            GGML_ASSERT(llama_decode(ctx, b) == 0);
+            llama_synchronize(ctx);
+            llama_batch_free(b);
+        };
+        if (staged) {
+            submit(0, 240);
+            submit(240, 256);
+        } else {
+            submit(0, 256);
+        }
+        llama_tokens ids;
+        for (int i = 0; i < 16; ++i) {
+            const float * row = llama_get_logits_ith(ctx, -1);
+            GGML_ASSERT(row);
+            const int nv = llama_vocab_n_tokens(llama_model_get_vocab(model));
+            llama_token id = std::max_element(row, row + nv) - row;
+            ids.push_back(id);
+            GGML_ASSERT(llama_decode(ctx, llama_batch_get_one(&id, 1)) == 0);
+        }
+        return ids;
+    };
+    GGML_ASSERT(predict(tgt.get(), false) == predict(dft.get(), true));
+    fprintf(stderr, "tool_prefill: native vs staged accepted prefix 16/16 greedy IDs matched\n");
+    fprintf(stderr, "MSWA: two wraps, malformed trailer fallback, exact save/load/save and append logits passed\n");
+}
+
+static void test_muse_swa_cache(llama_model * model, const std::vector<llama_token> & tokens) {
+    auto p = llama_context_default_params();
+    p.n_threads = p.n_threads_batch = 4;
+    p.n_ubatch = 64;
+    p.swa_full = false;
+    p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    p.type_k = p.type_v = GGML_TYPE_Q4_1;
+
+    llama_context_ptr inherited(llama_init_from_model(model, p));
+    GGML_ASSERT(inherited);
+    GGML_ASSERT(llama_state_seq_descriptor(inherited.get()).find("f16/") == std::string::npos);
+
+    llama_context_ptr hybrid(llama_init_from_model_swa(model, p, GGML_TYPE_F16, GGML_TYPE_F16));
+    GGML_ASSERT(hybrid);
+    const auto desc = llama_state_seq_descriptor(hybrid.get());
+    const auto swa = desc.find(",swa=kv{");
+    GGML_ASSERT(swa != std::string::npos);
+    GGML_ASSERT(desc.find(":k=q4_1/") < swa && desc.find(":v=q4_1/") < swa);
+    GGML_ASSERT(desc.find(":k=f16/", swa) != std::string::npos && desc.find(":v=f16/", swa) != std::string::npos);
+
+    for (float logit : get_logits(model, hybrid.get(), tokens)) {
+        GGML_ASSERT(std::isfinite(logit));
+    }
+    std::vector<uint8_t> state(llama_state_seq_get_size(hybrid.get(), 0));
+    GGML_ASSERT(!state.empty());
+    GGML_ASSERT(llama_state_seq_get_data(hybrid.get(), state.data(), state.size(), 0) == state.size());
+    const size_t empty_size = llama_state_seq_get_size(inherited.get(), 0);
+    GGML_ASSERT(llama_state_seq_set_data(inherited.get(), state.data(), state.size(), 0) == 0);
+    GGML_ASSERT(llama_state_seq_get_size(inherited.get(), 0) == empty_size);
+    llama_memory_clear(llama_get_memory(hybrid.get()), true);
+    GGML_ASSERT(llama_state_seq_set_data(hybrid.get(), state.data(), state.size(), 0) == state.size());
+    std::vector<uint8_t> restored(state.size());
+    GGML_ASSERT(llama_state_seq_get_data(hybrid.get(), restored.data(), restored.size(), 0) == restored.size());
+    GGML_ASSERT(state == restored);
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_LLAMA4:
@@ -713,6 +981,11 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, {}, LLAMA_SPLIT_MODE_LAYER, encode);
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
+                        if (arch == LLM_ARCH_MUSE_GLIMMER) {
+                            test_muse_sparse_kv(model_and_ctx_cpu.first.get());
+                            test_muse_slot_exact(model_and_ctx_cpu.first.get());
+                            test_muse_swa_cache(model_and_ctx_cpu.first.get(), tokens);
+                        }
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llm_arch_supports_sm_tensor(arch)) {
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, dc.devs, dc.split_mode, encode);
@@ -765,6 +1038,9 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
+    if (ggml_backend_dev_count() == 0) {
+        ggml_backend_load_all();
+    }
     std::random_device rd;
 
     llm_arch arch = LLM_ARCH_UNKNOWN;

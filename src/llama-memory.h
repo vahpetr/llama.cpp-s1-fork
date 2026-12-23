@@ -26,6 +26,9 @@ struct llama_memory_params {
     llama_context_type ctx_type;
 
     llama_memory_t mem_other;
+
+    ggml_type type_k_swa;
+    ggml_type type_v_swa;
 };
 
 enum llama_memory_status {

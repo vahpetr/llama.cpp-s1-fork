@@ -591,7 +591,8 @@ void llama_memory_recurrent::gdn_release() {
 // [TAG_GDN_REPLAY] a graph of its own, on the backend of each layer's buffer: per layer one gated delta net op in commit
 //   mode (n_defer < 0) that replays the kept rows on the cell's S row - the same pipeline and arithmetic as the replay
 //   at the start of the next decode graph would have run - into the row itself (in_place) or into a snapshot row
-bool llama_memory_recurrent::gdn_commit(llama_seq_id seq_id, bool in_place, const std::function<ggml_backend_t(ggml_backend_buffer_type_t)> & get_backend) {
+bool llama_memory_recurrent::gdn_commit(llama_seq_id seq_id, bool in_place, const std::function<ggml_backend_t(ggml_backend_buffer_type_t)> & get_backend,
+        bool hint) {
     gdn_release();
     if (!gdn_replay) {
         return true;
@@ -642,12 +643,14 @@ bool llama_memory_recurrent::gdn_commit(llama_seq_id seq_id, bool in_place, cons
                 size_t f = 0, total = 0;
                 ggml_backend_dev_memory(dev, &f, &total);
                 if (f == 0) {
+                    if (hint) { return false; }
                     continue;
                 }
                 free = f;
             }
-            const bool fits = llama_gdn_admission_fits(free, bytes, margin);
-            if (!fits) {
+            const auto mode = llama_gdn_save_decision(free, bytes, margin, hint);
+            if (mode == llama_gdn_save_mode::skip) { return false; }
+            if (mode == llama_gdn_save_mode::in_place) {
                 LLAMA_LOG_WARN("%s: gdn replay: admission: a %.1f MiB snapshot does not fit %s (free %.1f MiB [%s], margin %.0f MiB): "
                         "committing in place (the kept tokens can no longer be rolled back)\n", __func__, bytes / 1048576.0,
                         ggml_backend_dev_name(dev), free / 1048576.0, src, margin / 1048576.0);
@@ -671,6 +674,7 @@ bool llama_memory_recurrent::gdn_commit(llama_seq_id seq_id, bool in_place, cons
         }
         const int32_t tail = (uint32_t) seq < size ? cells[seq].tail : -1;
         if (tail < 0) {
+            if (hint) { return false; }
             replay_n[seq] = 0;
             continue;
         }

@@ -2718,6 +2718,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         } else {
                             res = new llama_kv_cache_iswa(
                                     *this,
+                                    hparams,
                                     params.type_k,
                                     params.type_v,
                                     !cparams.flash_attn,
@@ -2731,7 +2732,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     nullptr,
                                     filter,
                                     reuse,
-                                    share);
+                                    share,
+                                    params.type_k_swa,
+                                    params.type_v_swa);
                         }
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
@@ -2775,6 +2778,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // dense linear projections are applied after pooling
     // TODO: move reranking logic here and generalize
     llm->build_dense_out(dense_2_out_layers, dense_2_out_layers_b, dense_3_out_layers);
+
+    if (params.dflash_write) {
+        llm->build_dflash_rows(params.dflash_write);
+    }
 
     llm->res->set_outputs(params);
 

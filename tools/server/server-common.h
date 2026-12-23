@@ -419,6 +419,23 @@ struct server_chat_params {
     bool force_pure_content = false;
 };
 
+// Per request, never reconstructed from JSON. Only structured chat owns attachment markers.
+struct server_chat_prompt {
+    explicit server_chat_prompt(bool chat_input_special, bool structured_media = false);
+    std::string media_marker;
+    common_chat_prompt rendered;
+    bool split;      // tokenize parts, including attachment boundaries
+    bool mark_input; // preserve the Jinja input boundary for --no-chat-input-special
+};
+
+server_tokens tokenize_chat_prompt(
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const server_chat_prompt & prompt,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder = false);
+
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
 
@@ -426,7 +443,8 @@ json oaicompat_completion_params_parse(const json & body);
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files);
+    std::vector<raw_buffer> & out_files,
+    server_chat_prompt * chat_prompt = nullptr);
 
 // TODO: move it to server-task.cpp
 json format_embeddings_response_oaicompat(

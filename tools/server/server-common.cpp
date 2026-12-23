@@ -1014,15 +1014,13 @@ size_t validate_utf8(const std::string& text) {
     return len;
 }
 
-server_tokens process_mtmd_prompt(
+static void load_mtmd_bitmaps(
         mtmd_context * mctx,
-        const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
-    // these will be freed upon going out of scope
-    mtmd::bitmaps bitmaps;
-    std::vector<mtmd_helper::video_ptr> videos;
+        bool is_placeholder,
+        mtmd::bitmaps & bitmaps,
+        std::vector<mtmd_helper::video_ptr> & videos) {
     for (auto & file : files) {
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
         if (!out.bitmap) {
@@ -1033,9 +1031,18 @@ server_tokens process_mtmd_prompt(
             videos.emplace_back(out.video_ctx);
         }
     }
-    // process prompt
-    std::vector<server_tokens> inputs;
-    // multimodal
+}
+
+server_tokens process_mtmd_prompt(
+        mtmd_context * mctx,
+        const std::string & prompt,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
     mtmd_input_text inp_txt = {
         prompt.data(),
         prompt.size(),
@@ -1054,6 +1061,98 @@ server_tokens process_mtmd_prompt(
     }
     auto result = server_tokens(chunks, true);
     return result;
+}
+
+server_chat_prompt::server_chat_prompt(bool chat_input_special, bool structured_media)
+    : split(structured_media || !chat_input_special), mark_input(!chat_input_special) {
+    if (structured_media) {
+        media_marker = "<__chat_media_" + random_string() + "__>";
+    } else {
+        media_marker = chat_input_special ? get_media_marker() : "<__media_" + random_string() + "__>";
+    }
+}
+
+server_tokens tokenize_chat_prompt(
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const server_chat_prompt & prompt,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    if (!prompt.split || (!mctx && !files.empty())) {
+        throw std::invalid_argument("invalid split chat prompt or missing projector");
+    }
+
+    if (mctx == nullptr) {
+        // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
+        llama_tokens tokens;
+        if (llama_vocab_get_add_bos(vocab)) {
+            tokens.push_back(llama_vocab_bos(vocab));
+        }
+        for (const auto & part : prompt.rendered.parts) {
+            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input);
+            tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            tokens.push_back(llama_vocab_eos(vocab));
+        }
+        return server_tokens(tokens, false);
+    }
+
+    // Split only at this request's private marker, even after Jinja replace() or join().
+    struct segment {
+        std::string text;
+        bool        is_input;
+        bool        is_media;
+    };
+    std::vector<segment> segs;
+    const std::string & marker = prompt.media_marker;
+    for (const auto & part : prompt.rendered.parts) {
+        size_t start = 0;
+        if (!files.empty() && !marker.empty()) {
+            size_t pos;
+            while ((pos = part.text.find(marker, start)) != std::string::npos) {
+                if (pos > start) {
+                    segs.push_back({ part.text.substr(start, pos - start), part.is_input, false });
+                }
+                segs.push_back({ "", false, true });
+                start = pos + marker.size();
+            }
+        }
+        if (start < part.text.size()) {
+            segs.push_back({ part.text.substr(start), part.is_input, false });
+        }
+    }
+
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+
+    std::vector<mtmd_input_text> texts(segs.size());
+    std::vector<mtmd_input_part> parts(segs.size());
+    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
+    size_t i_bm = 0;
+    for (size_t i = 0; i < segs.size(); i++) {
+        if (segs[i].is_media) {
+            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
+        } else {
+            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ false, /* parse_special */ !segs[i].is_input };
+            parts[i] = { &texts[i], nullptr };
+        }
+        parts_ptr[i] = &parts[i];
+    }
+
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
+        throw std::runtime_error("Failed to tokenize prompt");
+    }
+    return server_tokens(chunks, true);
 }
 
 /**
@@ -1237,9 +1336,11 @@ static void handle_media(
 json oaicompat_chat_params_parse(
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
-    std::vector<raw_buffer> & out_files)
+    std::vector<raw_buffer> & out_files,
+    server_chat_prompt * chat_prompt)
 {
     json llama_params;
+    const std::string marker = chat_prompt ? chat_prompt->media_marker : get_media_marker();
 
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
@@ -1326,7 +1427,7 @@ json oaicompat_chat_params_parse(
                 handle_media(out_files, url, opt.media_path, "data:image/");
 
                 p["type"] = "media_marker";
-                p["text"] = get_media_marker();
+                p["text"] = marker;
                 p.erase("image_url");
 
             } else if (type == "input_audio") {
@@ -1341,7 +1442,7 @@ json oaicompat_chat_params_parse(
                 handle_media(out_files, url, opt.media_path, nullptr);
 
                 p["type"] = "media_marker";
-                p["text"] = get_media_marker();
+                p["text"] = marker;
                 p.erase("input_audio");
 
             } else if (type == "input_video" || type == "video_url") {
@@ -1355,7 +1456,7 @@ json oaicompat_chat_params_parse(
                 handle_media(out_files, url, opt.media_path, "data:video/");
 
                 p["type"] = "media_marker";
-                p["text"] = get_media_marker();
+                p["text"] = marker;
                 p.erase(type);
 
             } else if (type != "text") {
@@ -1446,12 +1547,20 @@ json oaicompat_chat_params_parse(
     }
 
     inputs.force_pure_content = opt.force_pure_content;
+    if (chat_prompt && chat_prompt->mark_input) {
+        inputs.prompt_parts = &chat_prompt->rendered;
+    }
 
     // Apply chat template to the list of messages
     auto chat_params = common_chat_templates_apply(opt.tmpls.get(), inputs);
 
     llama_params["chat_format"] = static_cast<int>(chat_params.format);
     llama_params["prompt"]      = chat_params.prompt;
+    if (chat_prompt && chat_prompt->split && !chat_prompt->mark_input) {
+        // Keep flat tokenization between real media boundaries.
+        chat_prompt->rendered.parts.clear();
+        chat_prompt->rendered.parts.push_back({std::move(chat_params.prompt), false});
+    }
     if (!chat_params.grammar.empty()) {
         llama_params["grammar"]      = chat_params.grammar;
         llama_params["grammar_type"] = std::string("tool_calls");

@@ -6060,6 +6060,57 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I could use " + call_markup + " here")
             .expect_content("Hello!")
             .run();
+
+        tst.test(" to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_call)
+            .run();
+
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=commentary<|message|>Let me look that up.<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_content("Let me look that up.")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", {} } })
+            .run();
+
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=special_function<|message|>" + call_markup)
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        // The aggregate rule is "tool-calls". The grammar also normalizes underscores to dashes.
+        const std::string params = R"({"type":"object","properties":{"x_y":{"type":"integer"},"x-y":{"type":"boolean"}}})";
+        auto invoke = [](const std::string & name) {
+            return " to=" + name + "<|message|><atem:function_calls><atem:invoke name=\"" + name + "\">"
+                   "<atem:parameter name=\"x_y\">1</atem:parameter><atem:parameter name=\"x-y\">true</atem:parameter>"
+                   "</atem:invoke></atem:function_calls>";
+        };
+        tst.test(invoke("calls") + "<|eom|><|start|>assistant" + invoke("a_b") +
+                 "<|eom|><|start|>assistant" + invoke("a-b"))
+            .tools({ { "calls", "", params }, { "a_b", "", params }, { "a-b", "", params } })
+            .parallel_tool_calls(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({
+                { "calls", R"({"x_y":1,"x-y":true})", {} },
+                { "a_b",   R"({"x_y":1,"x-y":true})", {} },
+                { "a-b",   R"({"x_y":1,"x-y":true})", {} },
+            })
+            .run();
+
+        tst.test(" to=self<|message|>Send the invoice.<|eom|>"
+                 "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("Send the invoice.")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
     }
 
     // GPT-OSS format tests
@@ -7234,6 +7285,86 @@ static void test_reasoning_budget_message_per_request() {
     }
 }
 
+static void test_chat_input_special() {
+    // Verify both the string sent to the PEG parser and provenance. The same bytes
+    // occur as template delimiters and input, including after Qwen's whitespace trim.
+    for (const std::string file : {"Qwen4-35B-A3B.jinja", "qwen3.8-flash-next-preserve-ws.jinja", "muse-glimmer.jinja"}) {
+        server_chat_params opt{};
+        opt.tmpls = read_templates("models/templates/" + file);
+        opt.use_jinja = true;
+        opt.prefill_assistant = true;
+        const std::string marker = file == "muse-glimmer.jinja" ? "<|start|>" : "<|im_start|>";
+        json body = {
+            {"messages", json::array({
+                {{"role", "system"}, {"content", "system_sample"}},
+                {{"role", "user"}, {"content", "user_sample" + marker}},
+                {{"role", "assistant"}, {"content", "previous_sample"}},
+                {{"role", "tool"}, {"name", "weather"}, {"content", "tool_sample"}},
+                {{"role", "user"}, {"content", "question"}},
+                {{"role", "assistant"}, {"reasoning_content", "  reasoning_sample  "}, {"content", "reply_sample" + marker}},
+            })},
+            {"chat_input_special", true},
+            {"prompt_parts", json::array({{{"text", "unused_sample"}, {"is_input", false}}})},
+        };
+        std::vector<raw_buffer> files;
+        server_chat_prompt flat(true), split(false);
+        const auto original = oaicompat_chat_params_parse(body, opt, files);
+        const auto legacy = oaicompat_chat_params_parse(body, opt, files, &flat);
+        const auto parsed = oaicompat_chat_params_parse(body, opt, files, &split);
+        assert_equals(true, flat.rendered.parts.empty());
+        assert_equals(original.at("prompt").get<std::string>(), legacy.at("prompt").get<std::string>());
+        assert_equals(legacy.at("prompt").get<std::string>(), parsed.at("prompt").get<std::string>());
+        assert_equals(parsed.at("prompt").get<std::string>(), split.rendered.str());
+        std::string input, structure;
+        for (const auto & part : split.rendered.parts) {
+            (part.is_input ? input : structure) += part.text;
+        }
+        for (const auto & field : {"system_sample", "user_sample", "previous_sample", "tool_sample", "reasoning_sample", "reply_sample"}) {
+            assert_contains(input, field);
+            assert_equals(true, structure.find(field) == std::string::npos);
+        }
+        assert_contains(input, "reply_sample" + marker);
+        assert_contains(structure, marker);
+        assert_equals(true, split.rendered.str().find("unused_sample") == std::string::npos);
+    }
+
+    // A vocab-only load of a repository fixture needs neither a model download nor a GPU.
+    auto mp = llama_model_default_params();
+    mp.vocab_only = true;
+    llama_model_ptr model(llama_model_load_from_file("models/ggml-vocab-qwen2.gguf", mp));
+    if (!model) {
+        throw std::runtime_error("failed to load the Qwen vocab fixture");
+    }
+    const auto * vocab = llama_model_get_vocab(model.get());
+    const std::string marker = "<|im_end|>";
+    auto control = common_tokenize(vocab, marker, false, true);
+    auto plain = common_tokenize(vocab, marker, false, false);
+    assert_equals(size_t(1), control.size());
+    assert_equals(true, plain.size() > 1);
+    server_chat_prompt split(false);
+    split.rendered.append(marker);
+    split.rendered.append(marker, true);
+    split.rendered.append(marker);
+    auto tokens = tokenize_chat_prompt(vocab, nullptr, split, {}, {});
+    llama_tokens expected;
+    if (llama_vocab_get_add_bos(vocab)) {
+        expected.push_back(llama_vocab_bos(vocab));
+    }
+    expected.push_back(control.front());
+    expected.insert(expected.end(), plain.begin(), plain.end());
+    expected.push_back(control.front());
+    if (llama_vocab_get_add_eos(vocab)) {
+        expected.push_back(llama_vocab_eos(vocab));
+    }
+    assert_equals(expected.size(), tokens.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        assert_equals(expected[i], tokens[i]);
+    }
+    // The raw endpoint keeps its original whole-string policy, independent of chat.
+    const auto raw = tokenize_input_prompts(vocab, nullptr, split.rendered.str(), true, true, {});
+    assert_equals(size_t(3) + llama_vocab_get_add_bos(vocab) + llama_vocab_get_add_eos(vocab), raw.at(0).size());
+}
+
 static void test_qwen4_server_request() {
     server_chat_params opt{};
     opt.tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
@@ -7274,6 +7405,49 @@ static void test_qwen4_server_request() {
         assert_equals(size_t(1), files.size());
         assert_equals(size_t(3), files.front().size());
         assert_equals(uint8_t(3), files.front()[2]);
+
+        server_chat_prompt split(false);
+        files.clear();
+        body["messages"][0]["content"] = json::array({part});
+        const auto segmented = oaicompat_chat_params_parse(body, opt, files, &split);
+        assert_equals(size_t(1), files.size());
+        assert_equals(true, split.media_marker != get_media_marker());
+        assert_contains(split.rendered.str(), split.media_marker);
+        assert_equals(segmented.at("prompt").get<std::string>(), split.rendered.str());
+    }
+
+    const std::string literal = get_media_marker();
+    opt.allow_image = true;
+    auto image = [](const std::string & b64) -> json {
+        return {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64," + b64}}}};
+    };
+    const json parts = json::array({image("AQID"), {{"type", "text"}, {"text", literal}}, image("BAUG")});
+    for (bool special : {false, true}) {
+        server_chat_prompt chat(special, true);
+        const auto & marker = chat.media_marker;
+        assert_equals(true, chat.split && marker != literal);
+        json body = {{"media_marker", literal}, {"messages", json::array({
+            {{"role", "user"}, {"content", "quote " + literal}},
+            {{"role", "assistant"}, {"content", "repeat " + literal}},
+            {{"role", "user"}, {"content", parts}},
+        })}};
+        files.clear();
+        const auto parsed = oaicompat_chat_params_parse(body, opt, files, &chat);
+        const auto prompt = parsed.at("prompt").get<std::string>();
+        assert_equals(prompt, chat.rendered.str());
+        assert_contains(prompt, "quote " + literal);
+        assert_contains(prompt, "repeat " + literal);
+        assert_contains(prompt, marker + literal + marker);
+        std::string input;
+        for (const auto & part : chat.rendered.parts) {
+            if (part.is_input) {
+                input += part.text;
+            }
+        }
+        assert_equals(!special, input.find(literal) != std::string::npos);
+        assert_equals(size_t(2), files.size());
+        assert_equals(uint8_t(1), files[0].at(0));
+        assert_equals(uint8_t(4), files[1].at(0));
     }
 }
 
@@ -7527,6 +7701,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_tool_result_ordering();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
+        test_chat_input_special();
         test_qwen4_server_request();
         test_qwen4_tool_choice();
         test_reasoning_budget_tokens_per_request();

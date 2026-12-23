@@ -706,6 +706,7 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     img_beg = "<|image_start|>";
                     img_end = "<|image_end|>";
@@ -1089,7 +1090,7 @@ void mtmd_free(mtmd_context * ctx) {
     delete ctx;
 }
 
-std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::vector<mtmd_input_part> & parts, int n_merge) {
+std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::vector<mtmd_tokenizer_part> & parts, int n_merge) {
     std::vector<std::vector<const mtmd_bitmap *>> output;
     for (size_t i = 0; i < parts.size(); i++) {
         if (parts[i].bitmap == nullptr) {
@@ -1116,7 +1117,7 @@ struct mtmd_tokenizer {
     bool parse_special;
     const llama_vocab * vocab;
 
-    using part = mtmd_input_part;
+    using part = mtmd_tokenizer_part;
     std::vector<part> parts;
     // these will be freed when mtmd_tokenizer finishes
     std::vector<mtmd::bitmap> bm_from_lazy; // TODO @ngxson : refactor, free bm_from_lazy progressively
@@ -1152,7 +1153,7 @@ struct mtmd_tokenizer {
                 }
                 parts.push_back({"", bitmaps[i_bm++]});
             } else {
-                parts.push_back({std::move(part), nullptr});
+                parts.push_back({std::move(part), nullptr, parse_special});
             }
         }
 
@@ -1164,6 +1165,26 @@ struct mtmd_tokenizer {
         }
         if (n_markers != bitmaps.size()) {
             throw std::runtime_error(string_format("number of media markers in text (%zu) does not match number of bitmaps (%zu)", n_markers, bitmaps.size()));
+        }
+
+        expand_lazy_bitmaps();
+    }
+
+    mtmd_tokenizer(mtmd_context * ctx,
+            const mtmd_input_part * const * input_parts,
+            size_t n_parts,
+            bool add_special) : ctx(ctx) {
+        this->add_special = add_special;
+        parse_special = true; // only used for text returned by lazy bitmaps
+        vocab         = ctx->vocab;
+
+        for (size_t i = 0; i < n_parts; i++) {
+            const mtmd_input_part * p = input_parts[i];
+            if (p->text != nullptr) {
+                parts.push_back({std::string(p->text->text, p->text->text_len), nullptr, p->text->parse_special});
+            } else {
+                parts.push_back({"", p->bitmap});
+            }
         }
 
         expand_lazy_bitmaps();
@@ -1188,12 +1209,15 @@ struct mtmd_tokenizer {
                     if (res == 0) {
                         // OK, append the returned chunk; lazy part is not yet added
                         if (out_bm) {
+                            if (out_bm->mergeable && !p.bitmap->id.empty() && mtmd_get_video_template(ctx) == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
+                                out_bm->id = p.bitmap->id + "+" + std::to_string(i);
+                            }
                             auto & ptr = bm_from_lazy.emplace_back(out_bm); // remember to free it later
                             expanded.push_back({"", ptr.ptr.get()});
                             LOG_DBG("%s: lazy callback returned bitmap with dimensions %d x %d\n", __func__, out_bm->nx, out_bm->ny);
                         } else if (out_str) {
                             auto & ptr = text_from_lazy.emplace_back(out_str); // remember to free it later
-                            expanded.push_back({ptr, nullptr});
+                            expanded.push_back({ptr, nullptr, parse_special});
                             LOG_DBG("%s: lazy callback returned text: %s\n", __func__, out_str);
                         }
                     } else if (res == -1) {
@@ -1237,7 +1261,7 @@ struct mtmd_tokenizer {
                     return res;
                 }
             } else {
-                add_text(p.text, parse_special);
+                add_text(p.text, p.parse_special);
             }
         }
 
@@ -1321,7 +1345,8 @@ struct mtmd_tokenizer {
                 return 2;
             }
 
-            if (!ctx->img_beg.empty()) {
+            const bool glimmer_video = bitmaps[0]->mergeable && mtmd_get_video_template(ctx) == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER;
+            if (!glimmer_video && !ctx->img_beg.empty()) {
                 add_text(ctx->img_beg, true); // add image begin token
             }
 
@@ -1347,7 +1372,9 @@ struct mtmd_tokenizer {
                 img_u8.cpy_buf(bmp->get_ro_buf());
 
                 // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = ctx->image_preproc->preprocess(img_u8);
+                mtmd_image_preproc_out tmp_preproc_out = glimmer_video
+                    ? ctx->image_preproc->preprocess_video_frame(img_u8)
+                    : ctx->image_preproc->preprocess(img_u8);
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
@@ -1504,7 +1531,7 @@ struct mtmd_tokenizer {
                 cur.entries.emplace_back(std::move(chunk));
             }
 
-            if (!ctx->img_end.empty()) {
+            if (!glimmer_video && !ctx->img_end.empty()) {
                 add_text(ctx->img_end, true); // add image end token
             }
 
@@ -1700,6 +1727,30 @@ int32_t mtmd_tokenize(mtmd_context * ctx,
             size_t n_bitmaps) {
     try {
         mtmd_tokenizer tokenizer(ctx, text, bitmaps, n_bitmaps);
+        return tokenizer.tokenize(output);
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return 2;
+    }
+}
+
+int32_t mtmd_tokenize_from_parts(mtmd_context * ctx,
+            mtmd_input_chunks * output,
+            const mtmd_input_part * const * parts,
+            size_t n_parts,
+            bool add_special) {
+    for (size_t i = 0; i < n_parts; i++) {
+        if (!parts || !parts[i] || ((parts[i]->text == nullptr) == (parts[i]->bitmap == nullptr))) {
+            LOG_ERR("%s: part %zu must have either text or bitmap set, not both\n", __func__, i);
+            return 1;
+        }
+        if (parts[i]->text != nullptr && parts[i]->text->text == nullptr) {
+            LOG_ERR("%s: part %zu has null text pointer\n", __func__, i);
+            return 1;
+        }
+    }
+    try {
+        mtmd_tokenizer tokenizer(ctx, parts, n_parts, add_special);
         return tokenizer.tokenize(output);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
@@ -2135,6 +2186,11 @@ int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {
         return -1;
     }
     return clip_get_hparams(ctx->ctx_a)->audio_sample_rate;
+}
+
+enum mtmd_video_template mtmd_get_video_template(const mtmd_context * ctx) {
+    return ctx && ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5
+        ? MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER : MTMD_VIDEO_TEMPLATE_DEFAULT;
 }
 
 const char * mtmd_get_marker(const mtmd_context * ctx) {

@@ -133,7 +133,8 @@ public:
     //   (no rollback into those tokens afterwards). Otherwise into a snapshot row that state_write writes instead of
     //   the cell's row (gdn_snap): the live state stays deferred and a later seq_rm can still drop kept tokens.
     //   get_backend: the backend that computes on a buffer type. Returns false on a failure
-    bool gdn_commit(llama_seq_id seq_id, bool in_place, const std::function<ggml_backend_t(ggml_backend_buffer_type_t)> & get_backend);
+    bool gdn_commit(llama_seq_id seq_id, bool in_place, const std::function<ggml_backend_t(ggml_backend_buffer_type_t)> & get_backend,
+                    bool hint = false);
     // drops the snapshots (the next commit / decode; they live until then because an ON_DEVICE writer copies them
     //   when it is destroyed, after state_write)
     void gdn_release();

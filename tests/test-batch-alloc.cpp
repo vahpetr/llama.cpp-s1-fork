@@ -389,6 +389,33 @@ static void test_split(testing & t) {
         t.assert_equal(6u, ba.get_n_used());
     });
 
+    t.test("dflash_rows", [&](testing & t) {
+        batch_builder bb;
+        for (int i = 0; i < 3; ++i) {
+            bb.add(i, {0}, i == 2);
+            bb.add(i, {1}, i == 2);
+        }
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 2, false, 0));
+        auto ub = ba.split_equal(4, false, 0);
+        t.assert_true(ub.data->dflash_rows == std::vector<int32_t>({0, 2, 1, 3}));
+        ub = ba.split_equal(4, false, 0);
+        t.assert_true(ub.data->dflash_rows == std::vector<int32_t>({4, 5}));
+
+        auto batch = bb.make();
+        batch.embd = nullptr; // draft reads previously packed rows without host embeddings
+        t.assert_true(!ba.init(batch, vocab, nullptr, 0, 2, false, INT32_MAX - 4));
+        t.assert_true(ba.init(batch, vocab, nullptr, 0, 2, false, 7));
+        ub = ba.split_simple(3);
+        t.assert_true(!ub.embd && !ub.token);
+        t.assert_true(ub.data->dflash_rows == std::vector<int32_t>({7, 8, 9}));
+        ub = ba.split_simple(3);
+        t.assert_true(ub.data->dflash_rows == std::vector<int32_t>({10, 11, 12}));
+
+        t.assert_true(ba.init(bb.make(), vocab, nullptr, bb.n_embd, 2, false));
+        t.assert_true(ba.split_simple(6).data->dflash_rows.empty());
+    });
+
     t.test("split_equal_coupled", [&](testing & t) {
         batch_builder bb;
         bb.add(0, {0, 1}, false);

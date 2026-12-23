@@ -1,4 +1,7 @@
 #include "ggml-vulkan.h"
+#include "sparse-kv-guard.hpp"
+#include "submit-guard.hpp"
+#include <fstream>
 #include <vulkan/vulkan_core.h>
 #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
 #include <chrono>
@@ -899,6 +902,7 @@ struct vk_device_struct {
     vk_device_architecture architecture;
     std::unique_ptr<vk_queue> compute_queue;
     std::unique_ptr<vk_queue> transfer_queue;
+    VkQueue sparse_kv_queue = VK_NULL_HANDLE;
     bool single_queue;
     bool support_async;
     bool async_use_transfer_queue;
@@ -1533,6 +1537,27 @@ static constexpr size_t vk_big_buffer_bytes = 256ull*1024*1024;
 static int64_t ggml_vk_now_us();
 static void    ggml_vk_log_free_memory_done(size_t size, int64_t t0_us);
 
+// [TAG_SPARSE_KV] One physical allocation per step, shared by the disjoint
+// prefixes of every K and V buffer. Only the vk_buffer objects own VkBuffer.
+struct vk_sparse_kv {
+    vk_device device;
+    std::vector<VkBuffer> tensors;
+    std::vector<VkDeviceMemory> blocks;
+    size_t step = 0;
+    size_t row_bytes = 0;
+    size_t resident = 0;
+    uint32_t memory_type = UINT32_MAX;
+
+    ~vk_sparse_kv() {
+        // The last vk_buffer owner destroys its VkBuffer before dropping us.
+        for (auto mem : blocks) {
+            if (mem) {
+                vkFreeMemory(device->device, mem, nullptr);
+            }
+        }
+    }
+};
+
 struct vk_buffer_struct {
     vk::Buffer buffer = VK_NULL_HANDLE;
     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
@@ -1540,6 +1565,7 @@ struct vk_buffer_struct {
     void * ptr;
     size_t size = 0;
     vk::DeviceAddress bda_addr {};
+    std::shared_ptr<vk_sparse_kv> sparse_kv;
 
     vk_device device;
 
@@ -1552,7 +1578,9 @@ struct vk_buffer_struct {
         const int64_t t0_us = size >= vk_big_buffer_bytes ? ggml_vk_now_us() : 0; // [TAG_VK_FREE_WAIT_IDLE]
         // [TAG_UP29280] bump before destroying, so a thread that sees the buffer gone also sees the new count
         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
-        device->device.freeMemory(device_memory);
+        if (!sparse_kv) {
+            device->device.freeMemory(device_memory);
+        }
         device->device.destroyBuffer(buffer);
         if (t0_us != 0) {
             ggml_vk_log_free_memory_done(size, t0_us);
@@ -3661,6 +3689,7 @@ class vk_perf_logger {
 };
 
 struct ggml_backend_vk_context {
+    vk_submit_guard submit_guard;
     bool get_rows_flat {};   // the GET_ROWS being recorded uses the flat pipeline (ggml_vk_get_rows -> op_get_pipeline / ggml_vk_op_f32 elements)
     std::string name;
 
@@ -5092,7 +5121,9 @@ static void ggml_vk_destroy_buffer(vk_buffer& buf) {
     }
 
     if (buf->device != nullptr) {
-        buf->device->memory_logger->log_deallocation(buf);
+        if (!buf->sparse_kv) {
+            buf->device->memory_logger->log_deallocation(buf);
+        }
 
         // [TAG_VK_FREE_WAIT_IDLE]
         if (buf->size >= vk_big_buffer_bytes) {
@@ -9008,6 +9039,24 @@ static vk_device ggml_vk_get_device(size_t idx) {
             device_queue_create_infos.push_back({queue_flags, compute_queue_family_index, 1, priorities});
         }
 
+        // The original VkPhysicalDeviceFeatures2 chain already enables supported
+        // sparse features. Only opt-in RADV UMA contexts request a separate queue.
+        uint32_t sparse_kv_family = UINT32_MAX;
+        const char * sparse_kv = getenv("LLAMA_KV_SPARSE");
+        if (sparse_kv && strcmp(sparse_kv, "1") == 0 && device->uma &&
+                device->driver_id == vk::DriverId::eMesaRadv &&
+                device_features2.features.sparseBinding && device_features2.features.sparseResidencyBuffer &&
+                device->properties.sparseProperties.residencyNonResidentStrict) {
+            for (uint32_t i = 0; i < queue_family_props.size(); ++i) {
+                if (queue_family_props[i].queueCount && queue_family_props[i].queueFlags == vk::QueueFlagBits::eSparseBinding &&
+                        i != compute_queue_family_index && i != transfer_queue_family_index) {
+                    sparse_kv_family = i;
+                    device_queue_create_infos.push_back({{}, i, 1, priorities});
+                    break;
+                }
+            }
+        }
+
         device->pipeline_executable_properties_support = pipeline_executable_properties_support;
 
         device->fp16 = device->fp16 && vk12_features.shaderFloat16;
@@ -9311,6 +9360,10 @@ static vk_device ggml_vk_get_device(size_t idx) {
             .setPEnabledExtensionNames(device_extensions);
         device_create_info.setPNext(&device_features2);
         device->device = device->physical_device.createDevice(device_create_info);
+        if (sparse_kv_family != UINT32_MAX) {
+            vkGetDeviceQueue(device->device, sparse_kv_family, 0, &device->sparse_kv_queue);
+            GGML_LOG_INFO("kv_sparse: backend=%s family=%u strict=1\n", device->name.c_str(), sparse_kv_family);
+        }
 
         if (device->device_fault) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
@@ -22136,7 +22189,11 @@ static void ggml_backend_vk_buffer_clear(ggml_backend_buffer_t buffer, uint8_t v
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
 
     ctx->dev_buffer->device->qsa_meta_gen.fetch_add(1, std::memory_order_relaxed); // [TAG_QSA_TOPK_V3]
-    ggml_vk_buffer_memset(ctx->dev_buffer, 0, value, buffer->size);
+    const auto & sparse = ctx->dev_buffer->sparse_kv;
+    const size_t bytes = sparse ? sparse->resident : buffer->size;
+    if (bytes) {
+        ggml_vk_buffer_memset(ctx->dev_buffer, 0, value, bytes);
+    }
 }
 
 static ggml_backend_buffer_i ggml_backend_vk_buffer_interface = {
@@ -22174,6 +22231,264 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
 
     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+}
+
+static bool ggml_vk_sparse_kv_headroom(uint64_t bytes, uint64_t step) noexcept;
+
+// [TAG_SPARSE_KV] Private registry calls keep the C ABI and ordinary Vulkan
+// allocations unchanged. One fixed VkBuffer per K/V tensor keeps offsets stable
+// across graph reuse. A batch of 26 ranges consumes one allocation on Muse.
+static ggml_backend_buffer_t ggml_vk_sparse_kv_alloc(ggml_backend_buffer_type_t buft, ggml_context * ctx,
+                                                     size_t size, size_t step) try {
+    auto * bt = static_cast<ggml_backend_vk_buffer_type_context *>(buft->context);
+    auto dev = bt->device;
+    if (!dev->sparse_kv_queue || !step || size < step || size % step || size > dev->max_buffer_size ||
+            size > dev->properties.limits.maxStorageBufferRange) {
+        GGML_LOG_ERROR("kv_sparse: need RADV UMA, strict sparse residency, a dedicated sparse queue and aligned tensors\n");
+        return nullptr;
+    }
+    auto pool = std::make_shared<vk_sparse_kv>();
+    pool->device = dev;
+    pool->step = step;
+    pool->blocks.resize(size/step, VK_NULL_HANDLE);
+    size_t count = 0;
+    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (!t->view_src) {
+            const size_t stride = t->type == GGML_TYPE_F16 ? 512 : t->type == GGML_TYPE_Q8_0 ? 544 : 0;
+            if (!stride || t->nb[1] != stride || !ggml_is_matrix(t) || !ggml_is_contiguous(t) ||
+                    (count && pool->row_bytes != stride) || step % stride || ggml_nbytes(t) != size) {
+                return nullptr;
+            }
+            pool->row_bytes = stride;
+            ++count;
+        }
+    }
+    if (!count || count > dev->max_memory_allocation_size/step || count > (1ULL << 30)/step ||
+            count > dev->properties.limits.sparseAddressSpaceSize/size ||
+            !ggml_vk_sparse_kv_headroom(count*step, count*step)) {
+        return nullptr;
+    }
+
+    using holder = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
+    std::vector<holder> owned;
+    std::vector<ggml_backend_buffer_t> buffers;
+    owned.reserve(count);
+    buffers.reserve(count);
+    pool->tensors.reserve(count);
+    uint32_t compatible = UINT32_MAX;
+    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src) {
+            if (ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+                return nullptr;
+            }
+            continue;
+        }
+        auto buf = std::make_shared<vk_buffer_struct>();
+        buf->sparse_kv = pool;
+        buf->device = dev;
+        // No contiguous host mapping. State IO must use the staging path.
+        buf->ptr = nullptr;
+        buf->memory_property_flags = vk::MemoryPropertyFlagBits::eDeviceLocal;
+        vk::BufferCreateInfo ci;
+        ci.flags = vk::BufferCreateFlagBits::eSparseBinding | vk::BufferCreateFlagBits::eSparseResidency;
+        ci.size = size;
+        // Shader access and staged state I/O may use different queue families.
+        // Binding itself has no memory-access stage or queue-family ownership.
+        const uint32_t families[] = { dev->compute_queue->queue_family_index, dev->transfer_queue->queue_family_index };
+        if (families[0] != families[1]) {
+            ci.sharingMode = vk::SharingMode::eConcurrent;
+            ci.queueFamilyIndexCount = 2;
+            ci.pQueueFamilyIndices = families;
+        }
+        ci.usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc |
+                   vk::BufferUsageFlagBits::eTransferDst;
+        if (dev->buffer_device_address) {
+            ci.usage |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+        }
+        buf->buffer = dev->device.createBuffer(ci);
+        buf->size = size;
+        const auto req = dev->device.getBufferMemoryRequirements(buf->buffer);
+        if (!req.alignment || step % req.alignment || req.size != size) {
+            return nullptr;
+        }
+        compatible &= req.memoryTypeBits;
+        if (dev->buffer_device_address) {
+            buf->bda_addr = dev->device.getBufferAddress(vk::BufferDeviceAddressInfo(buf->buffer));
+        }
+        pool->tensors.push_back(buf->buffer);
+        auto bc = std::make_unique<ggml_backend_vk_buffer_context>(dev, std::move(buf), bt->name);
+        auto * b = ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bc.get(), size);
+        if (!b) {
+            return nullptr;
+        }
+        bc.release();
+        owned.emplace_back(b, &ggml_backend_buffer_free);
+        buffers.push_back(b);
+        if (ggml_backend_tensor_alloc(b, t, ggml_backend_buffer_get_base(b)) != GGML_STATUS_SUCCESS) {
+            return nullptr;
+        }
+    }
+    const auto mp = dev->physical_device.getMemoryProperties();
+    const auto want = vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible |
+                      vk::MemoryPropertyFlagBits::eHostCoherent;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        if ((compatible & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want) {
+            pool->memory_type = i;
+            break;
+        }
+    }
+    if (pool->memory_type == UINT32_MAX) {
+        GGML_LOG_ERROR("kv_sparse: no coherent device-local heap\n");
+        return nullptr;
+    }
+    auto * multi = ggml_backend_multi_buffer_alloc_buffer(buffers.data(), buffers.size());
+    if (multi) {
+        for (auto & b : owned) {
+            b.release();
+        }
+    }
+    return multi;
+} catch (const std::exception & e) {
+    GGML_LOG_ERROR("kv_sparse: reserve failed: %s\n", e.what());
+    return nullptr;
+}
+
+// The existing server admission is prompt-oriented. Recheck actual incremental
+// residency, including decode and state restore, against the same configured bar.
+static bool ggml_vk_sparse_kv_headroom(uint64_t bytes, uint64_t step) noexcept try {
+    const auto * path = getenv("LLAMA_GTT_USED_PATH");
+    std::ifstream mem("/proc/meminfo"), psi("/proc/pressure/memory"), gtt(path ? path : "");
+    const char * reason = ggml_vk_sparse_kv_admission(mem, psi, gtt, getenv("LLAMA_GTT_ADMISSION_MIB"), bytes, step);
+    if (reason) {
+        GGML_LOG_ERROR("kv_sparse: admission refused growth of %llu MiB (%s)\n", (unsigned long long) (bytes >> 20), reason);
+        return false;
+    }
+    return true;
+} catch (...) {
+    return false;
+}
+
+static bool ggml_vk_sparse_kv_check(ggml_backend_buffer_t first, size_t bytes) try {
+    auto & pool = *static_cast<ggml_backend_vk_buffer_context *>(first->context)->dev_buffer->sparse_kv;
+    std::lock_guard<std::recursive_mutex> lock(pool.device->mutex);
+    const size_t n = pool.tensors.size();
+    return bytes <= first->size && bytes % pool.step == 0 && (bytes <= pool.resident ||
+            ggml_vk_sparse_kv_headroom(n*(bytes - pool.resident), n*pool.step));
+} catch (...) {
+    return false;
+}
+
+static bool ggml_vk_sparse_kv_resize(ggml_backend_buffer_t first, size_t bytes) try {
+    auto & pool = *static_cast<ggml_backend_vk_buffer_context *>(first->context)->dev_buffer->sparse_kv;
+    auto & dev = pool.device;
+    std::lock_guard<std::recursive_mutex> lock(dev->mutex);
+    if (bytes == pool.resident) {
+        return true;
+    }
+    if (bytes > first->size || bytes % pool.step) {
+        return false;
+    }
+    const int64_t start = ggml_vk_now_us();
+    const size_t n = pool.tensors.size();
+    const bool grow = bytes > pool.resident;
+    const size_t lo = std::min(bytes, pool.resident)/pool.step;
+    const size_t hi = std::max(bytes, pool.resident)/pool.step;
+    const size_t delta = hi - lo;
+    if (grow && !ggml_vk_sparse_kv_headroom(n*pool.step*delta, n*pool.step)) {
+        return false;
+    }
+    // Allocate every replacement and all host scratch before touching a live
+    // binding. Free only after the bind completes. No previous row is copied.
+    std::vector<VkSparseMemoryBind> ranges(n*delta);
+    std::vector<VkSparseBufferMemoryBindInfo> binds(n);
+    for (vk_queue * q : { dev->compute_queue.get(), dev->transfer_queue.get() }) {
+        if (q && q->handle) {
+            std::lock_guard<vk_queue_handle> guard(*q->handle);
+            q->handle->queue.waitIdle();
+        }
+    }
+    auto release = [&]() {
+        for (size_t j = lo; j < hi; ++j) {
+            if (pool.blocks[j]) {
+                vkFreeMemory(dev->device, pool.blocks[j], nullptr);
+                pool.blocks[j] = VK_NULL_HANDLE;
+            }
+        }
+    };
+    if (grow) {
+        VkMemoryAllocateFlagsInfo flags{};
+        flags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.pNext = dev->buffer_device_address ? &flags : nullptr;
+        ai.allocationSize = n*pool.step;
+        ai.memoryTypeIndex = pool.memory_type;
+        for (size_t j = lo; j < hi; ++j) {
+            // Recheck each additional physical step, accounting for pages
+            // already charged to the heap. Roll back all unbound allocations.
+            if (j != lo && !ggml_vk_sparse_kv_headroom(n*pool.step, n*pool.step)) {
+                release();
+                return false;
+            }
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            void * zero = nullptr;
+            VkResult rc = vkAllocateMemory(dev->device, &ai, nullptr, &mem);
+            if (rc == VK_SUCCESS) {
+                pool.blocks[j] = mem;
+                rc = vkMapMemory(dev->device, mem, 0, ai.allocationSize, 0, &zero);
+            }
+            if (rc != VK_SUCCESS) {
+                release();
+                GGML_LOG_ERROR("kv_sparse: allocation failed, old bindings preserved (VkResult %d)\n", int(rc));
+                return false;
+            }
+            // HOST_COHERENT, before submission, including all newly exposed padding.
+            memset(zero, 0, ai.allocationSize);
+            vkUnmapMemory(dev->device, mem);
+        }
+    }
+    auto bind = [&](bool attach) {
+        for (size_t i = 0; i < n; ++i) {
+            auto * row = ranges.data() + i*delta;
+            for (size_t j = lo; j < hi; ++j) {
+                row[j-lo] = { j*pool.step, pool.step, attach ? pool.blocks[j] : VK_NULL_HANDLE,
+                              attach ? i*pool.step : 0, 0 };
+            }
+            binds[i] = { pool.tensors[i], uint32_t(delta), row };
+        }
+        VkBindSparseInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+        info.bufferBindCount = uint32_t(binds.size());
+        info.pBufferBinds = binds.data();
+        const VkResult result = vkQueueBindSparse(dev->sparse_kv_queue, 1, &info, VK_NULL_HANDLE);
+        if (result == VK_SUCCESS && vkQueueWaitIdle(dev->sparse_kv_queue) != VK_SUCCESS) {
+            GGML_ABORT("kv_sparse: unknown residency after sparse queue failure");
+        }
+        return result;
+    };
+    const auto rc = bind(grow);
+    if (rc != VK_SUCCESS) {
+        // Do not continue inference with unknown page bindings.
+        if (bind(!grow) != VK_SUCCESS) {
+            GGML_ABORT("kv_sparse: sparse binding rollback failed");
+        }
+        if (grow) {
+            release();
+        }
+        GGML_LOG_ERROR("kv_sparse: bind failed, old bindings restored (VkResult %d)\n", int(rc));
+        return false;
+    }
+    if (!grow) {
+        release();
+    }
+    GGML_LOG_INFO("kv_sparse: commit old_MiB=%zu new_MiB=%zu cells=%zu elapsed_us=%lld\n",
+            n*pool.resident >> 20, n*bytes >> 20, bytes/pool.row_bytes, (long long) (ggml_vk_now_us() - start));
+    pool.resident = bytes;
+    return true;
+} catch (const std::exception & e) {
+    GGML_LOG_ERROR("kv_sparse: resize failed: %s\n", e.what());
+    return false;
 }
 
 static size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -24493,6 +24808,21 @@ static void ggml_vk_qsa_topk_v3_note_writes(ggml_backend_vk_context * ctx, const
 #endif
 }
 
+// Optional guard for applications with their own recovery for an incomplete graph.
+// Reject modes with open profiling scopes, serialized fences or cross-graph pacing.
+static bool ggml_vk_set_submit_guard(ggml_backend_t backend, ggml_backend_submit_guard * guard, bool enable) {
+    if (!backend || !ggml_backend_is_vk(backend)) { return false; }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+#ifdef GGML_VULKAN_CHECK_RESULTS
+    if (enable) { return false; }
+#endif
+    if (enable && (!ctx->device->support_async || ctx->device->serialize_submissions ||
+                   vk_perf_logger_enabled || vk_instance.debug_utils_support || vk_flops_seed_legacy)) {
+        return false;
+    }
+    return ctx->submit_guard.set(guard, enable);
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -24665,6 +24995,22 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->fusion_count_disabled.clear();
     ctx->dispatch_count = 0;
 
+    const auto check_stop = [&](int start, int end) {
+        if (!ctx->compute_ctx.expired() || !ctx->submit_pending) { return false; }
+        return ctx->submit_guard.stop(end - start + 1, std::max(0, last_node - end), [&] {
+            // In async mode this fence is idle between synchronize calls. Keep
+            // submit_pending, almost_ready and the original submit policy intact.
+            ctx->device->compute_queue->handle->submit({}, ctx->fence);
+            VK_CHECK(ctx->device->device.waitForFences({ctx->fence}, true, UINT64_MAX), "submit guard", ctx->device);
+            ctx->device->device.resetFences({ctx->fence});
+        }, [&] {
+            // Also drain any transfer dependencies before the scheduler can
+            // roll back memory. Leave graph cleanup to backend synchronize.
+            ggml_vk_synchronize(ctx);
+            ctx->qsa_topk_v3_sum_id.valid = false;
+        });
+    };
+
     auto const submit_after = [&](int start, int end) {
         if (ctx->device->serialize_submissions) {
             int64_t prof_t_wait_us = 0;
@@ -24723,6 +25069,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->compute_ctx.reset();
                 ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[submit_node_idx], submit_node_idx, false);
                 submit_after(submit_node_idx, i - 1);
+                if (ctx->submit_guard.current && check_stop(submit_node_idx, i - 1)) {
+                    return GGML_STATUS_ABORTED;
+                }
                 submit_node_idx = i;
             }
 
@@ -25306,6 +25655,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         i += ctx->num_additional_fused_ops;
         ctx->num_additional_fused_ops = 0;
         ctx->fused_ops_write_mask = 0;
+        if (submit && enqueued && ctx->submit_guard.current && check_stop(submit_node_idx, i)) {
+            return GGML_STATUS_ABORTED;
+        }
     }
 
     ctx->last_total_flops = total_flops;
@@ -27535,6 +27887,18 @@ static int64_t ggml_backend_vk_fusion_count_total(ggml_backend_t backend, const 
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_set_submit_guard") == 0) {
+        return (void *) ggml_vk_set_submit_guard;
+    }
+    if (strcmp(name, "ggml_vk_sparse_kv_alloc") == 0) {
+        return (void *) ggml_vk_sparse_kv_alloc;
+    }
+    if (strcmp(name, "ggml_vk_sparse_kv_check") == 0) {
+        return (void *) ggml_vk_sparse_kv_check;
+    }
+    if (strcmp(name, "ggml_vk_sparse_kv_resize") == 0) {
+        return (void *) ggml_vk_sparse_kv_resize;
+    }
     if (strcmp(name, "ggml_backend_vk_fusion_count_total") == 0) { // [TAG_DECODE_FUSE] int64_t (*)(ggml_backend_t, const char *)
         return (void *) ggml_backend_vk_fusion_count_total;
     }

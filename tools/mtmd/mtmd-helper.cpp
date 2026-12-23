@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <vector>
 
 //#define MTMD_AUDIO_DEBUG
@@ -517,6 +518,24 @@ bool mtmd_helper_support_video(mtmd_context * ctx) {
 // Video input helpers
 //
 
+std::vector<int32_t> mtmd_helper::muse_frame_indices(int32_t n_src, float fps) {
+    if (n_src <= 0 || !std::isfinite(fps) || fps <= 0.0f) {
+        return {};
+    }
+    const int32_t count = (int32_t) std::min({600.0, (double) n_src, 2.0 * n_src / fps});
+    const int32_t n = std::min(n_src, std::max(2, (count / 2) * 2));
+    std::vector<int32_t> indices(n);
+    // Match torch.linspace(...).long(), using the nearest endpoint for each half.
+    const int32_t last = n_src - 1;
+    const float step = n > 1 ? (float) last / (n - 1) : 0.0f;
+    for (int32_t i = 0; i < n - 1; ++i) {
+        indices[i] = i < n / 2 ? (int32_t) (i * step)
+                               : (int32_t) std::fma(-step, (float) (n - 1 - i), (float) last);
+    }
+    indices.back() = last;
+    return indices;
+}
+
 #ifdef MTMD_VIDEO
 
 struct mtmd_helper_video {
@@ -595,6 +614,12 @@ struct mtmd_helper_video {
 
     subprocess_handle sp;
     int32_t current_frame = 0;
+    int32_t source_frame  = 0;
+    float source_fps      = 0.0f;
+    bool glimmer          = false;
+    bool end_emitted      = false;
+    std::vector<int32_t> frame_indices;
+    mtmd::bitmap_ptr pending_frame;
 
     std::string prompt_start         = "Video:";
     int32_t     timestamp_interval_ms = 5000; // emit a timestamp text every N ms (0 = disabled)
@@ -685,6 +710,14 @@ struct mtmd_helper_video {
         LOG_DBG("%s: %ux%u fps=%.2f duration=%.2fs n_frames=%d\n",
                 __func__, width, height, fps_target, duration, info.n_frames);
         info.n_frames = duration > 0.0f ? (int32_t)(duration * fps_target + 0.5f) : -1;
+        if (glimmer) {
+            source_fps = orig_fps;
+            frame_indices = mtmd_helper::muse_frame_indices(n_frames_orig, orig_fps);
+            info.n_frames = frame_indices.empty() ? -1 : (int32_t) frame_indices.size();
+            info.fps = !frame_indices.empty() && duration > 0 ? info.n_frames / duration : 2.0f;
+            // For sources without nb_frames, let ffmpeg resample instead.
+            fps_target = frame_indices.empty() ? info.fps : 0.0f;
+        }
         frame_buf.resize((size_t)width * height * 3);
         return true;
     }
@@ -763,9 +796,7 @@ struct mtmd_helper_video {
         sp.stop();
     }
 
-    mtmd_bitmap * read_next_frame() {
-        if (!sp.alive) return nullptr;
-
+    bool read_raw_frame() {
         FILE * fp = sp.stdout_pipe();
         const size_t frame_size = (size_t)info.width * info.height * 3;
         LOG_DBG("%s: reading frame %d, expecting %zu bytes (%ux%u)\n",
@@ -779,9 +810,23 @@ struct mtmd_helper_video {
                 LOG_DBG("%s: fread returned 0 after %zu/%zu bytes (ferror=%d)\n",
                         __func__, total_read, frame_size, ferror(fp));
                 sp.alive = false;
-                return nullptr;
+                return false;
             }
             total_read += n;
+        }
+        return true;
+    }
+
+    mtmd_bitmap * read_next_frame() {
+        if (!sp.alive) return nullptr;
+        if (!frame_indices.empty()) {
+            if ((size_t) current_frame >= frame_indices.size()) return nullptr;
+            while (source_frame <= frame_indices[current_frame]) {
+                if (!read_raw_frame()) return nullptr;
+                ++source_frame;
+            }
+        } else if ((glimmer && current_frame >= 600) || !read_raw_frame()) {
+            return nullptr;
         }
 
         LOG_DBG("%s: frame %d read OK\n", __func__, current_frame);
@@ -794,6 +839,33 @@ struct mtmd_helper_video {
     int32_t read_next(mtmd_bitmap ** out_bitmap, char ** out_text) {
         *out_bitmap = nullptr;
         *out_text   = nullptr;
+
+        if (glimmer) {
+            if (pending_frame) {
+                *out_bitmap = pending_frame.release();
+                return 0;
+            }
+            if (end_emitted) return -1;
+            mtmd_bitmap * frame = read_next_frame();
+            if (!frame) {
+                if (current_frame == 0 || (!frame_indices.empty() && (size_t) current_frame != frame_indices.size())) return -2;
+                end_emitted = true;
+                *out_text = strdup("<|vid_end|>");
+                return *out_text ? 0 : -2;
+            }
+
+            const int32_t i = current_frame - 1;
+            if (i % 2 == 0) {
+                const double ts_s = frame_indices.empty() ? (double) i / info.fps : (double) frame_indices[i] / source_fps;
+                char ts_buf[64];
+                snprintf(ts_buf, sizeof(ts_buf), "%sTime: %.1fs", i == 0 ? "<|vid_start|>" : "<|vid_frame_separator|>", ts_s);
+                pending_frame.reset(frame);
+                *out_text = strdup(ts_buf);
+                return *out_text ? 0 : -2;
+            }
+            *out_bitmap = frame;
+            return 0;
+        }
 
         if (!pending_text.empty()) {
             *out_text = strdup(pending_text.c_str());
@@ -924,6 +996,7 @@ mtmd_helper_video * mtmd_helper_video_init(
     ctx->ffmpeg_bin           = video_resolve_bin(params.ffmpeg_bin_dir, "ffmpeg");
     ctx->ffprobe_bin          = video_resolve_bin(params.ffmpeg_bin_dir, "ffprobe");
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
+    ctx->glimmer = mtmd_get_video_template(mctx) == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER;
 
     if (!ctx->probe(params.fps_target)) {
         LOG_ERR("%s: ffprobe failed for '%s' (is ffprobe in PATH?)\n", __func__, path);
@@ -959,6 +1032,7 @@ mtmd_helper_video * mtmd_helper_video_init_from_buf(
     ctx->ffmpeg_bin            = video_resolve_bin(params.ffmpeg_bin_dir, "ffmpeg");
     ctx->ffprobe_bin           = video_resolve_bin(params.ffmpeg_bin_dir, "ffprobe");
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
+    ctx->glimmer = mtmd_get_video_template(mctx) == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER;
 
     if (!ctx->probe(params.fps_target)) {
         LOG_ERR("%s: ffprobe failed on buffer (is ffprobe in PATH?)\n", __func__);

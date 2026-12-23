@@ -16,6 +16,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <random>
 #include <atomic>
 #include <set>
@@ -134,7 +135,7 @@ static void put_vec(std::ostream & f, const std::vector<uint8_t> & v) {
 template <typename T> static bool get(std::istream & f, T & v) {
     return (bool) f.read(reinterpret_cast<char *>(&v), sizeof(T));
 }
-static bool get_vec(std::istream & f, std::vector<uint8_t> & v);
+static bool get_vec(std::istream & f, std::vector<uint8_t> & v, bool bounded_view = false);
 
 // [TAG_CELL_EXT_PROVENANCE] a per-seq data blob (u32 magic, i32 seq id, stream) of a PARTIAL_ONLY qwen4exp trunk
 //   checkpoint opens its stream with the decoy header {1, 0, LLAMA_STATE_IXY_MARK} when a build with the indexer x/y
@@ -294,7 +295,7 @@ static bool list_dir(const fs::path & p, std::vector<fs::directory_entry> & out,
     return !ec;
 }
 
-static sealed_status read_sealed(const std::string & path, std::string & body) {
+static sealed_status read_sealed(const std::string & path, std::string & body, uint64_t limit = UINT64_MAX) {
     std::ifstream f;
     if (const auto st = open_for_read(path, f); st != SEALED_OK) {
         return st;
@@ -304,7 +305,7 @@ static sealed_status read_sealed(const std::string & path, std::string & body) {
         f.seekg(0, std::ios::end);
         const std::streamoff n = f.tellg();
         f.seekg(0, std::ios::beg);
-        if (n < 0 || !f) {
+        if (n < 0 || !f || (uint64_t) n > limit) {
             return SEALED_IO;
         }
         all.resize((size_t) n);
@@ -396,9 +397,12 @@ static sealed_status read_aux(const std::string & path, bool with_data, std::lis
     return ok && at_eof(f) == SEALED_OK ? SEALED_OK : SEALED_BAD;
 }
 
-static bool get_vec(std::istream & f, std::vector<uint8_t> & v) {
+static bool get_vec(std::istream & f, std::vector<uint8_t> & v, bool bounded_view) {
     uint64_t n = 0;
     if (!get(f, n) || n > (1ull << 33)) { // 8 GiB: far above one recurrent state, below a corrupt length
+        return false;
+    }
+    if (bounded_view && f.rdbuf()->in_avail() < (std::streamsize) n) {
         return false;
     }
     v.resize(n);
@@ -408,6 +412,8 @@ static bool get_vec(std::istream & f, std::vector<uint8_t> & v) {
 bool server_disk_cache_env_neutral(const std::string & kv) {
     const std::string name = kv.substr(0, kv.find('='));
     return name.rfind("LLAMA_ARG_CACHE_DISK", 0) == 0 || name == "LLAMA_ARG_CHAT_TEMPLATE" ||
+           name == "LLAMA_DISK_CACHE_DIRECT_BLOCK" || name == "LLAMA_DISK_CACHE_TIMING" || name == "LLAMA_Q38_PP_TRACE" ||
+           name == "LLAMA_Q38_CKPT_RECYCLE" || name == "LLAMA_Q38_CKPT_OVERLAP" ||
            name == "LLAMA_ARG_CHAT_TEMPLATE_FILE" ||
            name == "LLAMA_ARG_DRIFT_GUARD" || // [TAG_DRIFT_GUARD] a stop rule: the KV state it leaves is compatible either way
            name == "LLAMA_ARG_CACHE_ALIGN_BYTES"; // [TAG_CACHE_ALIGN] which ids a request reuses, not how a state is computed
@@ -541,13 +547,15 @@ std::string server_disk_cache_fingerprint(const common_params & params, int32_t 
     // (Codex gate r3 Major 4) "v<N>L": the paths are length-delimited ("<len>:<path>"), so the structural fields
     //   parse unambiguously even with a '|' in a path (server_disk_cache_fingerprint_structure)
     const auto lp = [](const std::string & p) { return std::to_string(p.size()) + ":" + p; };
-    const std::string s = string_format("v%uL|%s|%s|%s|%s|ctx%d|k%d|v%d|dk%d|dv%d|%s|%s|%s|%s",
+    const std::string swa = params.cache_type_k_swa == GGML_TYPE_COUNT && params.cache_type_v_swa == GGML_TYPE_COUNT
+            ? "" : string_format("|sk%d|sv%d", (int) params.cache_type_k_swa, (int) params.cache_type_v_swa);
+    const std::string s = string_format("v%uL|%s|%s|%s|%s|ctx%d|k%d|v%d|dk%d|dv%d%s|%s|%s|%s|%s",
         DISK_CACHE_VERSION,
         lp(params.model.path).c_str(), model_id(params.model.path).c_str(),
         lp(params.speculative.draft.mparams.path).c_str(), model_id(params.speculative.draft.mparams.path).c_str(),
         n_ctx, (int) params.cache_type_k, (int) params.cache_type_v,
         (int) params.speculative.draft.cache_type_k, (int) params.speculative.draft.cache_type_v,
-        lp(params.mmproj.path).c_str(), file_id(params.mmproj.path).c_str(), exe_id.c_str(), env_id.c_str());
+        swa.c_str(), lp(params.mmproj.path).c_str(), file_id(params.mmproj.path).c_str(), exe_id.c_str(), env_id.c_str());
     return string_format("%016llx", (unsigned long long) std::hash<std::string>{}(s)) + " " + s;
 }
 
@@ -668,6 +676,9 @@ std::string server_cache_param_canon(const common_params & p) {
                        sp.ngram_simple.size_n, sp.ngram_simple.size_m, sp.ngram_simple.min_hits,
                        sp.ngram_map_k.size_n, sp.ngram_map_k.size_m, sp.ngram_map_k.min_hits,
                        sp.ngram_map_k4v.size_n, sp.ngram_map_k4v.size_m, sp.ngram_map_k4v.min_hits);
+    if (p.cache_type_k_swa != GGML_TYPE_COUNT || p.cache_type_v_swa != GGML_TYPE_COUNT) {
+        r += string_format(";swa_k=%d;swa_v=%d", (int) p.cache_type_k_swa, (int) p.cache_type_v_swa);
+    }
     return r;
 }
 
@@ -749,6 +760,10 @@ static const char * const CACHE_ENV_EXACT[] = {
     "LLAMA_GTT_HOLES_FULL_CHUNK", "LLAMA_GTT_USED_PATH",
     "LLAMA_LEGACY_UNMARKED", // [TAG_CELL_EXT_PROVENANCE] which stored states load, not what a loaded one computes
     "LLAMA_DISK_ASYNC_TEST", // [TAG_DISK_ASYNC_SAVE] test hooks, honoured only with --cache-disk-test
+    "LLAMA_DISK_CACHE_DIRECT_BLOCK", "LLAMA_DISK_CACHE_TIMING", // [TAG_DISK_DIRECT] same bytes and checks
+    "LLAMA_Q38_PP_TRACE", // host timestamps only
+    "LLAMA_Q38_CKPT_OVERLAP", // [TAG_Q38_CKPT_OVERLAP] private IO schedule only
+    "LLAMA_Q38_CKPT_RECYCLE", // [TAG_Q38_CKPT_RECYCLE] host allocation only; same serializer and carry
     "LLAMA_SPEC_OVERLAP", // [TAG_T2_SEQ_RM_COUNTED] host-phase diet of the speculative round: output-exact (class A), so
                           //   OVERLAP=1 keeps the namespace key (the v68 store is reused); GGML_VK_F32ACC* stay semantic
     "LLAMA_GDN_SNAPSHOT_MARGIN_MIB", // [TAG_GDN_REPLAY] snapshot admission: in-place commit = the same bytes
@@ -1184,6 +1199,12 @@ server_disk_cache::server_disk_cache(std::string dir, uint64_t quota_bytes, int3
     //   every one is refused (a cache miss); default 1: vouched for when its stored token stream proves it text-only
     const char * lu = getenv("LLAMA_LEGACY_UNMARKED");
     legacy_unmarked = !(lu && atoi(lu) == 0);
+    const char * dr = getenv("LLAMA_DISK_CACHE_DIRECT_BLOCK");
+    const char * tr = getenv("LLAMA_DISK_CACHE_TIMING");
+    direct_read = dr && strcmp(dr, "1") == 0;
+    time_read   = tr && strcmp(tr, "1") == 0;
+    const char * ov = getenv("LLAMA_Q38_CKPT_OVERLAP");
+    overlap_read = ov && strcmp(ov, "1") == 0;
 }
 
 // [TAG_DISK_ASYNC_SAVE] (review r7 5) the test hooks: one variable LLAMA_DISK_ASYNC_TEST=key=value,... read here and only
@@ -1208,6 +1229,10 @@ server_disk_cache::server_disk_cache(std::string dir, uint64_t quota_bytes, int3
 //     fail_incr_alloc=N      (sc3fix 2) the N-th reused block's record allocation throws std::bad_alloc
 //     fail_incr_rec=N        (sc3fix 3) the N-th slot record built at a commit throws std::bad_alloc
 void server_disk_cache::set_test_hooks(bool enabled) {
+    const char * dr = getenv("LLAMA_DISK_CACHE_DIRECT_BLOCK");
+    test_abba = enabled && time_read && dr && strcmp(dr, "abba") == 0;
+    const char * ov = getenv("LLAMA_Q38_CKPT_OVERLAP");
+    overlap_abba = enabled && direct_read && time_read && ov && strcmp(ov, "abba") == 0;
     const char * v = getenv("LLAMA_DISK_ASYNC_TEST");
     if (!v || !*v) {
         return;
@@ -3498,13 +3523,13 @@ void server_disk_cache::drop_invalid(int idx) {
 
 // [TAG_ADOPT_TARGET_ONLY] the envelope of a stream map: 1 = read (ver, h set), 0 = no envelope (legacy map) or not
 //   readable - the strict path decides then
-static int read_stream_env(const std::string & map_path, uint32_t & ver, std::string & h) {
+static int read_stream_env(const std::string & map_path, uint32_t & ver, std::string & h, uint64_t * bytes = nullptr) {
     std::ifstream fm(map_path, std::ios::binary);
     uint32_t magic = 0;
     if (!fm.is_open() || !get_le(fm, magic) || magic != MAP_ENV_MAGIC || !get_le(fm, ver) || !get_str_le(fm, h)) {
         return 0;
     }
-    return 1;
+    return !bytes || (get_le(fm, *bytes) && *bytes != 0);
 }
 
 bool server_disk_cache::draft_kv_src(const server_disk_cache_entry & e) const {
@@ -3669,11 +3694,74 @@ server_disk_load_result server_disk_cache::verify(int idx) {
     return res;
 }
 
+// [TAG_Q38_CKPT_OVERLAP] Read at most two sealed files while the server
+// thread binds an empty target. This is only a scheduling hint: neither the
+// preliminary map peek nor the token count replaces any state/descriptor check.
+bool server_disk_cache::prefetch_pair(ckpt_pair & work, const server_disk_cache_entry & e,
+                                      const std::vector<std::string> & keys,
+                                      const std::function<bool(uint32_t, uint64_t, bool)> & stage) {
+    constexpr uint64_t max_file = 128u << 20;
+    const auto cells = e.tokens.size();
+    if (!overlap_enabled() || !work.discard || work.bound || !e.src.empty() || !e.adopted_from.empty() ||
+            e.version != DISK_CACHE_VERSION || !e.has_dft || e.tokens.has_media() ||
+            cells < 8192 || cells > 9*8192 || e.draft_cover != (int64_t) cells ||
+            keys.size() != 2 || keys[0] == keys[1] || keys != e.ckpt_keys) {
+        return false;
+    }
+    uint64_t bytes = 0;
+    for (bool tgt : {true, false}) {
+        uint32_t ver = 0;
+        std::string h;
+        uint64_t size = 0;
+        if (!read_stream_env(path(e.id, tgt ? ".tgt" : ".dft"), ver, h, &size) ||
+                ver != ENVELOPE_VERSION || !envelope_ok(rule_for(e, tgt), ver, h) || size > e.bytes) {
+            return false;
+        }
+        if (tgt) { bytes = size; }
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        auto it = ckpts.find(keys[i]);
+        if (it == ckpts.end() || !it->second.src_dir.empty() || it->second.bytes == 0 ||
+                it->second.bytes > max_file || it->second.key != keys[i]) {
+            return false;
+        }
+        work.files[i].key  = keys[i];
+        work.files[i].path = ckpt_path(keys[i]);
+    }
+    if (!stage((uint32_t) cells, bytes, true)) {
+        return false; // no reservation or IO yet, keep the original strict order
+    }
+    std::future<void> reading;
+    try {
+        reading = std::async(std::launch::async, [&work] {
+            work.io_start = ggml_time_us();
+            for (auto & file : work.files) {
+                file.status = read_sealed(file.path, file.body, max_file);
+                if (file.status != SEALED_OK) { break; }
+            }
+            work.io_end = ggml_time_us();
+        });
+    } catch (const std::system_error &) {
+        return false; // thread unavailable: the original synchronous path
+    }
+    work.bind_start = ggml_time_us();
+    work.bound = stage((uint32_t) cells, bytes, false);
+    work.bind_end = ggml_time_us();
+    reading.get(); // join before any index update, slot write or exception
+    if (!work.bound) {
+        throw std::runtime_error("sparse checkpoint reservation failed");
+    }
+    return true;
+}
+
 server_disk_load_result server_disk_cache::load(int idx, llama_context * ctx_tgt, llama_context * ctx_dft,
                                                 common_speculative * spec, int32_t id_slot, server_prompt & prompt) {
     auto & e = entries[idx];
 
     const int64_t t_start = ggml_time_us();
+    const bool direct = direct_blocks();
+    int64_t t_aux = 0, t_ckpt = 0, t_tgt = 0;
+    std::unique_ptr<ckpt_pair> pair;
 
     std::list<common_prompt_checkpoint> checkpoints;
     std::vector<uint8_t> spec_state;
@@ -3704,6 +3792,7 @@ server_disk_load_result server_disk_cache::load(int idx, llama_context * ctx_tgt
     try {
         std::vector<std::string> keys;
         const sealed_status st = read_aux(path(e.id, ".aux"), true, &checkpoints, &spec_state, deep, keys, &user_starts);
+        if (time_read) { t_aux = ggml_time_us(); }
         if (st == SEALED_IO) {
             throw std::runtime_error("read error");
         }
@@ -3713,11 +3802,26 @@ server_disk_load_result server_disk_cache::load(int idx, llama_context * ctx_tgt
         if (tgt_only) {
             keys_tgt_only = keys.size();
         }
+        if (overlap_enabled() && id_slot == 0 && ctx_tgt && ctx_dft && spec && !tgt_only && owns_root()) {
+            pair = std::make_unique<ckpt_pair>();
+            pair->discard = [ctx_tgt]() {
+                if (!llama_q38_stage_empty(ctx_tgt, 0, 0, llama_q38_stage::discard)) {
+                    // disk_load's normal error path also clears both contexts.
+                    DSK_WRN("%s", "overlap trim failed, slot clear will retry\n");
+                }
+            };
+            if (!prefetch_pair(*pair, e, keys, [ctx_tgt](uint32_t n, uint64_t bytes, bool check) {
+                    return llama_q38_stage_empty(ctx_tgt, n, bytes, check ? llama_q38_stage::check : llama_q38_stage::bind);
+                })) {
+                pair.reset();
+            }
+        }
         size_t i = 0;
         for (auto it = checkpoints.begin(); it != checkpoints.end();) {
             common_prompt_checkpoint full;
             bool io_error = false;
-            if (!deep_get(keys[i++], full, &io_error, tgt_only) || full.n_tokens != it->n_tokens) {
+            auto * ready = pair ? &pair->files[i] : nullptr;
+            if (!deep_get_checked(keys[i++], full, &io_error, tgt_only, ready) || full.n_tokens != it->n_tokens) {
                 if (io_error) {
                     throw std::runtime_error("a checkpoint read error");
                 }
@@ -3733,6 +3837,7 @@ server_disk_load_result server_disk_cache::load(int idx, llama_context * ctx_tgt
             *it = std::move(full);
             ++it;
         }
+        if (time_read) { t_ckpt = ggml_time_us(); }
     } catch (const aux_invalid & err) {
         DSK_WRN("entry %s: unreadable .aux (%s), dropping it\n", e.id.c_str(), err.what());
         drop_invalid(idx); // (R92) an adopted entry counts in its source's `dropped`
@@ -3751,12 +3856,16 @@ server_disk_load_result server_disk_cache::load(int idx, llama_context * ctx_tgt
     const bool legacy_text = legacy_unmarked && !e.tokens.has_media();
     llama_state_legacy_accept_scope legacy(ctx_tgt, ctx_dft, legacy_text);
 
-    llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1);
+    // A prebind is permitted only on an already cleared slot. A second full
+    // trim here would unbind it. state_read_meta still replaces the metadata.
+    if (!pair) { llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1); }
     server_disk_load_result res = load_stream(ctx_tgt, id_slot, path(e.id, ".tgt"), rule_for(e, true, tgt_only));
+    if (time_read) { t_tgt = ggml_time_us(); }
     if (res == SERVER_DISK_LOAD_OK && ctx_dft) {
         llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
         res = tgt_only ? SERVER_DISK_LOAD_OK : e.has_dft ? load_stream(ctx_dft, id_slot, path(e.id, ".dft"), rule_for(e, false)) : SERVER_DISK_LOAD_INVALID;
     }
+    const int64_t t_dft = time_read ? ggml_time_us() : 0;
     if (res != SERVER_DISK_LOAD_OK) {
         // [TAG_DISK_LOAD_RESULT] the caller clears the slot; only an invalid entry goes
         if (res == SERVER_DISK_LOAD_INVALID) {
@@ -3850,7 +3959,26 @@ server_disk_load_result server_disk_cache::load(int idx, llama_context * ctx_tgt
     last_load_bytes = e.bytes;
     refresh_status();
 
-    const double ms = (ggml_time_us() - t_start) / 1000.0;
+    if (pair) { pair->bound = false; } // the restored live slot now owns the pages
+    const int64_t t_end = ggml_time_us();
+    const double ms = (t_end - t_start) / 1000.0;
+    if (time_read) {
+        if (overlap_read || overlap_abba) {
+            const int64_t io_us = pair ? pair->io_end - pair->io_start : 0;
+            const int64_t bind_us = pair ? pair->bind_end - pair->bind_start : 0;
+            const int64_t overlap_us = pair ? std::max<int64_t>(0, std::min(pair->io_end, pair->bind_end) -
+                                                                    std::max(pair->io_start, pair->bind_start)) : 0;
+            // These times are inside checkpoint_us when enabled. They must
+            // never be added to load_phase total_us, including the bind.
+            DSK_INF("load_overlap hit=%" PRIu64 " active=%d read_seal_us=%" PRId64 " bind_us=%" PRId64
+                    " overlap_us=%" PRId64 "\n", n_loads, (int) !!pair, io_us, bind_us, overlap_us);
+        }
+        // Disjoint wall times. load_stream lines break down their parent target / draft interval.
+        DSK_INF("load_phase direct=%d hit=%" PRIu64 " tokens=%zu aux_us=%" PRId64 " checkpoint_us=%" PRId64
+                " target_us=%" PRId64 " draft_us=%" PRId64 " publish_us=%" PRId64 " total_us=%" PRId64 "\n",
+                (int) direct, n_loads, prompt.tokens.size(), t_aux - t_start, t_ckpt - t_aux, t_tgt - t_ckpt,
+                t_dft - t_tgt, t_end - t_dft, t_end - t_start);
+    }
     DSK_INF("loaded %s: %zu tokens, %zu checkpoints, %.1f MiB in %.0f ms (%.2f GB/s, hit %d)\n", e.id.c_str(),
             prompt.tokens.size(), prompt.checkpoints.size(), e.bytes / (1024.0 * 1024.0), ms,
             e.bytes / std::max(1e-3, ms) / 1e6, e.hits);
@@ -4154,13 +4282,25 @@ std::vector<server_deep_ckpt_meta> server_disk_cache::deep_candidates(const serv
 }
 
 bool server_disk_cache::deep_get(const std::string & key, common_prompt_checkpoint & out, bool * io_error, bool learn) {
+    return deep_get_checked(key, out, io_error, learn, nullptr);
+}
+
+bool server_disk_cache::deep_get_checked(const std::string & key, common_prompt_checkpoint & out,
+                                         bool * io_error, bool learn, ckpt_read * ready) {
     auto it = ckpts.find(key);
     if (it == ckpts.end()) {
         return false;
     }
     try {
         std::string body;
-        const sealed_status st = read_sealed(ckpt_path(key), body);
+        // The key is rechecked against the sealed file header below.
+        // Move (never copy) each verified body, releasing it before the next.
+        if (ready && ready->key != key) {
+            if (io_error) { *io_error = true; }
+            return false;
+        }
+        if (ready) { body = std::move(ready->body); }
+        const sealed_status st = ready ? ready->status : read_sealed(ckpt_path(key), body);
         if (st == SEALED_IO) {
             // [TAG_DISK_READ_STATUS] inconclusive: the checkpoint and its file stay
             DSK_WRN("deep checkpoint %s: read error, keeping it\n", key.c_str());
@@ -4172,7 +4312,15 @@ bool server_disk_cache::deep_get(const std::string & key, common_prompt_checkpoi
         if (st != SEALED_OK) {
             throw std::runtime_error("checksum mismatch or truncated");
         }
-        std::istringstream f(body);
+        // [TAG_DISK_DIRECT] read-only, sequential parsing after the same full-file seal check.
+        // The body stays alive through the last get_vec and peek. No second copy of the checkpoint.
+        struct body_view : std::streambuf {
+            explicit body_view(std::string & s) { setg(s.data(), s.data(), s.data() + s.size()); }
+        } view(body);
+        std::istringstream copy;
+        const bool direct = direct_blocks();
+        if (!direct) { copy.str(body); }
+        std::istream f(direct ? static_cast<std::streambuf *>(&view) : copy.rdbuf());
         uint32_t magic = 0;
         std::string fp, k;
         int64_t  n_tokens = 0;
@@ -4218,7 +4366,8 @@ bool server_disk_cache::deep_get(const std::string & key, common_prompt_checkpoi
         }
         ok = ok && get_str(f, k) && k == key &&
              get(f, n_tokens) && get(f, pos_min) && get(f, pos_max) && get(f, ft) && get(f, fd) &&
-             get_vec(f, out.data_tgt) && get_vec(f, out.data_dft) && get_vec(f, out.data_spec) &&
+             get_vec(f, out.data_tgt, ready != nullptr) && get_vec(f, out.data_dft, ready != nullptr) &&
+             get_vec(f, out.data_spec, ready != nullptr) &&
              f.peek() == std::char_traits<char>::eof();
         if (!ok) {
             throw std::runtime_error("truncated or corrupt");
@@ -4637,6 +4786,25 @@ bool server_disk_cache::read_map_keys(const std::string & map_path, std::vector<
 
 server_disk_load_result server_disk_cache::load_stream(llama_context * ctx, int32_t id_slot, const std::string & map_path,
                                                        const stream_rule & rule) {
+    // [TAG_DISK_LOAD_RESULT] [TAG_STATE_READ_STATUS] no process-wide hook. Only the library can report capacity.
+    return read_stream(map_path, rule, [ctx, id_slot](const llama_state_seq_reader & r) {
+        llama_state_read_status st = LLAMA_STATE_READ_OK;
+        if (llama_state_seq_read_cb(ctx, id_slot, 0, r, &st) > 0) {
+            return SERVER_DISK_LOAD_OK;
+        }
+        return st == LLAMA_STATE_READ_NO_SPACE ? SERVER_DISK_LOAD_CAPACITY
+             : st == LLAMA_STATE_READ_INVALID  ? SERVER_DISK_LOAD_INVALID
+                                               : SERVER_DISK_LOAD_OTHER;
+    });
+}
+
+server_disk_load_result server_disk_cache::read_stream(const std::string & map_path, const stream_rule & rule,
+        const std::function<server_disk_load_result(const llama_state_seq_reader &)> & consume) {
+    const bool direct = direct_blocks();
+    const auto stamp = [&]() -> int64_t { return time_read ? ggml_time_us() : 0; };
+    const int64_t t0 = stamp();
+    int64_t read_us = 0, hash_us = 0, copy_us = 0;
+    uint64_t direct_bytes = 0;
     const bool legacy_ok = rule.legacy_ok;
     std::ifstream fm;
     if (open_for_read(map_path, fm) == SEALED_IO) {
@@ -4671,16 +4839,19 @@ server_disk_load_result server_disk_cache::load_stream(llama_context * ctx, int3
     }
     uint64_t n_consumed = 0;
 
-    // the current segment: inline bytes come from the map itself, a block from its (verified) buffer
+    // [TAG_DISK_DIRECT] Only a whole blob fitting THIS callback can bypass blk. The destination is
+    // scratch until read returns true: llama_state_read_tensor_chunked calls tensor_set only afterwards.
+    // No destination pointer survives a callback. Inline and split segments always use blk.
     uint64_t seg_left = 0;
-    bool     seg_inline = false;
+    bool     in_place = false;
     std::vector<uint8_t> blk;
     size_t   blk_pos = 0;
     bool done = false;
     bool corrupt = false;
     bool io_error = false; // [TAG_DISK_READ_STATUS] a read error (not verified damage): inconclusive, nothing dropped
 
-    const auto next_segment = [&]() -> bool {
+    const auto next_segment = [&](char * out = nullptr, size_t capacity = 0) -> bool {
+        in_place = false;
         uint8_t kind = 0;
         if (!get(fm, kind)) {
             return false;
@@ -4703,13 +4874,16 @@ server_disk_load_result server_disk_cache::load_stream(llama_context * ctx, int3
             if (!get(fm, n) || n > (1ull << 32)) {
                 return false;
             }
+            const int64_t t = stamp();
             blk.resize(n);
-            if (!fm.read(reinterpret_cast<char *>(blk.data()), n) || !get_str(fm, h) || hash_key(blk.data(), n) != h) {
+            const bool got = fm.read(reinterpret_cast<char *>(blk.data()), n) && get_str(fm, h);
+            const int64_t h0 = stamp();
+            if (!got || hash_key(blk.data(), n) != h) {
                 DSK_WRN("%s: inline segment corrupt\n", map_path.c_str());
                 corrupt = true;
                 return false;
             }
-            seg_inline = false; // served from blk like a block
+            if (time_read) { read_us += h0 - t; hash_us += stamp() - h0; }
             seg_left   = n;
             blk_pos    = 0;
             return true;
@@ -4725,11 +4899,15 @@ server_disk_load_result server_disk_cache::load_stream(llama_context * ctx, int3
         }
         // a block is shared by every entry with this prefix: check it against its key, a torn write after a host
         // hang must fail the load (and go), not restore wrong state
-        blk.resize(it->second);
+        const int64_t t = stamp();
+        const size_t n = it->second;
+        in_place = direct && n >= (64u << 10) && n <= BLOB_BYTES && n <= capacity;
+        if (!in_place) { blk.resize(n); }
+        auto * data = in_place ? reinterpret_cast<uint8_t *>(out) : blk.data();
         {
             std::ifstream fb;
             const sealed_status st = open_for_read(blob_path(key), fb);
-            const bool got = st == SEALED_OK && (bool) fb.read(reinterpret_cast<char *>(blk.data()), blk.size());
+            const bool got = st == SEALED_OK && (bool) fb.read(reinterpret_cast<char *>(data), n);
             // [TAG_DISK_READ_STATUS] an open / read error is inconclusive and keeps the block; a missing file, a short
             //   file (end of file before the indexed size) or a hash mismatch is verified damage
             if (st == SEALED_IO || (st == SEALED_OK && !got && fb.bad())) {
@@ -4737,15 +4915,17 @@ server_disk_load_result server_disk_cache::load_stream(llama_context * ctx, int3
                 io_error = true;
                 return false;
             }
-            if (!got || hash_key(blk.data(), blk.size()) != key) {
+            const int64_t h0 = stamp();
+            if (!got || hash_key(data, n) != key) {
                 DSK_WRN("block %s is corrupt, dropping it\n", key.c_str());
                 blob_drop_copy(key);
                 corrupt = true;
                 return false;
             }
+            if (time_read) { read_us += h0 - t; hash_us += stamp() - h0; }
         }
-        seg_inline = false;
-        seg_left   = blk.size();
+        if (in_place) { direct_bytes += n; }
+        seg_left   = n;
         blk_pos    = 0;
         return true;
     };
@@ -4756,18 +4936,17 @@ server_disk_load_result server_disk_cache::load_stream(llama_context * ctx, int3
     r.read = [&](void * dst, size_t size) -> bool {
         auto * out = static_cast<char *>(dst);
         while (size > 0) {
-            if (seg_left == 0 && !next_segment()) {
+            if (seg_left == 0 && !next_segment(out, size)) {
                 read_failed = true;
                 return false;
             }
             const size_t n = (size_t) std::min<uint64_t>(seg_left, size);
-            if (seg_inline) {
-                if (!fm.read(out, n)) {
-                    read_failed = true;
-                    return false;
-                }
-            } else {
+            if (!in_place) {
+                // Do not read the clock for each small field of each cell.
+                const bool bulk = time_read && n >= 4096;
+                const int64_t c0 = bulk ? ggml_time_us() : 0;
                 memcpy(out, blk.data() + blk_pos, n);
+                if (bulk) { copy_us += ggml_time_us() - c0; }
                 blk_pos += n;
             }
             out      += n;
@@ -4778,13 +4957,8 @@ server_disk_load_result server_disk_cache::load_stream(llama_context * ctx, int3
         return true;
     };
 
-    // [TAG_DISK_LOAD_RESULT] [TAG_STATE_READ_STATUS] the library returns why the read failed: NO_SPACE ("failed to
-    //   find ... available cells", KV and recurrent memory alike) is a capacity failure, INVALID a stream that
-    //   contradicts this context; no log hook, so nothing process-global is touched
-    llama_state_read_status st = LLAMA_STATE_READ_OK;
-    const bool ok = llama_state_seq_read_cb(ctx, id_slot, 0, r, &st) > 0;
-
-    if (ok && !corrupt) {
+    const auto result = consume(r);
+    if (result == SERVER_DISK_LOAD_OK && !corrupt && !read_failed) {
         // full consumption: nothing of the stream is left unread (an unread suffix is state this context dropped)
         const bool rest_empty = seg_left == 0 && !next_segment() && done && !corrupt && !io_error;
         if (!rest_empty && (io_error || fm.bad())) {
@@ -4794,6 +4968,11 @@ server_disk_load_result server_disk_cache::load_stream(llama_context * ctx, int3
             DSK_WRN("%s: stream not fully consumed (%" PRIu64 " of %" PRIu64 " bytes)\n", map_path.c_str(), n_consumed, n_total);
             return SERVER_DISK_LOAD_INVALID;
         }
+        if (time_read) {
+            DSK_INF("load_stream direct=%d bytes=%" PRIu64 " direct_bytes=%" PRIu64 " buffered_bytes=%" PRIu64
+                    " read_us=%" PRId64 " hash_us=%" PRId64 " copy_us=%" PRId64 " total_us=%" PRId64 "\n",
+                    (int) direct, n_consumed, direct_bytes, n_consumed - direct_bytes, read_us, hash_us, copy_us, stamp() - t0);
+        }
         return SERVER_DISK_LOAD_OK;
     }
     if (io_error || fm.bad()) {
@@ -4802,9 +4981,7 @@ server_disk_load_result server_disk_cache::load_stream(llama_context * ctx, int3
     if (corrupt || read_failed) {
         return SERVER_DISK_LOAD_INVALID;
     }
-    return st == LLAMA_STATE_READ_NO_SPACE ? SERVER_DISK_LOAD_CAPACITY
-         : st == LLAMA_STATE_READ_INVALID  ? SERVER_DISK_LOAD_INVALID
-                                           : SERVER_DISK_LOAD_OTHER;
+    return result;
 }
 
 bool server_disk_cache::gc_unlink(const std::string & path) {
@@ -5423,6 +5600,15 @@ std::string server_disk_cache_fingerprint_structure(const std::string & fp, std:
         }
         if (draft_kv || (pre != "dk" && pre != "dv")) {
             res += field(name, v.substr(pre.size()));
+        }
+    }
+    if (ld && pos < t.size() && t.compare(pos, 2, "sk") == 0) {
+        for (const char * name : { "sk", "sv" }) {
+            std::string v;
+            if (!token(v) || v.rfind(name, 0) != 0 || !all_of(v, 2, v.size(), "0123456789")) {
+                return fail("SWA cache types do not parse");
+            }
+            res += field(name, v.substr(2));
         }
     }
     std::string mp, mid;

@@ -28,8 +28,12 @@ bool llama_batch_allocr::init(
         const llama_memory_i * memory,
         uint32_t n_embd,
         uint32_t n_seq_max,
-        bool output_all) {
+        bool output_all, int32_t dflash_first) {
     clear();
+    this->dflash_first = dflash_first;
+    if (dflash_first >= 0 && batch_inp.n_tokens > INT32_MAX - dflash_first) {
+        return false;
+    }
 
     batch = batch_inp;
 
@@ -776,6 +780,13 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->output    .resize(n_tokens);
 
     udata->seq_id_data.reserve(n_tokens);
+
+    if (dflash_first >= 0) {
+        udata->dflash_rows.reserve(n_tokens);
+        for (int32_t i : idxs) {
+            udata->dflash_rows.push_back(dflash_first + i);
+        }
+    }
 
     seq_set_t seq_set_unq;
 

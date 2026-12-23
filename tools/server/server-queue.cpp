@@ -358,6 +358,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 if (res) {
                     break; // new task arrived or terminate
                 }
+                if (callback_idle_tick) { callback_idle_tick(); }
                 // otherwise, loop again to check sleeping condition
             }
         }
@@ -453,7 +454,10 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
     // should never reach here
 }
 
-server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout) {
+server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout, int poll_ms) {
+    // Unrelated responses must not extend a short disconnect polling interval.
+    using clock = std::chrono::steady_clock;
+    const auto until = poll_ms ? clock::now() + std::chrono::milliseconds(poll_ms) : clock::time_point{};
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_results);
 
@@ -465,7 +469,8 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
             }
         }
 
-        std::cv_status cr_res = condition_results.wait_for(lock, std::chrono::seconds(timeout));
+        std::cv_status cr_res = poll_ms ? condition_results.wait_until(lock, until)
+                                     : condition_results.wait_for(lock, std::chrono::seconds(timeout));
         if (!running) {
             RES_DBG("%s : queue result stop\n", __func__);
             std::terminate(); // we cannot return here since the caller is HTTP code
@@ -553,9 +558,9 @@ bool server_response_reader::has_next() const {
 
 // return nullptr if should_stop() is true before receiving a result
 // note: if one error is received, it will stop further processing and return error result
-server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop) {
+server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop, int poll_ms) {
     while (true) {
-        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds);
+        server_task_result_ptr result = queue_results.recv_with_timeout(id_tasks, polling_interval_seconds, poll_ms);
         if (result == nullptr) {
             // timeout, check stop condition
             if (should_stop()) {

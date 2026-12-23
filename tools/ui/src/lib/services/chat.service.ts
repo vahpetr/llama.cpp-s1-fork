@@ -7,6 +7,7 @@
  */
 
 import { getAudioInputFormat } from '../utils/audio-format';
+import type { ToolHint } from './tool-prefill';
 import { capImageDataURLSize } from '../utils/cap-img-size';
 import {
 	API_CHAT,
@@ -1098,7 +1099,8 @@ export class ChatService {
 		messages: ApiChatMessageData[] | (DatabaseMessage & { extra?: DatabaseMessageExtra[] })[],
 		options: SettingsChatServiceOptions = {},
 		conversationId?: string,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		hint?: ToolHint
 	): Promise<string | void> {
 		const {
 			backend_sampling,
@@ -1449,6 +1451,8 @@ export class ChatService {
 						stopType?: string
 					) => onComplete(r, rc, withClient(t), tc, finish, stopType)
 				: undefined;
+			if (!continueFinalMessage && !custom) hint?.begin(requestBody, !excludeReasoningFromContext);
+			else hint?.stop();
 			const response = await fetch(API_CHAT.COMPLETIONS, {
 				body: JSON.stringify(requestBody),
 				headers,
@@ -1469,6 +1473,7 @@ export class ChatService {
 					isReasoningEffortRejection(error.message)
 				) {
 					modelsStore.props.markReasoningEffortUnsupported(options.model);
+					hint?.stop();
 
 					return ChatService.sendMessage(
 						messages,

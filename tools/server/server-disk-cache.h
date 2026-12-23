@@ -108,6 +108,7 @@ struct server_disk_lost {
 struct server_disk_async; // [TAG_DISK_ASYNC_SAVE] the worker threads and the jobs in flight (server-disk-cache.cpp)
 struct server_disk_incr_rec; // [TAG_DISK_INCR] a slot's last committed save, for the incremental copy (server-disk-cache.cpp)
 struct server_disk_save_job;
+struct llama_state_seq_reader;
 
 struct server_disk_cache {
     server_disk_cache(std::string dir, uint64_t quota_bytes, int32_t min_tokens, int32_t ttl_days,
@@ -300,6 +301,35 @@ struct server_disk_cache {
     bool owns_root() const { return lock_fd >= 0; } // [TAG_DISK_LOCK] this process holds the cache root's lock
 
   private:
+    // [TAG_DISK_DIRECT] exact I/O options. ABBA advances on a successful load, once for both streams.
+    friend struct server_disk_read_test;
+    // [TAG_Q38_CKPT_OVERLAP] The reader has no access to the server, its
+    // mutable indices, a context or Vulkan. All publication stays serialized.
+    struct ckpt_read {
+        std::string key, path, body;
+        sealed_status status = SEALED_IO;
+    };
+    struct ckpt_pair {
+        ckpt_read files[2];
+        int64_t io_start = 0, io_end = 0, bind_start = 0, bind_end = 0;
+        std::function<void()> discard;
+        bool bound = false;
+        ~ckpt_pair() { if (bound) { discard(); } }
+        ckpt_pair() = default;
+        ckpt_pair(const ckpt_pair &) = delete;
+        ckpt_pair & operator=(const ckpt_pair &) = delete;
+    };
+    bool prefetch_pair(ckpt_pair & work, const server_disk_cache_entry & e, const std::vector<std::string> & keys,
+                       const std::function<bool(uint32_t, uint64_t, bool)> & stage);
+    bool deep_get_checked(const std::string & key, common_prompt_checkpoint & out, bool * io, bool learn, ckpt_read * ready);
+    bool overlap_read = false;
+    bool overlap_abba = false;
+    bool overlap_enabled() const { return direct_read && (overlap_read || (overlap_abba && (n_loads % 4 == 1 || n_loads % 4 == 2))); }
+    bool direct_read = false;
+    bool time_read   = false;
+    bool test_abba   = false;
+    bool direct_blocks() const { return direct_read || (test_abba && (n_loads % 4 == 1 || n_loads % 4 == 2)); }
+
     // [TAG_DISK_NAMESPACE] <root>/ns-<key>/ holds this fingerprint's entries, ckpt/ and blk/ (its new blocks,
     //   [TAG_DISK_BLK_NS]); <root>/blk/ is the legacy (format <= 6) block store, read-only for new blocks. Rollback-
     //   forward: a v47 rollback never touches ns-<key>/ (own entries + exclusive blocks survive it); a legacy block a
@@ -454,6 +484,8 @@ struct server_disk_cache {
     // env_h: the envelope hash the stream must carry; legacy_ok: a stream without an envelope (format 5 / 6) is accepted
     server_disk_load_result load_stream(llama_context * ctx, int32_t id_slot, const std::string & map_path,
                                         const stream_rule & rule);
+    server_disk_load_result read_stream(const std::string & map_path, const stream_rule & rule,
+                                        const std::function<server_disk_load_result(const llama_state_seq_reader &)> & consume);
     static bool read_map_keys(const std::string & map_path, std::vector<std::string> & keys, sealed_status * st = nullptr);
     server_disk_load_result verify_stream(const std::string & map_path, const stream_rule & rule);
     // [TAG_ADOPT_TARGET_ONLY] an adopt source's entry whose .tgt envelope names this target descriptor while its .dft

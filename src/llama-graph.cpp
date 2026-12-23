@@ -106,6 +106,12 @@ static bool can_reuse_kq_mask(
 // impl
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
+    if (dflash_rows) {
+        GGML_ASSERT(ubatch->data && ubatch->data->dflash_rows.size() == ubatch->n_tokens);
+        ggml_backend_tensor_set(dflash_rows, ubatch->data->dflash_rows.data(), 0, ggml_nbytes(dflash_rows));
+        return;
+    }
+
     if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
 
@@ -122,6 +128,9 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
+    if (dflash_rows) {
+        return dflash_rows->ne[0] == params.ubatch.n_tokens;
+    }
     bool res = true;
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
@@ -1487,7 +1496,7 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size(); ++il) {
-            if (embeddings_layer_inp[il]) {
+            if (embeddings_layer_inp[il] && !params.dflash_write) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
             }
@@ -3938,6 +3947,27 @@ void llm_graph_context::build_pooling(
     res->t_embd_pooled = cur;
 
     ggml_build_forward_expand(gf, cur);
+}
+
+void llm_graph_context::build_dflash_rows(ggml_tensor * rows) const {
+    auto inp = std::make_unique<llm_graph_input_embd>(n_embd);
+    inp->dflash_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(inp->dflash_rows);
+
+    // The original batch indices keep the layout stable across ubatch splits and reordering.
+    size_t offset = 0;
+    for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+        if (!cparams.embeddings_layer_inp[il]) {
+            continue;
+        }
+        auto * src = res->get_layer_inp(il);
+        GGML_ASSERT(src && src->ne[0] == n_embd && ggml_nelements(src) == n_embd*n_tokens);
+        auto * dst = ggml_view_2d(ctx0, rows, n_embd, rows->ne[1], rows->nb[1], offset);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, dst, ggml_reshape_2d(ctx0, src, n_embd, n_tokens), inp->dflash_rows));
+        offset += n_embd*ggml_element_size(rows);
+    }
+    GGML_ASSERT(offset == rows->nb[1]);
+    res->add_input(std::move(inp));
 }
 
 void llm_graph_context::build_sampling() const {

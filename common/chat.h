@@ -257,6 +257,19 @@ enum common_chat_continuation {
     COMMON_CHAT_CONTINUATION_CONTENT,
 };
 
+// Optional output for the server. Preserve template/input provenance until tokenization,
+// without treating any JSON fields supplied by a client as provenance.
+struct common_chat_prompt {
+    struct part {
+        std::string text;
+        bool is_input = false;
+    };
+    std::vector<part> parts;
+
+    void append(const std::string & text, bool is_input = false);
+    std::string str() const;
+};
+
 struct common_chat_templates_inputs {
     std::vector<common_chat_msg>          messages;
     std::string                           grammar;
@@ -275,6 +288,7 @@ struct common_chat_templates_inputs {
     bool                                  add_bos = false;
     bool                                  add_eos = false;
     bool                                  force_pure_content = false;
+    common_chat_prompt *                  prompt_parts = nullptr; // optional, Jinja only
 };
 
 struct common_chat_params {
@@ -291,6 +305,8 @@ struct common_chat_params {
     std::vector<std::string>            additional_stops;
     std::string                         parser;
     common_chat_msg_delimiters          message_delimiters;
+
+    void append_generation(const common_chat_prompt & generation, common_chat_prompt * prompt_parts);
 };
 
 // per-message parsing syntax

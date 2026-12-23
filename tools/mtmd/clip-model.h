@@ -114,6 +114,7 @@ struct clip_hparams {
     // NOTE: these perhaps shouldn't have the architecture prefix
     int32_t muse_glimmer_patch_temporal = 0;
     int32_t muse_glimmer_sparse_factor  = 0;
+    int32_t video_pool_factor           = 1;
 
     // audio
     int32_t n_mel_bins = 0; // whisper preprocessor

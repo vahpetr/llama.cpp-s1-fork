@@ -50,6 +50,39 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+// [TAG_DFLASH2_WIDTH] A DFlash2 block is noncausal. Shortening the noise block may
+// change its entire draft, unlike truncating the selector result after decode.
+inline bool common_dflash2_single(const common_params_speculative & spec, uint32_t n_seq, int selector_top_k) {
+    if (n_seq != 1 || selector_top_k <= 0 || spec.draft.probabilistic || spec.has_synth()) {
+        return false;
+    }
+    // --spec-type appends to the default { NONE }. The initializer ignores NONE.
+    bool found = false;
+    for (auto type : spec.types) {
+        if (type == COMMON_SPECULATIVE_TYPE_NONE) {
+            continue;
+        }
+        if (found || type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+struct common_dflash2_width {
+    int32_t requested = 0; // effective cap, excluding the anchor
+    int32_t executed  = 0; // mask positions in a successfully decoded block
+    bool    dynamic   = false;
+};
+
+// maximum already accounts for the trained block size. Below n_min, keep
+// the original ordering: draft, apply n_min, then trim to the caller's cap.
+inline common_dflash2_width common_dflash2_plan(int32_t maximum, int32_t cap, int32_t n_min, bool dynamic) {
+    const int32_t requested = cap > 0 && cap < maximum ? cap : maximum;
+    return { requested, dynamic && requested >= n_min ? requested : maximum, dynamic };
+}
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -93,6 +126,8 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    common_dflash2_width dflash2 = {}; // [TAG_DFLASH2_WIDTH] per-call output
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -122,6 +157,17 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
 //   an empty blob is true only when no implementation is stateful (Codex gate r3 Major 2: MTP / eagle3 with a
 //   boundary stash require their carry - an empty one is a missing state)
 bool common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+
+// Private Q38 trial, one idle sequence. Include verifier scratch as well as MPTH.
+struct common_mtp_image {
+    std::vector<float> pending, verify;
+    int32_t rows = 0;
+    static bool valid_shape(size_t width, int32_t count, size_t values);
+    static bool supported(common_speculative * spec);
+    bool capture(common_speculative * spec);
+    bool matches(common_speculative * spec) const;
+    bool restore(common_speculative * spec) const;
+};
 
 // the number of active implementations whose per-seq carry is required (MTP, eagle3 with a boundary stash);
 //   get_state() serializes one carry, so persisting with more than one is refused by the callers

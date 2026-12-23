@@ -217,6 +217,18 @@ extern "C" {
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
+    // Optional, caller-owned guard for a bounded synchronous walk of asynchronous
+    // submissions. Install/remove on the owning backend thread. No implicit preemption
+    // or rewind: the caller must discard partial results on GGML_STATUS_ABORTED.
+    struct ggml_backend_submit_guard {
+        ggml_abort_callback should_abort;
+        void * user_data;
+        uint32_t node_interval; // pace at existing submit boundaries only
+        uint32_t submits, waits, nodes, remaining;
+        int64_t wait_us, drain_us;
+    };
+    typedef bool (*ggml_backend_set_submit_guard_t)(ggml_backend_t, struct ggml_backend_submit_guard *, bool enable);
+
     // Get a list of feature flags supported by the backend (returns a NULL-terminated array)
     struct ggml_backend_feature {
         const char * name;

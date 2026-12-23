@@ -278,6 +278,30 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // [TAG_SPARSE_KV] Target global K/V only. Exclude SWA, MTP, the K-only
+    // QSA indexer, shared caches, non-allocating fit probes and DFlash.
+    const char * sparse_env = std::getenv("LLAMA_KV_SPARSE");
+    const bool qwen = model.arch == LLM_ARCH_QWEN4EXP && (!name_tag || !*name_tag) &&
+        !layers.empty() && layers.front().il < hparams.n_layer();
+    const bool use_sparse = sparse_env && !strcmp(sparse_env, "1") && !hparams.no_alloc &&
+        (model.arch == LLM_ARCH_MUSE_GLIMMER || qwen) && swa_type == LLAMA_SWA_TYPE_NONE && !other;
+    if (use_sparse) {
+        sparse.row_bytes = qwen ? 544 : 512;
+        const ggml_type dtype = qwen ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+        if ((!qwen && (!hparams.n_swa || hparams.swa_type == LLAMA_SWA_TYPE_NONE)) ||
+                ctx_map.size() != 1 || layers.empty() || !offload || v_trans || n_seq_max != 1 ||
+                n_stream != 1 || !kv_size || kv_size % llama_sparse_kv::step || !n_pad || llama_sparse_kv::step % n_pad ||
+                type_k != dtype || type_v != dtype) {
+            throw std::runtime_error("LLAMA_KV_SPARSE: need a single-device target with 8192-aligned capacity");
+        }
+        for (const auto & layer : layers) {
+            if (layer.il >= hparams.n_layer() || !layer.k || !layer.v ||
+                    layer.k->nb[1] != sparse.row_bytes || layer.v->nb[1] != sparse.row_bytes) {
+                throw std::runtime_error("LLAMA_KV_SPARSE: unsupported global K/V layout");
+            }
+        }
+    }
+
     // allocate tensors and initialize the buffers to avoid NaNs in the padding
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf;
@@ -286,6 +310,24 @@ llama_kv_cache::llama_kv_cache(
             for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
                 t->buffer = buf; // set dummy buffer for KV cache so that the backend scheduler won't try to allocate it
             }
+        } else if (use_sparse) {
+            using alloc_fn = ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, ggml_context *, size_t, size_t);
+            auto * dev = ggml_backend_buft_get_device(buft);
+            auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            auto alloc = reg ? (alloc_fn) ggml_backend_reg_get_proc_address(reg, "ggml_vk_sparse_kv_alloc") : nullptr;
+            sparse.resize = reg ? (llama_sparse_kv::resize_fn) ggml_backend_reg_get_proc_address(reg, "ggml_vk_sparse_kv_resize") : nullptr;
+            sparse.check = reg ? (llama_sparse_kv::resize_fn) ggml_backend_reg_get_proc_address(reg, "ggml_vk_sparse_kv_check") : nullptr;
+            if (!alloc || !sparse.resize || !sparse.check) {
+                throw std::runtime_error("LLAMA_KV_SPARSE: unsupported backend or missing sparse Vulkan plugin");
+            }
+            buf = alloc(buft, ctx.get(), size_t(kv_size)*sparse.row_bytes,
+                        llama_sparse_kv::step*sparse.row_bytes);
+            if (!buf) {
+                throw std::runtime_error("LLAMA_KV_SPARSE: could not reserve all global tensors");
+            }
+            sparse.first = layers.front().k->buffer;
+            LLAMA_LOG_INFO("kv_sparse: target=%s layers=%zu cells=%u step=%u reserved_MiB=%zu committed_MiB=0\n",
+                    qwen ? "Qwen4Exp" : "Muse", layers.size(), kv_size, llama_sparse_kv::step, ggml_backend_buffer_get_size(buf) >> 20);
         } else {
             buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft); // real buffer
         }
@@ -295,7 +337,9 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
 
-        ggml_backend_buffer_clear(buf, 0);
+        if (!use_sparse) {
+            ggml_backend_buffer_clear(buf, 0);
+        }
         ctxs_bufs.emplace_back(std::move(ctx), buf);
     }
 
@@ -439,6 +483,9 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    if (sparse.resize && sparse.ensure(0, get_size(), n_pad)) {
+        return;
+    }
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -464,6 +511,10 @@ static bool llama_kv_seq_rm_counted() {
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    return seq_rm_impl(seq_id, p0, p1, false);
+}
+
+bool llama_kv_cache::seq_rm_impl(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool keep_resident) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
@@ -534,6 +585,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    if (sparse.resize && !keep_resident && p1 == std::numeric_limits<llama_pos>::max()) {
+        // Only a final tail removal, never the provisional prefix purge during
+        // placement. A failed trim leaves the old bindings available for retry.
+        sparse.ensure(v_cells[0].used_max_p1(), get_size(), n_pad);
+    }
     return true;
 }
 
@@ -861,6 +917,40 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
     bool do_shift = get_has_shift();
 
     return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
+}
+
+bool llama_kv_cache::sparse_stage_restore(uint32_t cells, size_t remaining, bool * allocation) {
+    if (!sparse.resize || cells <= sparse.committed) {
+        return true;
+    }
+    // Never commit against a count alone if even the K/V payload cannot fit.
+    if (cells > get_size() || cells > remaining/(2*layers.size()*sparse.row_bytes)) {
+        return false;
+    }
+    if (allocation) { *allocation = true; }
+    return sparse.ensure(cells, get_size(), n_pad);
+}
+
+bool llama_kv_cache::sparse_prepare(const slot_info * sinfos, size_t count) {
+    if (!sparse.resize) {
+        return true;
+    }
+    // Placement has been rolled back. Include every destination and all
+    // previously occupied cells (a rewind or a gap need not be contiguous).
+    uint32_t next = v_cells[0].used_max_p1();
+    for (size_t i = 0; i < count; ++i) {
+        const auto & sinfo = sinfos[i];
+        if (sinfo.n_stream() != 1 || sinfo.strm[0] != 0) {
+            return false;
+        }
+        for (auto idx : sinfo.idxs[0]) {
+            if (idx >= get_size()) {
+                return false;
+            }
+            next = std::max(next, idx + 1);
+        }
+    }
+    return sparse.ensure(next, get_size(), n_pad);
 }
 
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
@@ -1310,6 +1400,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    if (sparse.resize) {
+        return false; // K-shift addresses the full logical capacity
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -1384,6 +1477,8 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
         result = std::max(std::min(cells.size(), std::max(n_pad_cur, GGML_PAD(cells.used_max_p1(), n_pad_cur))), result);
     }
 
+    // init_full() uses a separate path for shape-only graph reservation.
+    GGML_ASSERT(!sparse.resize || result <= sparse.committed);
     return result;
 }
 
@@ -2640,6 +2735,11 @@ const slot_info_vec_t *   sinfos_in,
         res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[strm] : nullptr);
 
         try {
+            if (res && sparse.resize) {
+                // Both whole-state and slot restore: allocate after decoding
+                // placement, before the first tensor write. No wire changes.
+                res = sparse_prepare(&sinfo, 1);
+            }
             res = res && state_read_data(io, strm, cell_count, sinfo);
         } catch (...) {
             res = false;
@@ -2956,7 +3056,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             return false;
         }
 
-        seq_rm(dest_seq_id, -1, -1);
+        // Replace metadata while retaining the admitted prefix. The actual
+        // placement is checked once more before any state tensor is written.
+        seq_rm_impl(dest_seq_id, -1, -1, sparse_enabled());
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -3359,6 +3461,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     seq_rm(seq_id, -1, -1);
 
     // zero the K/V data of the failed restore attempt - the attention can still read the data of free cells
+    if (sparse.resize && v_cells[0].used_max_p1() == 0) {
+        clear(true);
+        return;
+    }
     if (sinfo.empty() || sinfo.size() == 0) {
         return;
     }

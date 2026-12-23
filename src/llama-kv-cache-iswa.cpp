@@ -47,7 +47,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) : unified(unified) {
+    const  layer_share_cb & share,
+                ggml_type   type_k_swa,
+                ggml_type   type_v_swa) : unified(unified) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -100,7 +102,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, hparams, type_k, type_v,
+            model, hparams,
+            type_k_swa == GGML_TYPE_COUNT ? type_k : type_k_swa,
+            type_v_swa == GGML_TYPE_COUNT ? type_v : type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max, n_pad,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
 }
@@ -196,6 +200,10 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         assert(sinfos_base.size() == sinfos_swa.size());
 
+        if (!kv_base->sparse_prepare(sinfos_base.data(), sinfos_base.size())) {
+            return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_COMPUTE);
+        }
+
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
     } while (false);
@@ -231,6 +239,10 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
         }
 
         assert(sinfos_base.size() == sinfos_swa.size());
+
+        if (!kv_base->sparse_prepare(sinfos_base.data(), sinfos_base.size())) {
+            return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_COMPUTE);
+        }
 
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
@@ -272,8 +284,16 @@ void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    kv_base->state_read(io, seq_id, flags);
-    kv_swa ->state_read(io, seq_id, flags);
+    try {
+        kv_base->state_read(io, seq_id, flags);
+        kv_swa ->state_read(io, seq_id, flags);
+    } catch (...) {
+        // A full restore can match the global layout and fail on the SWA tensors.
+        if (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            seq_rm(seq_id, -1, -1);
+        }
+        throw;
+    }
 }
 
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {
