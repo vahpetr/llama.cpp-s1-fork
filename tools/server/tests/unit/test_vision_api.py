@@ -117,6 +117,30 @@ def test_vision_chat_completion_token_count():
     assert res.body["input_tokens"] > 10
 
 
+def test_chat_quotes_media_marker():
+    server.start()
+    marker = server.make_request("GET", "/props", data={}).body["media_marker"]
+    text = "quoted " + marker + marker
+    data = {"messages": [{"role": "user", "content": text}]}
+    prompt = server.make_request("POST", "/apply-template", data=data).body["prompt"]
+    assert text in prompt
+    tokens = server.make_request("POST", "/tokenize", data={
+        "content": prompt, "add_special": True, "parse_special": True,
+    }).body["tokens"]
+    count = server.make_request("POST", "/v1/chat/completions/input_tokens", data=data)
+    assert count.status_code == 200
+    assert count.body["input_tokens"] == len(tokens)
+
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + png}}
+    data["messages"][0]["content"] = [image, {"type": "text", "text": text}, image]
+    rendered = server.make_request("POST", "/apply-template", data=data).body["prompt"]
+    assert rendered.count(marker) == 4
+    count = server.make_request("POST", "/v1/chat/completions/input_tokens", data=data)
+    assert count.status_code == 200
+    assert count.body["input_tokens"] > len(tokens)
+
+
 @pytest.mark.parametrize(
     "prompt, image_data, success, re_content",
     [

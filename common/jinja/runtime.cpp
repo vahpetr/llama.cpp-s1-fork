@@ -889,6 +889,7 @@ value member_expression::execute_impl(context & ctx) {
                 auto str = object->as_string().str();
                 if (index >= 0 && index < static_cast<int64_t>(str.size())) {
                     val = mk_val<value_string>(std::string(1, str[index]));
+                    val->val_str.mark_input_based_on(object->val_str);
                 }
             }
 

@@ -36,3 +36,11 @@ static inline uint64_t llama_gdn_heaps_free(const llama_gdn_heap * heaps, size_t
 static inline bool llama_gdn_admission_fits(uint64_t free, uint64_t bytes, uint64_t margin) {
     return free >= margin && bytes <= free - margin;
 }
+
+// A normal save may use the in-place fallback. An optional read-only hint
+// must retain the original rollback window, including on exhausted heaps.
+enum class llama_gdn_save_mode { copy, in_place, skip };
+static inline llama_gdn_save_mode llama_gdn_save_decision(uint64_t free, uint64_t bytes, uint64_t margin, bool hint) {
+    return llama_gdn_admission_fits(free, bytes, margin) ? llama_gdn_save_mode::copy :
+           hint ? llama_gdn_save_mode::skip : llama_gdn_save_mode::in_place;
+}

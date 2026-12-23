@@ -1565,11 +1565,10 @@ static clip_image_size muse_glimmer_grid_size(int img_w, int img_h, int patch_hw
     return clip_image_size{ best_npw * patch_hw, best_nph * patch_hw };
 }
 
-mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const clip_image_u8 & img) {
-    const int patch_hw   = hparams.patch_size * hparams.n_merge;
-    const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
-    GGML_ASSERT(patch_area > 0 && hparams.image_max_pixels > 0);
-    const int max_tokens = hparams.image_max_pixels / patch_area;
+static mtmd_image_preproc_out muse_glimmer_preprocess(const clip_image_u8 & img, const clip_hparams & hparams, bool is_video) {
+    const int patch_hw = hparams.patch_size * hparams.n_merge * (is_video ? hparams.video_pool_factor : 1);
+    GGML_ASSERT(patch_hw > 0 && hparams.image_max_pixels > 0);
+    const int max_tokens = is_video ? 256 : hparams.image_max_pixels / (patch_hw * patch_hw);
 
     const clip_image_size original_size = img.get_size();
     const clip_image_size target_size   = muse_glimmer_grid_size(
@@ -1581,5 +1580,14 @@ mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const cl
 
     mtmd_image_preproc_out output;
     output.append(hparams, resized_image, true);
+    output.entries[0].is_video = is_video;
     return output;
+}
+
+mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const clip_image_u8 & img) {
+    return muse_glimmer_preprocess(img, hparams, false);
+}
+
+mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess_video_frame(const clip_image_u8 & img) {
+    return muse_glimmer_preprocess(img, hparams, true);
 }

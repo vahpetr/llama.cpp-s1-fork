@@ -10,7 +10,7 @@
  * the permission/continue/steering gates owned by {@link AgenticGates}.
  */
 
-import { CONTEXT_RESERVE, DEFAULT_AGENTIC_CONFIG, NEWLINE } from '$lib/constants';
+import { API_CHAT, CONTEXT_RESERVE, DEFAULT_AGENTIC_CONFIG, NEWLINE } from '$lib/constants';
 import {
 	AUDIO_MIME_TO_EXTENSION,
 	DATA_URI_BASE64_REGEX,
@@ -33,6 +33,10 @@ import { DatabaseService } from '$lib/services/database.service';
 import { ReadMediaService } from '$lib/services/read-media.service';
 import { SandboxService } from '$lib/services/sandbox.service';
 import { ToolsService } from '$lib/services/tools.service';
+import { ToolHint, controls, independent, timed, toolPrefillSession } from '$lib/services/tool-prefill';
+import { getJsonHeaders } from '$lib/utils/api-headers';
+import { permissionsStore } from '$lib/stores/permissions.svelte';
+import { serverStore } from '$lib/stores/server.svelte';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { AgenticGates } from '$lib/stores/agentic/gates.svelte';
 import { conversationsStore } from '$lib/stores/conversations/index.svelte';
@@ -159,6 +163,7 @@ function toAgenticMessages(messages: ApiChatMessageData[]): AgenticMessage[] {
 }
 
 class AgenticStore {
+	private hints = new Map<string, ToolHint>();
 	// permission, continue and steering gates the loop waits on between turns
 	private gates = new AgenticGates();
 	/** W1.2: how the last turn of a conversation's flow ended (rules 2 / 3 after the flow) */
@@ -182,6 +187,7 @@ class AgenticStore {
 	}
 
 	clearSession(conversationId: string): void {
+		this.hints.get(conversationId)?.close();
 		this.sessions.delete(conversationId);
 	}
 
@@ -197,6 +203,8 @@ class AgenticStore {
 		// otherwise every conversation that ever ran a flow leaks a session here
 		conversationsStore.onConversationsDeleted((convIds) => {
 			for (const convId of convIds) {
+				this.hints.get(convId)?.close();
+				this.hints.delete(convId);
 				this.sessions.delete(convId);
 			}
 		});
@@ -311,6 +319,7 @@ class AgenticStore {
 		content: string,
 		extras?: DatabaseMessageExtra[]
 	): void {
+		this.hints.get(conversationId)?.close();
 		this.gates.injectSteeringMessage(conversationId, content, extras);
 	}
 
@@ -415,9 +424,34 @@ class AgenticStore {
 
 		if (hasMcpServers) mcpStore.acquireConnection();
 
+		const session = toolPrefillSession(serverStore);
+		const cwd = conversationsStore.activeConversation?.cwd;
+		this.hints.get(conversationId)?.close();
+		const hint: ToolHint | undefined =
+			session && !continuation && signal
+				? new ToolHint({
+						maxPrefix: session.maxPrefix,
+						stats: (stats) => {
+							if (serverStore.uiSettings?.q38ToolAdaptiveStats === true)
+								console.debug('q38-tool-adaptive', stats);
+						},
+						current: () =>
+							this.hints.get(conversationId) === hint &&
+							session.current() &&
+							conversationsStore.activeConversation?.id === conversationId &&
+							conversationsStore.activeConversation?.cwd === cwd &&
+							!this.gates.hasPendingSteeringMessage(conversationId),
+						signal,
+						endpoint: API_CHAT.CONTROL,
+						headers: getJsonHeaders
+					})
+				: undefined;
+		if (hint) this.hints.set(conversationId, hint);
+
 		try {
 			await this.executeAgenticLoop({
 				agenticConfig,
+				hint,
 				callbacks,
 				continuation,
 				conversationId,
@@ -436,6 +470,8 @@ class AgenticStore {
 
 			return { error: normalizedError, handled: true };
 		} finally {
+			hint?.close();
+			if (this.hints.get(conversationId) === hint) this.hints.delete(conversationId);
 			this.updateSession(conversationId, {
 				flowRootMessageId: null,
 				isRunning: false,
@@ -496,6 +532,7 @@ class AgenticStore {
 	}
 
 	private async executeAgenticLoop(params: {
+		hint?: ToolHint;
 		conversationId: string;
 		messages: ApiChatMessageData[];
 		options: AgenticFlowOptions;
@@ -505,7 +542,8 @@ class AgenticStore {
 		continuation?: AgenticContinuation;
 		signal?: AbortSignal;
 	}): Promise<void> {
-		const { agenticConfig, callbacks, conversationId, messages, options, signal, tools } = params;
+		const { agenticConfig, callbacks, conversationId, messages, options, signal, tools, hint } =
+			params;
 
 		// the first turn continues the flow's final (partial) assistant message, later turns are fresh
 		let continuation = params.continuation;
@@ -688,7 +726,10 @@ class AgenticStore {
 							turnFinish = finish;
 							turnStopType = stopType;
 						},
-						onCompletionId,
+						onCompletionId: (id: string) => {
+							hint?.identify(id);
+							onCompletionId?.(id);
+						},
 						onError: (error: Error) => {
 							throw error;
 						},
@@ -745,7 +786,8 @@ class AgenticStore {
 						tools: tools.length > 0 ? tools : undefined
 					},
 					conversationId,
-					signal
+					signal,
+					hint
 				);
 
 				this.updateSession(conversationId, { streamingToolCall: null });
@@ -910,7 +952,56 @@ class AgenticStore {
 			});
 			continuation = undefined;
 
-			// Execute each tool call and create result messages
+			const callable = () =>
+				!!hint &&
+				turnFinish === 'tool_calls' &&
+				!persisted.mismatch &&
+				turnToolCalls.every((call) => !!call.id) &&
+				hint.allows(normalizedCalls, toolsStore.allTools) &&
+				controls(normalizedCalls, toolsStore.allTools, (name) => toolsStore.getPermissionKey(name));
+			const approved = () =>
+				callable() &&
+				normalizedCalls.every((call) => {
+					const key = toolsStore.getPermissionKey(call.function.name);
+					return !!key && permissionsStore.hasTool(key);
+				});
+			const cwd = conversationsStore.activeConversation?.cwd;
+			const granted = approved();
+			const args = granted ? independent(normalizedCalls, cwd) : null;
+			let parallelStart: number | undefined;
+			let pair: ReturnType<typeof timed>[] | undefined;
+			let firstEnd = 0;
+			let secondDone = false;
+			if (args && hint && signal && typeof AbortSignal.any === 'function') {
+				// Only already-granted calls. A dialog must never unblock a second call.
+				const decisions = await Promise.all(
+					normalizedCalls.map((c) =>
+						this.gates.requestPermission(
+							conversationId,
+							c.function.name,
+							toolsStore.getToolServerLabel(c.function.name),
+							signal
+						)
+					)
+				);
+				if (approved() && decisions.every((d) => d === ToolPermissionDecision.ONCE)) {
+					const pairSignal = AbortSignal.any([signal, hint.tasks.signal]);
+					parallelStart = performance.now();
+					pair = normalizedCalls.map((c, j) =>
+						timed(async () => {
+							if (pairSignal.aborted || !approved()) throw new Error('Tool execution interrupted.');
+							if (c.function.name === BuiltInTool.BROWSER_GET_DATETIME)
+								return executeGetDatetimeTool();
+							return ToolsService.executeTool(c.function.name, args[j], pairSignal, cwd);
+						})
+					);
+					void pair[1].then(() => {
+						secondDone = true;
+					});
+				}
+			}
+
+			// Execute each tool call and create result messages in call order.
 			for (let i = 0; i < normalizedCalls.length; i++) {
 				const toolCall = normalizedCalls[i];
 
@@ -949,9 +1040,13 @@ class AgenticStore {
 				// down): answer with an error at once, no permission prompt for a call that cannot run
 				const unavailable = toolsStore.getToolSource(toolName) === null;
 				// Ask for permission before executing the tool
-				const permission = unavailable
-					? ToolPermissionDecision.DENY
-					: await this.gates.requestPermission(conversationId, toolName, serverLabel, signal);
+				const permission = pair
+					? approved()
+						? ToolPermissionDecision.ONCE
+						: ToolPermissionDecision.DENY
+					: unavailable
+						? ToolPermissionDecision.DENY
+						: await this.gates.requestPermission(conversationId, toolName, serverLabel, signal);
 
 				// Yield to allow Svelte to flush the UI update (hide permission dialog)
 				await new Promise((r) => setTimeout(r, 0));
@@ -962,8 +1057,9 @@ class AgenticStore {
 					return;
 				}
 
-				const toolStartTime = performance.now();
-				const toolStartedAt = Date.now();
+				const prepared = pair ? await pair[i] : undefined;
+				const toolStartTime = prepared?.start ?? performance.now();
+				const toolStartedAt = prepared?.at ?? Date.now();
 				const toolSource = toolsStore.getToolSource(toolName);
 
 				let result = '';
@@ -978,7 +1074,11 @@ class AgenticStore {
 					executingToolStartedAt: toolStartedAt
 				});
 
-				if (unavailable) {
+				if (prepared && !approved()) {
+					hint?.close();
+					result = 'Tool execution interrupted.';
+					toolSuccess = false;
+				} else if (unavailable) {
 					result = `Error: the tool "${toolName}" is not available right now (its server is not connected).`;
 					toolSuccess = false;
 				} else if (permission === ToolPermissionDecision.DENY) {
@@ -986,7 +1086,11 @@ class AgenticStore {
 					toolSuccess = false;
 				} else {
 					try {
-						if (
+						if (prepared) {
+							if ('error' in prepared) throw prepared.error;
+							result = prepared.value.content;
+							if (prepared.value.isError) toolSuccess = false;
+						} else if (
 							toolSource === ToolSource.SERVER &&
 							toolName === BuiltInTool.SERVER_EXEC_SHELL_COMMAND &&
 							createToolResultMessage &&
@@ -1091,7 +1195,10 @@ class AgenticStore {
 					executingToolStartedAt: null
 				});
 
-				const toolDurationMs = performance.now() - toolStartTime;
+				const toolEnd = prepared?.end ?? performance.now();
+				const toolDurationMs = toolEnd - toolStartTime;
+				const activeMs = Math.max(0, toolEnd - Math.max(firstEnd, toolStartTime));
+				if (prepared) firstEnd = toolEnd;
 				// W2: bound to its call (id, start / end, sizes, error) for the tool chip
 				const toolTiming: ChatMessageToolCallTiming = {
 					args_bytes: utf8Bytes(toolCall.function.arguments),
@@ -1107,9 +1214,9 @@ class AgenticStore {
 
 				agenticTimings.toolCalls!.push(toolTiming);
 				agenticTimings.toolCallsCount++;
-				agenticTimings.toolsMs += Math.round(toolDurationMs);
+				agenticTimings.toolsMs += Math.round(activeMs);
 				turnStats.toolCalls.push(toolTiming);
-				turnStats.toolsMs += Math.round(toolDurationMs);
+				turnStats.toolsMs += Math.round(activeMs);
 
 				if (signal?.aborted) {
 					onFlowComplete?.(this.buildFinalTimings(capturedTimings, agenticTimings));
@@ -1177,6 +1284,16 @@ class AgenticStore {
 					role: MessageRole.TOOL,
 					tool_call_id: toolCall.id
 				});
+				if (hint && toolSuccess && !attachments.length && callable()) {
+					hint.result(sessionMessages, i, granted && approved() ? {
+						depth: turnTimings?.cache_n == null || turnTimings.prompt_n == null || turnTimings.predicted_n == null ? 0 :
+							turnTimings.cache_n + turnTimings.prompt_n + turnTimings.predicted_n,
+						end: toolEnd, duration: toolDurationMs, parallelStart, secondDone
+					} : undefined);
+				} else {
+					hint?.resetTiming();
+					hint?.skipControl();
+				}
 			}
 
 			if (turnStats.toolCalls.length > 0) {

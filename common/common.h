@@ -698,6 +698,7 @@ struct common_params {
     bool cache_align_bytes = false; // [TAG_CACHE_ALIGN] byte-aligned prompt-cache splice (--cache-align-bytes on|off)
     int drift_guard = 0;       // [TAG_DRIFT_GUARD] 0 = off, 1 = stop: a second reasoning close in the content phase ends the reply (stop_type think_reenter)
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
+    bool chat_input_special = true; // if false, tokenize input strings in Jinja chat prompts as plain text
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 
     std::vector<std::string> api_keys;
@@ -811,6 +812,10 @@ struct common_params {
     std::string tts_speaker_file = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
+
+    // Muse Glimmer: COUNT inherits the corresponding global cache type.
+    ggml_type cache_type_k_swa = GGML_TYPE_COUNT;
+    ggml_type cache_type_v_swa = GGML_TYPE_COUNT;
 };
 
 // call once at the start of a program if it uses libcommon

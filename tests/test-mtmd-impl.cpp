@@ -2,6 +2,7 @@
 
 #include "mtmd-image.h"
 #include "mtmd-internal.h"
+#include "mtmd-helper.h"
 
 #include <iostream>
 #include <stdexcept>
@@ -74,13 +75,49 @@ MAKE_TEST(test_image_preprocessor_lfm2) {
 // mtmd temporal merge
 //
 
+MAKE_TEST(test_video_frame_indices_muse_glimmer) {
+    // source frames, fps, sample count, sample position and index from torch.linspace(...).long()
+    const std::vector<std::tuple<int32_t, float, int32_t, int32_t, int32_t>> cases = {
+        {     1, 30.0f,   1,   0,     0 },
+        {   360, 60.0f,  12,   2,    65 },
+        {   456, 24.0f,  38,  18,   221 },
+        {  2000, 25.0f, 160,  80,  1005 },
+        {   706, 24.0f,  58,  19,   234 },
+        {   344, 30.0f,  22,  15,   245 },
+        { 25339, 30.0f, 600, 396, 16750 },
+    };
+    for (const auto & [n_frames, fps, n, pos, expected] : cases) {
+        const auto indices = mtmd_helper::muse_frame_indices(n_frames, fps);
+        const std::string name = std::to_string(n_frames) + " frames";
+        if (t.assert_equal(name + " sample count", (size_t) n, indices.size())) {
+            t.assert_equal(name + " first", 0, indices.front());
+            t.assert_equal(name + " last", n_frames - 1, indices.back());
+            t.assert_equal(name + " sample " + std::to_string(pos), expected, indices[pos]);
+        }
+    }
+}
+
+MAKE_TEST(test_invalid_input_parts) {
+    // Invalid descriptors must be rejected before accessing the context or decoding any media.
+    mtmd_input_text null_text = {nullptr, 0, false, false};
+    mtmd_input_text text = {"hello", 5, false, false};
+    mtmd::bitmap_ptr image(mtmd_bitmap_init(1, 1, nullptr));
+    const mtmd_input_part invalid[] = {{nullptr, nullptr}, {&null_text, nullptr}, {&text, image.get()}};
+    for (const auto & p : invalid) {
+        const mtmd_input_part * parts[] = {&p};
+        t.assert_equal("invalid input", 1, mtmd_tokenize_from_parts(nullptr, nullptr, parts, 1, true));
+    }
+    const mtmd_input_part * null_part = nullptr;
+    t.assert_equal("null part", 1, mtmd_tokenize_from_parts(nullptr, nullptr, &null_part, 1, true));
+}
+
 MAKE_TEST(test_temporal_merge_grouping) {
     std::vector<mtmd::bitmap_ptr> pool; // keeps the bitmaps alive until the end of the test
 
     // spec chars:
     //   v = video frame, w = video frame of another size, a = audio, i = plain image, t = text
     auto make_parts = [&pool](const std::string & spec) {
-        std::vector<mtmd_input_part> parts;
+        std::vector<mtmd_tokenizer_part> parts;
         for (char c : spec) {
             if (c == 't') {
                 parts.push_back({ "hello", nullptr });

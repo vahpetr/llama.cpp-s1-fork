@@ -9,7 +9,40 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
+
+// Muse subset of upstream PR 35154. Keep the public llama_context_params layout unchanged.
+LLAMA_API llama_context * llama_init_from_model_swa(
+        llama_model * model, llama_context_params params, ggml_type type_k_swa, ggml_type type_v_swa);
+
+// [TAG_Q38_CKPT_OVERLAP] Private, allocation only. The caller owns the empty
+// target until it either publishes a fully checked restore or discards the bind.
+enum class llama_q38_stage { check, bind, discard };
+LLAMA_API bool llama_q38_stage_empty(llama_context * ctx, uint32_t cells, uint64_t bytes, llama_q38_stage op);
+
+// Private server admission. No public C struct changes or new slot format.
+LLAMA_API bool llama_sparse_kv_admit(llama_context * ctx, uint64_t cells);
+LLAMA_API bool llama_sparse_kv_stage_slot(llama_context * ctx, const char * path, size_t metadata_offset, bool * allocation = nullptr);
+
+// Private: require a supported backend, no output consumers, caller-owned undo.
+// As for llama_decode, return 2 on cancellation. Unsupported returns -1 before submission.
+LLAMA_API int32_t llama_decode_guarded(llama_context * ctx, llama_batch batch, ggml_backend_submit_guard & guard);
+
+// Private, bounded, same-process undo for one non-final prompt batch. Never serialized.
+// [TAG_TOOL_PREFILL_CAPS] One native non-final batch and the qualified
+// input envelope. The protocol excludes both ordinary prompt-end splits.
+struct llama_tool_delta_limits {
+    static constexpr int batch_rows = 2048;
+    static constexpr int max_input = 524288;
+    static constexpr int min_extra = 2*batch_rows + 1;
+    static constexpr int max_prefix = max_input - min_extra;
+};
+LLAMA_API bool llama_submit_guard_supported(llama_context * ctx, uint32_t interval);
+
+// Internal write option for a speculative host checkpoint. Never saved as a state flag.
+// Refuse instead of materializing the deferred GDN window in the live sequence.
+constexpr llama_state_seq_flags LLAMA_STATE_SEQ_FLAGS_READ_ONLY_HINT = 4;
 
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
@@ -115,6 +148,11 @@ LLAMA_API void llama_mtp_prefill_disable(struct llama_context * target, struct l
 LLAMA_API bool llama_mtp_prefill_available(struct llama_context * target, struct llama_batch batch);
 LLAMA_API int  llama_mtp_prefill_decode(struct llama_context * draft, struct llama_context * target, struct llama_batch batch, const float * carry);
 LLAMA_API void llama_mtp_prefill_read(struct llama_context * target, int32_t first, int32_t count, float * out);
+
+// The target owns the buffer. The paired draft reads rows of the last successful decode.
+LLAMA_API bool llama_dflash_rows_enable(struct llama_context * target, struct llama_context * draft);
+LLAMA_API void llama_dflash_rows_disable(struct llama_context * target, struct llama_context * draft);
+LLAMA_API int  llama_dflash_rows_decode(struct llama_context * draft, struct llama_context * target, struct llama_batch batch, int32_t first);
 
 // Set whether the context outputs the input embeddings of a specific layer
 LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);

@@ -17,6 +17,10 @@
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "server-tool-prefill.h"
+#include "server-slot-restore.h"
+#include "server-ckpt-buffer.h"
+#include "../../src/llama-muse-slot.h"
 #include "../../src/llama-ext.h" // llama_get_ctx_other (v33 B2: shared-memory drafts keep the draft copy)
 
 #include <optional>
@@ -664,6 +668,7 @@ struct server_slot {
     int32_t b0_prefix_match    = 0;     // common prefix of the live tokens and the new prompt (after cache reuse)
     int64_t b0_ckpt_n_tokens   = -1;    // n_tokens of the restored checkpoint, -1 = none restored
     bool    b0_full_reset      = false; // no usable checkpoint -> full re-processing
+    int32_t muse_swa_window    = 0; // [TAG_MUSE_SWA_APPEND] exact live append only
 
     // [TAG_CKPT_PIN_RESTORED] (v33 fix round 2) n_tokens of the checkpoint this task restored (and kept), -1 = none;
     //   the capacity eviction in create_checkpoint() skips it for the rest of the task
@@ -681,6 +686,7 @@ struct server_slot {
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
     std::unique_ptr<const server_task> task_prev; // used for debugging
+    uint64_t tool_generation = 1;
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
@@ -774,6 +780,9 @@ struct server_slot {
         std::vector<uint8_t> carry;
         bool swapped = false;
         bool res = prompt_cache.load(prompt, tokens, ctx_tgt, ctx_dft, id, state_desc(), &carry, &swapped, matcher);
+        if (swapped || !res) {
+            prompt.swa_live_n = 0;
+        }
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
             if (spec) {
@@ -803,6 +812,7 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        ++tool_generation;
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
@@ -836,6 +846,11 @@ struct server_slot {
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
+    struct {
+        uint64_t rounds = 0, requested = 0, executed = 0;
+        bool dynamic = false, skip_prompt = false;
+    } dflash2; // [TAG_DFLASH2_WIDTH] this request only, excluding anchor rows
+
 
     // --- adaptive draft length (--spec-draft-n-max-adaptive) ------------------------------------
     //
@@ -1015,12 +1030,14 @@ struct server_slot {
         generated_token_probs.clear();
         json_schema = json();
 
+        ++tool_generation;
         task_prev = std::move(task);
         task.reset();
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        dflash2 = {};
         spec_acc_ema.clear();
         spec_acc_nobs.clear();
         spec_n_max_last    = 0;
@@ -1239,6 +1256,13 @@ struct server_slot {
             //   finished = EOS or a stop word; a cancel is not covered (an abandoned reply), nor a limit
             prompt.last_stop_finished = !release_cancel && (stop == STOP_TYPE_EOS || stop == STOP_TYPE_WORD);
             prompt.last_reply_start   = prompt.last_stop_finished ? (int32_t) task->n_tokens() : -1;
+            if (muse_swa_window > 0) {
+                const bool completed = prompt.n_tokens() <= muse_swa_window && !release_cancel && !truncated && stats.n_gen > 0 &&
+                    task->type == SERVER_TASK_TYPE_COMPLETION && task->params.n_cache_reuse == 0 &&
+                    lora.empty() && (prompt.last_stop_finished || stop == STOP_TYPE_LIMIT) &&
+                    stats.n_prompt_cached + stats.n_prompt_processed == (uint64_t) task->n_tokens();
+                prompt.mark_swa_live(completed, (int32_t) stats.n_prompt_cached);
+            }
 
             t_last_used = ggml_time_us();
 
@@ -1352,6 +1376,13 @@ struct server_slot {
         const int32_t n_draft_total       = stats.n_draft_tokens;
         const int32_t n_draft_accepted    = stats.n_draft_accepted;
         const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
+
+        if (dflash2.rounds) {
+            SLT_INF(*this, "dflash2 widths: dynamic=%d rounds=%" PRIu64 " requested=%" PRIu64 " executed=%" PRIu64
+                    " kept=%" PRIu64 " accepted=%" PRIu64 " skip_prompt=%d\n",
+                    (int) dflash2.dynamic, dflash2.rounds, dflash2.requested, dflash2.executed,
+                    stats.n_draft_tokens, stats.n_draft_accepted, (int) dflash2.skip_prompt);
+        }
 
         if (n_draft_total > 0) {
             const float  draft_ratio  = (float) n_draft_accepted / n_draft_total;
@@ -1757,6 +1788,25 @@ public:
     // [TAG_CACHE_ALIGN] piece table of the vocab, built at load only with --cache-align-bytes on (nullptr = off)
     std::unique_ptr<server_cache_align_vocab> cache_align_vocab;
 
+    int tool_control_poll_ms() const { return tool_cancel_nodes ? 25 : 0; }
+    bool tool_control_align() const { return qwen_tool_delta && cache_align_enabled(); }
+    bool tool_control_trace() const { return qwen_tool_delta && qwen_pp_trace; }
+
+    // Called once by update_meta before the HTTP server is ready. A model
+    // that can sleep/reload does not have an immutable backend for its lifetime.
+    json tool_capability() const {
+        const bool enabled = qwen_tool_delta && qwen_tool_pp && tool_prefill_enabled &&
+                params_base.sleep_idle_seconds < 0 && !params_base.cache_disk_test && params_base.cache_disk_adopt.empty() &&
+                slots.size() == 1 && adm.enabled && cache_align_vocab && disk_cache;
+        return server_tool_prefill::delta_capability(enabled, tool_cancel_requested, tool_cancel_nodes,
+            [&] { return common_mtp_image::supported(spec.get()) && llama_memory_supports_delta(ctx_tgt, ctx_dft); },
+            [&] { return llama_submit_guard_supported(ctx_tgt, tool_cancel_nodes); });
+    }
+    static int64_t tool_wall_us() {
+        using namespace std::chrono;
+        return duration_cast<microseconds>(system_clock::now().time_since_epoch()).count();
+    }
+
     bool cache_align_enabled() const {
         return cache_align_vocab != nullptr;
     }
@@ -1859,6 +1909,7 @@ public:
     }
 
     void save_all_slots(const char * why) {
+        pending_qwen.reset();
         if (!disk_cache || sleeping || ctx_tgt == nullptr) {
             return;
         }
@@ -1929,6 +1980,7 @@ private:
 
     // [TAG_T2_HOST_SPLIT] every configured drafter is draft-mtp: nothing reads the per-round prompt copy (spec_prompt)
     bool spec_prompt_unused = false;
+    bool dflash2_skip_prompt = false;
 
     // [TAG_GTT_ADMISSION] (v33, night-1 #13; fix round 1) headroom admission for prefill chunks. OFF unless
     //   LLAMA_GTT_ADMISSION_MIB is set > 0 (the compose sets bar, slope and step per profile). Before a slot's prompt
@@ -2147,6 +2199,16 @@ private:
     // [TAG_CACHE_COMPAT2] the measurement for this load, computed by cache_compat_prepare() before the serving
     //   speculative object is built; consumed by cache_compat_key()
     std::string cache_meas;
+    bool tool_prefill_enabled = false;
+    bool qwen_tool_hint = false;
+    bool qwen_tool_pp = false;
+    bool qwen_tool_delta = false;
+    uint32_t tool_cancel_nodes = 0;
+    bool tool_cancel_requested = false;
+    bool qwen_pp_trace = false;
+    bool qwen_recycle = false;
+    std::optional<server_tool_prefill::qwen_hint> pending_qwen;
+    std::string muse_slot_ident; // [TAG_MUSE_SLOT_EXACT] opt-in, no disk or RAM cache
     std::string cache_meas_how;  // "memo hit" / "computed N ms" / "failed"
     std::string cache_memo_key_pending; // a fresh measurement to publish once the root lock is held ("": none)
 
@@ -2750,8 +2812,29 @@ private:
         // [TAG_CACHE_COMPAT2] the cache-compatibility measurement runs before the serving speculative object exists
         //   (isolation: its temporary object attaches / detaches draft samplers); the serving one is built afresh below
         spec.reset();
+        muse_slot_ident.clear();
+        const bool exact_requested = server_env_int("LLAMA_MUSE_SLOT_EXACT", 0, 1, false) == 1;
         if (cache_disk_wanted()) {
             cache_compat_prepare();
+        } else if (exact_requested) {
+            char arch[64] = {};
+            if (ctx_dft && model_dft && n_swa > 0 && !params_base.ctx_shift &&
+                    params_base.cache_ram_mib == 0 && params_base.cache_disk_path.empty() &&
+                    params_base.lora_adapters.empty() && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                    llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 &&
+                    strcmp(arch, "muse-glimmer") == 0 && llama_model_n_swa(model_dft) == n_swa &&
+                    common_dflash2_single(params_base.speculative, params_base.n_parallel, llama_model_dflash_selector_top_k(model_dft))) {
+                // Reuse the numerical compatibility probe before constructing the
+                // serving drafter. This namespace never reads or populates a memo.
+                const std::string meas = cache_compat_measure();
+                const std::string model = server_disk_cache_model_identity(params_base);
+                if (!meas.empty() && model.find("absent") == std::string::npos &&
+                        model.find("m:none") == std::string::npos && model.find("|d:none") == std::string::npos) {
+                    muse_slot_ident = "MSWA1|model=" + model + "|meas=" + server_cache_measure_component(meas) +
+                        "|env=" + server_cache_env_digest(server_cache_environ()) +
+                        "|param=" + server_cache_param_digest(params_base, ctx_tgt, ctx_dft);
+                }
+            }
         }
 
         // try speculative decoding
@@ -2780,6 +2863,14 @@ private:
             spec_prompt_unused = spec && !ts.empty() && std::all_of(ts.begin(), ts.end(), [](common_speculative_type t) {
                 return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
             });
+            // [TAG_DFLASH2_WIDTH] Never skip the prompt passed to begin() or to any
+            // n-gram implementation. This switch only removes the per-round copy.
+            dflash2_skip_prompt = false;
+            if (spec && model_dft &&
+                    common_dflash2_single(params_base.speculative, params_base.n_parallel, llama_model_dflash_selector_top_k(model_dft))) {
+                dflash2_skip_prompt = server_env_int("LLAMA_DFLASH_SKIP_PROMPT", 0, 1, false) == 1;
+                SRV_INF("dflash2 skip_prompt=%d\n", (int) dflash2_skip_prompt);
+            }
         }
 
         if (ctx_dft) {
@@ -2822,9 +2913,115 @@ private:
             return false;
         }
 
+        if (exact_requested) {
+            if (!spec || ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
+                muse_slot_ident.clear();
+            }
+            SRV_INF("muse_slot_exact: enabled=%d n_swa=%d\n", (int) !muse_slot_ident.empty(), n_swa);
+        }
+
+        pending_tool = {};
+        pending_qwen.reset();
+        consumed_tool_id.clear();
+        qwen_tool_hint = false;
+        qwen_tool_pp = false;
+        qwen_tool_delta = false;
+        tool_cancel_nodes = 0;
+        tool_cancel_requested = false;
+        qwen_pp_trace = server_env_int("LLAMA_Q38_PP_TRACE", 0, 1, false) == 1 && slots.size() == 1;
+        tool_prefill_enabled = false;
+        const bool want_tool = server_env_int("LLAMA_TOOL_PREFILL", 0, 1, false) == 1;
+        const bool want_recycle = server_env_int("LLAMA_Q38_CKPT_RECYCLE", 0, 1, false) == 1;
+        qwen_recycle = false;
+        if (want_tool || want_recycle) {
+            tool_prefill_enabled = want_tool && !muse_slot_ident.empty() && n_swa == 2048 && params_base.use_jinja &&
+                !params_base.chat_input_special && !params_base.cache_align_bytes &&
+                params_base.cache_type_k == GGML_TYPE_F16 && params_base.cache_type_v == GGML_TYPE_F16 &&
+                llama_n_batch(ctx_tgt) == 2048 && llama_n_ubatch(ctx_tgt) == server_tool_prefill::rows &&
+                llama_n_ubatch(ctx_dft) == server_tool_prefill::rows && params_base.n_ctx_checkpoints > 0;
+            char arch[64] = {};
+            const auto & ts = params_base.speculative.types;
+            const bool mtp = std::count(ts.begin(), ts.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) == 1 &&
+                std::all_of(ts.begin(), ts.end(), [](auto t) {
+                    return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+                });
+            const bool qwen_host = slots.size() == 1 && mtp && ctx_dft && ckpt_skip_dft &&
+                spec && common_speculative_n_stateful(spec.get()) == 1 && n_swa == 0 &&
+                params_base.use_jinja && !params_base.chat_input_special && !params_base.ctx_shift &&
+                params_base.lora_adapters.empty() && params_base.cache_ram_mib == 0 && cache_disk_wanted() &&
+                params_base.n_ctx_checkpoints > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS &&
+                llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 &&
+                strcmp(arch, "qwen4exp") == 0 && llama_n_batch(ctx_tgt) == server_tool_prefill::pp &&
+                llama_n_ubatch(ctx_tgt) == server_tool_prefill::pp &&
+                params_base.cache_type_k == GGML_TYPE_Q8_0 && params_base.cache_type_v == GGML_TYPE_Q8_0;
+            qwen_tool_hint = want_tool && qwen_host;
+            if (server_env_int("LLAMA_Q38_TOOL_PP", 0, 1, false) == 1) {
+                const auto * threshold = getenv("LLAMA_QSA_MIN_KV");
+                const auto * device_rows = getenv("LLAMA_MTP_DEVICE_ROWS");
+                const bool compatible = qwen_tool_hint && threshold && (!device_rows || !strcmp(device_rows, "0")) &&
+                        strcmp(threshold, "65536") == 0 && llama_model_n_layer(model_tgt) == 48 &&
+                        llama_n_ctx_seq(ctx_tgt) == 1048576 && llama_n_ubatch(ctx_dft) == server_tool_prefill::pp &&
+                        llama_n_batch(ctx_dft) == server_tool_prefill::pp && llama_n_rs_seq(ctx_tgt) == 5;
+                const auto exact = [](const char * key, const char * expected) {
+                    const char * value = getenv(key);
+                    return value && strcmp(value, expected) == 0;
+                };
+                // 0545 still needs the synthetic-only test profile. 0546
+                // is a separate opt-in on the measured Q38 sparse ABI.
+                qwen_tool_delta = compatible && exact("LLAMA_Q38_TOOL_DELTA","1") &&
+                        exact("LLAMA_KV_SPARSE","1") && exact("LLAMA_MTP_QSA","1") &&
+                        exact("LLAMA_QSA_POOLED_CACHE","1") && exact("LLAMA_QSA_PREFILL","indexed") &&
+                        exact("LLAMA_QSA_CENSUS_INC","1") && exact("LLAMA_QSA_INPUTS_INC","1") &&
+                        exact("LLAMA_QSA_GATHER_Q8","1") && exact("LLAMA_QSA_CHUNK","128") &&
+                        exact("LLAMA_QSA_VIS","1") && exact("LLAMA_KQ_VIS","1") &&
+                        params_base.qsa_ratio == 4 && params_base.cache_align_bytes &&
+                        params_base.n_ctx_checkpoints == 4 && params_base.speculative.draft.n_max == 5;
+                // Only this existing one-batch pilot has exact physical undo.
+                tool_cancel_requested = getenv("LLAMA_Q38_TOOL_CANCEL") && !exact("LLAMA_Q38_TOOL_CANCEL", "0");
+                if (qwen_tool_delta && exact("LLAMA_Q38_TOOL_CANCEL", "1")) {
+                    tool_cancel_nodes = getenv("LLAMA_TOOL_CANCEL_NODES")
+                        ? server_env_int("LLAMA_TOOL_CANCEL_NODES", 1, 65536, false) : 256;
+                }
+                if (qwen_tool_delta && (tool_cancel_nodes || qwen_pp_trace)) {
+                    SRV_INF("q38_tool_cancel: enabled=%d nodes=%u poll_ms=%d\n",
+                            int(tool_cancel_nodes != 0), tool_cancel_nodes, tool_control_poll_ms());
+                }
+                qwen_tool_pp = qwen_tool_delta || (compatible && params_base.cache_disk_test &&
+                        (!getenv("LLAMA_Q38_TOOL_DELTA") || exact("LLAMA_Q38_TOOL_DELTA","0")));
+                SRV_INF("q38_tool_pp: enabled=%d rows=2048\n", (int) qwen_tool_pp);
+                SRV_INF("q38_tool_delta: enabled=%d page=8192 threshold=65536\n", (int) qwen_tool_delta);
+            }
+            if (want_recycle) {
+                qwen_recycle = qwen_host && llama_model_n_layer(model_tgt) == 48 &&
+                        llama_n_ctx_seq(ctx_tgt) == 1048576 && params_base.n_ctx_checkpoints == 4;
+                SRV_INF("q38_ckpt: enabled=%d\n", (int) qwen_recycle);
+            }
+            if (qwen_tool_hint) {
+                tool_prefill_enabled = true;
+                SRV_INF("%s", "tool_prefill: enabled=1 qwen=1 checkpoint=1\n");
+            } else if (want_tool) {
+                SRV_INF("tool_prefill: enabled=%d rows=%zu\n", (int) tool_prefill_enabled, server_tool_prefill::rows);
+            }
+        }
+
+        // [TAG_MUSE_SWA_APPEND] A complete prefix shorter than the local window
+        // still has pos_min == 0. Scope the exception to the tested text path.
+        bool muse_swa_append = false;
+        if (server_env_int("LLAMA_MUSE_SWA_APPEND", 0, 1, false) == 1) {
+            char arch[64] = {};
+            muse_swa_append = spec && ctx_dft && model_dft && n_swa > 0 && !params_base.ctx_shift &&
+                params_base.cache_ram_mib == 0 && params_base.cache_disk_path.empty() && params_base.lora_adapters.empty() &&
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 &&
+                strcmp(arch, "muse-glimmer") == 0 && llama_model_n_swa(model_dft) == n_swa &&
+                common_dflash2_single(params_base.speculative, params_base.n_parallel, llama_model_dflash_selector_top_k(model_dft));
+            SRV_INF("muse_swa_append: enabled=%d n_swa=%d\n", (int) muse_swa_append, n_swa);
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
+            slot.muse_swa_window = muse_swa_append ? n_swa : 0;
             slot.id      = i;
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
@@ -2985,6 +3182,9 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        queue_tasks.on_idle_tick([this]() {
+            if (pending_qwen && (!pending_qwen->active() || ggml_time_us() > pending_qwen->until)) { pending_qwen.reset(); }
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -3346,6 +3546,9 @@ private:
             }
 
             const bool will_load = reuse && disk_cache->find(task.tokens, lcp_n + margin, ret->n_ctx, nullptr, &matcher) >= 0;
+            if (will_load) {
+                pending_qwen.reset();
+            }
 
             // [TAG_MULTISLOT] (item 5b) a disk load allocates: within the concurrent reserve only, else the task waits
             //   in the queue before anything is saved or loaded
@@ -4464,8 +4667,8 @@ private:
     }
 
     // ADM_DEFER keeps the slot's prompt out of this batch (re-checked on the next iteration)
-    admission_result admission_check(server_slot & slot, int32_t n_room) {
-        const int64_t n_chunk = std::min<int64_t>((int64_t) slot.task->n_tokens() - slot.prompt.n_tokens(), n_room);
+    admission_result admission_check(server_slot & slot, int32_t n_room, int32_t total = -1) {
+        const int64_t n_chunk = std::min<int64_t>((total < 0 ? (int64_t) slot.task->n_tokens() : total) - slot.prompt.n_tokens(), n_room);
         if (n_chunk <= 0) {
             return ADM_ADMIT;
         }
@@ -4621,6 +4824,13 @@ private:
             }
         }
 
+        // [TAG_Q38_CKPT_RECYCLE] No storage crosses a call boundary. Keep pin, spacing,
+        // deep-store and hint decisions unchanged. Never recycle a still-retained checkpoint.
+        const bool recycle = qwen_recycle && !pending_qwen && !slot.prompt.partial &&
+                !slot.prompt.noncanonical && !slot.prompt.draft_gap && slot.prompt.adopted_from.empty() &&
+                slot.lora.empty() && !slot.prompt.tokens.has_media();
+        server_ckpt_buffer spare;
+
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
         // only when the list is full, otherwise short prompts keep just the oldest checkpoint
@@ -4637,7 +4847,7 @@ private:
                         it->pos_min, it->pos_max, it->n_tokens, (float) it->size() / 1024 / 1024);
 
                 deep_spill(slot, *it, deep_kind_at(slot, it->n_tokens)); // [TAG_SEMANTIC_CKPT]
-
+                if (recycle) { spare.take_discarded(*it); }
                 it = slot.prompt.checkpoints.erase(it);
                 continue;
             }
@@ -4666,7 +4876,7 @@ private:
                     victim == slot.prompt.checkpoints.begin() ? "" : "; skipped the pinned restored checkpoint");
 
             deep_spill(slot, *victim, deep_kind_at(slot, victim->n_tokens)); // [TAG_SEMANTIC_CKPT]
-
+            if (recycle) { spare.take_discarded(*victim); }
             slot.prompt.checkpoints.erase(victim);
         }
 
@@ -4679,12 +4889,62 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        if (!ckpt_skip_dft) {
-            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        } // else [TAG_CKPT_NO_DFT]: data_dft stays empty, the restore rewinds the draft KV instead
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        // A hint is consumed only here, after normal lookup, alignment, LCP,
+        // admission, trimming and checkpoint selection. It is never a cache hit.
+        bool reused = false;
+        if (pending_qwen && !pending_qwen->block.memory.ready() && ckpt_skip_dft && slot.b0_ckpt_n_tokens < 0 && !slot.b0_full_reset &&
+                slot.b0_n_cached_live == cur.n_tokens && (int64_t) slot.stats.n_prompt_cached == cur.n_tokens &&
+                slot.b0_prefix_match == cur.n_tokens && !slot.prompt.partial && !slot.prompt.noncanonical &&
+                !slot.prompt.draft_gap && slot.prompt.adopted_from.empty() && slot.lora.empty() &&
+                pending_qwen->matches(*slot.task, ggml_time_us(), cur.n_tokens, pos_min, pos_max)) {
+            auto & saved = pending_qwen->checkpoint;
+            std::vector<uint8_t> carry;
+            if (common_speculative_get_state(spec.get(), slot.id, carry) && carry == saved.data_spec) {
+                cur.data_tgt  = std::move(saved.data_tgt);
+                cur.data_spec = std::move(carry);
+                cur.flags_tgt = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+                reused = true;
+                SRV_INF("tool_prefill: reused qwen checkpoint n=%" PRId64 "\n", cur.n_tokens);
+            }
+        }
+        if (recycle) {
+            // Same two calls and host flags as common_prompt_checkpoint::update_tgt.
+            // The list node is private to this task until both target and carry have been captured.
+            bool ok = false;
+            try {
+                constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+                const auto now = [&]() -> int64_t { return qwen_pp_trace ? ggml_time_us() : 0; };
+                const int64_t t0 = now();
+                const size_t n = llama_state_seq_get_size_ext(ctx_tgt, slot.id, flags);
+                const int64_t t1 = now();
+                const bool recycled = spare.prepare(n);
+                const int64_t t2 = now();
+                ok = spare.capture(cur, [&](uint8_t * dst, size_t size) {
+                    return llama_state_seq_get_data_ext(ctx_tgt, dst, size, slot.id, flags);
+                }, [&](std::vector<uint8_t> & carry) {
+                    return common_speculative_get_state(spec.get(), slot.id, carry);
+                });
+                if (qwen_pp_trace && ok) {
+                    SRV_INF("q38_ckpt: task=%d pos=%" PRId64 " recycle=%d bytes=%zu size_us=%" PRId64
+                            " buffer_us=%" PRId64 " save_us=%" PRId64 "\n",
+                            id_task, cur.n_tokens, (int) recycled, n, t1 - t0, t2 - t1, now() - t2);
+                }
+            } catch (...) {
+                slot.prompt.checkpoints.pop_back();
+                throw;
+            }
+            if (!ok) {
+                slot.prompt.checkpoints.pop_back();
+                SLT_WRN(slot, "%s", "q38_ckpt: incomplete capture, checkpoint discarded\n");
+                return;
+            }
+        } else if (!reused) {
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (!ckpt_skip_dft) {
+                cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            } // else [TAG_CKPT_NO_DFT]: the restore rewinds the draft KV instead
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        }
 
         SLT_INF(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB: tgt %.3f + dft %.3f + spec %.3f)\n",
@@ -4772,15 +5032,80 @@ private:
 
     // [TAG_SLOT_FILE_CKPT] (review M2) the disk-cache namespace identity minus the state layout (in the descriptors):
     //   model files (sampled content + size), the numerics measurement, the semantic env and the parsed-param digest -
-    //   the parts of cache_compat_key(). Empty without a disk cache (nothing is published then) or without a
-    //   measurement: an empty identity never matches
+    //   the parts of cache_compat_key(). The sole no-disk exception is an explicitly measured
+    //   MSWA namespace. It cannot match an empty, disk-cache or legacy identity.
     std::string slot_file_ident() const {
+        if (!muse_slot_ident.empty()) {
+            return muse_slot_ident;
+        }
         if (!disk_cache || cache_meas.empty()) {
             return std::string();
         }
         return "model=" + server_disk_cache_model_identity(params_base) + "|meas=" + server_cache_measure_component(cache_meas) +
                "|env=" + server_cache_env_digest(server_cache_environ()) + "|param=" +
                server_cache_param_digest(params_base, ctx_tgt, ctx_dft);
+    }
+
+    // [TAG_MUSE_SLOT_EXACT] The normal payload, SCKP, SDFT and their readers
+    // are kept intact. Append only to a complete local canonical text slot.
+    std::string muse_slot_binding(const server_slot & slot) const {
+        const auto & p = slot.prompt;
+        if (muse_slot_ident.empty() || slot.id != 0 || p.n_tokens() <= n_swa ||
+                p.partial || p.noncanonical || p.draft_gap || !p.adopted_from.empty() ||
+                !slot.lora.empty() || p.tokens.has_media()) {
+            return {};
+        }
+        const auto packed = p.tokens.serialize();
+        return muse_slot_ident + "|" + slot_file_desc_tgt() + "|" + slot_file_desc_dft() + "|" +
+               std::string(packed.begin(), packed.end());
+    }
+
+    bool save_muse_slot(const std::string & path, const server_slot & slot, size_t & written) const {
+        const auto bind = muse_slot_binding(slot);
+        if (bind.empty()) {
+            return true;
+        }
+        std::vector<uint8_t> bytes;
+        if (!llama_muse_slot_state(ctx_tgt, ctx_dft, slot.prompt.n_tokens(), bind, bytes, false)) {
+            SLT_WRN(slot, "muse_slot_exact: skipped incompatible ring n=%d\n", slot.prompt.n_tokens());
+            return true;
+        }
+        std::ofstream f(std::filesystem::u8path(path), std::ios::binary | std::ios::app);
+        ckpt_write(f, bytes.data(), bytes.size(), written);
+        f.close();
+        if (!f) {
+            return false;
+        }
+        SLT_INF(slot, "muse_slot_exact: saved n=%d bytes=%zu\n", slot.prompt.n_tokens(), bytes.size());
+        return true;
+    }
+
+    size_t load_muse_slot(const std::string & path, const server_slot & slot, size_t offset) const {
+        // load_slot_draft has already validated SDFT v3, target, draft, carry
+        // and the numerical identity. A missing or malformed MSWA extension
+        // leaves exactly the ordinary compact state and its replay policy.
+        const auto bind = muse_slot_binding(slot);
+        if (bind.empty()) {
+            return 0;
+        }
+        std::ifstream f(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
+        const std::streamoff end = f.tellg();
+        if (!f || end <= (std::streamoff) offset || (size_t) end - offset > LLAMA_MUSE_SLOT_MAX) {
+            return 0;
+        }
+        std::vector<uint8_t> bytes;
+        try {
+            bytes.resize((size_t) end - offset);
+        } catch (const std::bad_alloc &) {
+            return 0;
+        }
+        if (!f.seekg(offset) || !f.read((char *) bytes.data(), bytes.size()) ||
+                !llama_muse_slot_state(ctx_tgt, ctx_dft, slot.prompt.n_tokens(), bind, bytes, true)) {
+            SLT_WRN(slot, "muse_slot_exact: incompatible extension n=%d, using compact state\n", slot.prompt.n_tokens());
+            return 0;
+        }
+        SLT_INF(slot, "muse_slot_exact: restored n=%d bytes=%zu\n", slot.prompt.n_tokens(), bytes.size());
+        return bytes.size();
     }
 
     // returns false if the appendix could not be written completely
@@ -5159,7 +5484,8 @@ private:
         const bool tgt_ok = provenance_known && (bits & SLOT_DRAFT_BIT_NONCANONICAL) == 0 &&
                             std::string(desc_tgt.begin(), desc_tgt.end()) == slot_file_desc_tgt() &&
                             !ident_own.empty() && std::string(ident.begin(), ident.end()) == ident_own;
-        slot.prompt.partial   = !tgt_ok || (bits & SLOT_DRAFT_BIT_PARTIAL) != 0;
+        slot.prompt.partial   = !tgt_ok || (bits & SLOT_DRAFT_BIT_PARTIAL) != 0 ||
+                                (!muse_slot_ident.empty() && (bits != 0 || draft_gap < 0));
         slot.prompt.draft_gap = (int32_t) std::clamp<int64_t>(draft_gap, 0, (int64_t) slot.prompt.tokens.size());
         SLT_INF(slot, "restored the %s (%.3f MiB: dft %.3f + spec %.3f) from '%s'%s%s\n",
                 draft_less ? "slot-file provenance" : "draft state", (float) n_read / 1024 / 1024,
@@ -5170,12 +5496,417 @@ private:
         return n_read;
     }
 
+    // [TAG_TOOL_PREFILL] Serialized on the server thread. The provisional
+    // rows are *not* prompt tokens until a matching real request arrives.
+    // Keep the overwritten masked rows to restore both rings on a mismatch,
+    // cancellation, manual save/restore, or session switch.
+    struct tool_pending {
+        std::string ticket;
+        std::vector<uint8_t> undo;
+        llama_tokens rows;
+    } pending_tool;
+    std::string consumed_tool_id;
+
+    void finish_tool_prefill(const server_task & next, bool admitted = false) {
+        using namespace server_tool_prefill;
+        if (pending_tool.ticket.empty() || next.type == SERVER_TASK_TYPE_SLOT_GET ||
+                next.type == SERVER_TASK_TYPE_METRICS || next.type == SERVER_TASK_TYPE_NEXT_RESPONSE) {
+            return;
+        }
+        auto pending = std::move(pending_tool);
+        pending_tool = {};
+        auto & slot = slots[0];
+        const size_t n = slot.prompt.tokens.size();
+        const auto & params = next.params;
+        if (admitted && next.type == SERVER_TASK_TYPE_COMPLETION && next.id_slot == 0 && !next.is_parent() &&
+                !next.is_child() && !next.is_stateless() && params.cache_prompt && !params.n_cache_reuse &&
+                !params.cache_align_active && params.res_type == TASK_RESPONSE_TYPE_OAI_CHAT &&
+                params.tool_confirm == pending.ticket && next.tokens.validate(ctx_tgt) &&
+                extends(slot.prompt.tokens, next.tokens, slot.n_ctx) &&
+                std::equal(pending.rows.begin(), pending.rows.end(), next.tokens.get_raw_tokens().begin() + n)) {
+            for (auto tok : pending.rows) {
+                slot.prompt.tokens.push_back(tok);
+            }
+            slot.prompt.last_stop_finished = false;
+            slot.prompt.last_reply_start = -1;
+            SRV_INF("tool_prefill: confirmed rows=%zu\n", rows);
+            return;
+        }
+        // Removing a 512-row tail leaves exactly the ordinary 2048 visible
+        // rows of a compact ring. MSWA restores the previous physical order.
+        if (slot.mem.seq_rm_try(0, n, -1) &&
+                llama_muse_slot_state(ctx_tgt, ctx_dft, n, pending.ticket, pending.undo, true)) {
+            SRV_INF("tool_prefill: rolled back rows=%zu\n", rows);
+        } else {
+            slot.prompt_clear();
+            SRV_WRN("%s", "tool_prefill: unable to restore both rings, invalidated slot\n");
+        }
+    }
+
+    // [TAG_Q38_TOOL_PP] One ordinary, non-final 2048-token PP batch while an
+    // outstanding tool is running. No yield, sampler, checkpoint or disk operation.
+    bool stage_qwen_block(const server_task & task, server_slot & slot,
+                          server_tool_prefill::qwen_hint & hint, size_t from) {
+        using namespace server_tool_prefill;
+        const bool trace = tool_control_trace();
+        const auto wall = trace ? tool_wall_us() : 0;
+        const auto start = ggml_time_us();
+        const int n = (int) hint.checkpoint.n_tokens;
+        int source = 0;
+        int64_t stop_us = 0;
+        const auto idle = [&] {
+            // The first observed signal wins. A queued foreground request can
+            // arrive before the HTTP thread observes a disconnected socket.
+            int reason = !hint.active() ? 1 : !queue_tasks.idle_for_tool_prefill() ? 2 : 0;
+            if (!reason && qwen_tool_delta && (slot.tool_generation != hint.generation ||
+                    !slot.task_prev || slot.task_prev->id != hint.previous)) { reason = 3; }
+            if (trace && reason && !source) {
+                source = reason;
+                stop_us = ggml_time_us() - start;
+            }
+            return reason == 0;
+        };
+        const auto & input = task.tokens.get_raw_tokens();
+        if (!idle() || from > input.size() || !qwen_range(n, (int)(input.size() - from), qwen_tool_delta) ||
+                !llama_sparse_kv_admit(ctx_tgt, n+pp) || !adm.enabled ||
+                admission_check(slot, pp, n+pp) != ADM_ADMIT || !adm.enabled) {
+            slot.adm_deferred = false;
+            return false;
+        }
+        auto & block = hint.block;
+        block.ids.assign(input.begin() + from, input.begin() + from + pp);
+        server_batch prefix;
+        prefix.init(pp, 0);
+        for (int i = 0; i < pp; ++i) {
+            prefix.add(0, block.ids[i], n+i, false, true);
+        }
+        prefix.render();
+        if (!block.same_rows(n, prefix.batch) || !block.original.capture(spec.get())) { return false; }
+        block.memory = llama_memory_begin_append(ctx_tgt, ctx_dft, n, pp, qwen_tool_delta);
+        if (!block.memory || !idle()) { return false; }
+
+        // Same trim as the real append. Save physical pre-commit GDN, including
+        // pending replay planes, before this call. An ordinary slot load cannot
+        // be used as undo, since it discards the previous rollback depth.
+        const auto now = [&]() -> int64_t { return trace ? ggml_time_us() - start : 0; };
+        int64_t launch_us = 0, target_us = 0, sync_us = 0, mtp_us = 0, undo_at = 0, undo_us = 0;
+        int rc = -1;
+        auto cancelled = [&] { return !idle(); };
+        ggml_backend_submit_guard guard = {};
+        guard.node_interval = tool_cancel_nodes;
+        guard.should_abort = [](void * p) { return (*static_cast<decltype(cancelled) *>(p))(); };
+        guard.user_data = &cancelled;
+        const auto outcome = block.memory.prepare([&] {
+            if (!slot.mem.seq_rm_try(0, n, -1) || !idle()) { return false; }
+            llama_set_embeddings(ctx_tgt, false);
+            llama_set_rs_rollback_depth(ctx_tgt, 0);
+            launch_us = now();
+            rc = tool_cancel_nodes ? llama_decode_guarded(ctx_tgt, prefix.batch, guard)
+                                   : llama_decode(ctx_tgt, prefix.batch);
+            target_us = now() - launch_us;
+            if (rc || !idle()) { return false; }
+            if (tool_cancel_nodes) {
+                // The host MTP path would wait for target embeddings next.
+                // Recheck after this final wait, before launching draft work.
+                if (!guard.submits) { return false; }
+                const auto ts = now();
+                llama_synchronize(ctx_tgt);
+                sync_us = now() - ts;
+                if (!idle()) { return false; }
+            }
+            const auto tm = now();
+            const bool ok = common_speculative_process(spec.get(), prefix.batch);
+            mtp_us = now() - tm;
+            return ok && idle();
+        }, [&] { return block.prepared.capture(spec.get()); },
+           [&] { return block.original.restore(spec.get()); }, trace ? &undo_at : nullptr);
+        if (trace) {
+            undo_at -= start;
+            undo_us = now() - undo_at;
+            SRV_INF("q38_tool_cancel: n=%d rc=%d submits=%u waits=%u nodes=%u remaining=%u "
+                    "epoch_us=%lld launch_us=%lld wait_us=%lld drain_us=%lld source=%d stop_us=%lld "
+                    "target_us=%lld sync_us=%lld mtp_us=%lld undo_at=%lld undo_us=%lld disconnect=%d\n",
+                    n, rc, guard.submits, guard.waits, guard.nodes, guard.remaining, (long long)wall,
+                    (long long)launch_us, (long long)guard.wait_us, (long long)guard.drain_us, source,
+                    (long long)stop_us, (long long)target_us, (long long)sync_us, (long long)mtp_us,
+                    (long long)undo_at, (long long)undo_us, int(!hint.active()));
+        }
+        if (outcome == llama_memory_tx_result::invalid) {
+            slot.prompt_clear();
+            SRV_ERR("%s", "q38_tool_pp: rollback failed, slot invalidated\n");
+            return false;
+        }
+        if (qwen_tool_delta) {
+            const auto stats = block.memory.usage();
+            SRV_INF("q38_tool_delta: n=%d end=%d qsa_depth=%d prior=%u trial=%u before_bytes=%zu after_bytes=%zu restored=1 verified=%d\n",
+                    n, n + pp, (int) stats.indexed, stats.prior, stats.trial, stats.before_bytes, stats.after_bytes,
+                    (int) (outcome == llama_memory_tx_result::prepared));
+        }
+        if (outcome != llama_memory_tx_result::prepared || !idle()) { return false; }
+        pending_qwen = std::move(hint);
+        SRV_INF("q38_tool_pp: staged n=%d rows=2048 elapsed_us=%lld rollback=1 exact=1\n",
+                n, (long long)(ggml_time_us() - start));
+        return true;
+    }
+
+    bool try_qwen_block(server_slot & slot, const llama_batch & input, int off, uint32_t rs_depth) {
+        using namespace server_tool_prefill;
+        if (!pending_qwen || !pending_qwen->block.memory.ready()) { return false; }
+        const auto start = ggml_time_us();
+        auto hint = std::move(*pending_qwen);
+        pending_qwen.reset();
+        const int n = (int) hint.checkpoint.n_tokens;
+        auto & block = hint.block;
+        const auto mem = llama_get_memory(ctx_tgt);
+        bool ok = off == 0 && !rs_depth && slot.task && !slot.task->is_stateless() &&
+                slot.b0_ckpt_n_tokens < 0 && !slot.b0_full_reset && slot.b0_n_cached_live == n &&
+                (int64_t) slot.stats.n_prompt_cached == n && slot.b0_prefix_match == n &&
+                !slot.prompt.partial && !slot.prompt.noncanonical && !slot.prompt.draft_gap &&
+                slot.prompt.adopted_from.empty() && slot.lora.empty() && !slot.prompt.tokens.has_media() &&
+                qwen_range(n, slot.task->n_tokens() - n, qwen_tool_delta) &&
+                hint.matches(*slot.task, start, n, llama_memory_seq_pos_min(mem, 0), llama_memory_seq_pos_max(mem, 0),
+                        &slot.prompt.tokens.get_raw_tokens(), slot.tool_generation, slot.task_prev ? slot.task_prev->id : -1) &&
+                block.same_rows(n, input) && block.original.matches(spec.get());
+        if (ok) {
+            const auto outcome = block.memory.adopt([&] { return block.prepared.restore(spec.get()); },
+                                                    [&] { return block.original.restore(spec.get()); });
+            if (outcome == llama_memory_tx_result::invalid) {
+                slot.prompt_clear();
+                throw std::runtime_error("q38_tool_pp: adoption rollback failed, slot invalidated");
+            }
+            ok = outcome == llama_memory_tx_result::applied;
+        }
+        SRV_INF("q38_tool_pp: %s n=%d rows=2048 elapsed_us=%lld\n",
+                ok ? "reused" : "miss", n, (long long)(ggml_time_us() - start));
+        return ok;
+    }
+
+    bool stage_qwen_checkpoint(const server_task & task, server_slot & slot) {
+        const auto & p = slot.prompt;
+        const int n = p.n_tokens();
+        const auto start = ggml_time_us();
+        uint64_t used = 0;
+        if (n <= 0 || p.tokens.has_media() || task.tokens.has_media() || p.tokens.pos_next() != n ||
+                p.last_reply_start <= 0 || p.last_reply_start > n || task.n_tokens() >= slot.n_ctx ||
+                task.n_tokens() > n + (int) server_tool_prefill::max_extra ||
+                !task.tokens.validate(ctx_tgt) || !adm.enabled || !read_u64_file(adm.path, used) ||
+                (used >> 20) + 512 > adm.bar_mib) {
+            return false;
+        }
+        const bool block = qwen_tool_pp && server_tool_prefill::qwen_range(n, task.n_tokens() - n, qwen_tool_delta);
+        const auto aligned = server_tool_prefill::align_tool_prefix(p.tokens.get_raw_tokens(),
+                task.tokens.get_raw_tokens(), p.last_reply_start, block, qwen_tool_delta, cache_align_vocab.get(),
+                slot.task_prev->params, task.params.message_delimiters);
+        const auto & r = aligned.match;
+        if (tool_control_trace()) {
+            SRV_INF("q38_tool_align: n=%d reply=%d raw=%zu n_c=%zu n_n=%zu drop=%zu extra=%d status=%d stop=%d reason=%d\n",
+                    n, (int) p.last_reply_start, r.n_lcp, r.n_c, r.n_n, r.n_tried, task.n_tokens() - (int) r.n_n,
+                    (int) r.status, (int) r.stop, aligned.reason);
+        }
+        if (aligned.reason) { return false; }
+        std::ifstream info("/proc/meminfo");
+        uint64_t available_kib = 0;
+        for (std::string line; std::getline(info, line);) {
+            if (sscanf(line.c_str(), "MemAvailable: %" SCNu64 " kB", &available_kib) == 1) { break; }
+        }
+        if (available_kib < 2048 * 1024) { return false; }
+        const auto mem = llama_get_memory(ctx_tgt);
+        const auto lo = llama_memory_seq_pos_min(mem, 0);
+        const auto hi = llama_memory_seq_pos_max(mem, 0);
+        if (lo < 0 || hi != n - 1 || llama_memory_seq_pos_max(llama_get_memory(ctx_dft), 0) != n - 1) {
+            return false;
+        }
+        for (const auto & ckpt : p.checkpoints) {
+            if (ckpt.n_tokens == n) { return false; } // regular keep-at-same-pos
+        }
+        server_tool_prefill::qwen_hint hint;
+        auto & result = hint.checkpoint;
+        result.update_pos(n, lo, hi);
+        if (!common_speculative_get_state(spec.get(), 0, result.data_spec) ||
+                result.data_spec.empty() || !queue_tasks.idle_for_tool_prefill()) {
+            return false;
+        }
+        consumed_tool_id = task.params.control_cmpl_id;
+        hint.owner = task.params.tool_ticket;
+        hint.cancelled = task.tool_cancel;
+        hint.until = start + 90000000;
+        if (block) {
+            if (available_kib < 4096 * 1024) { return false; }
+            if (qwen_tool_delta) {
+                if (!slot.task_prev || slot.task_prev->id < 0 || !slot.tool_generation || !hint.active()) { return false; }
+                hint.generation = slot.tool_generation;
+                hint.previous = slot.task_prev->id;
+            } else {
+                hint.live = p.tokens.get_raw_tokens();
+            }
+            return stage_qwen_block(task, slot, hint, r.n_n);
+        }
+        if (qwen_tool_delta && task.n_tokens() > n + 2*server_tool_prefill::pp) { return false; }
+        hint.live = p.tokens.get_raw_tokens();
+        // Read-only checkpoint-only preparation on short requests.
+        const auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_READ_ONLY_HINT;
+        const size_t bytes = llama_state_seq_get_size_ext(ctx_tgt, 0, flags);
+        if (!bytes || bytes > (128u << 20) || !queue_tasks.idle_for_tool_prefill()) { return false; }
+        result.data_tgt.resize(bytes);
+        if (llama_state_seq_get_data_ext(ctx_tgt, result.data_tgt.data(), bytes, 0, flags) != bytes) {
+            return false;
+        }
+        pending_qwen = std::move(hint);
+        SRV_INF("tool_prefill: staged qwen checkpoint n=%d bytes=%zu elapsed_us=%lld\n",
+                n, bytes, (long long) (ggml_time_us() - start));
+        return true;
+    }
+
+    bool prefill_tool(const server_task & task) {
+        using namespace server_tool_prefill;
+        if (!tool_prefill_enabled || slots.size() != 1 || !pending_tool.ticket.empty() ||
+                !queue_tasks.idle_for_tool_prefill()) {
+            return false;
+        }
+        auto & slot = slots[0];
+        const auto & prev = slot.task_prev;
+        const auto & p = slot.prompt;
+        const auto n = (int32_t) p.tokens.size();
+        if (slot.is_processing() || !prev || ggml_time_us() - slot.t_last_used > 90000000 ||
+                !p.last_stop_finished || p.partial || p.noncanonical ||
+                p.draft_gap || !p.adopted_from.empty() || !slot.lora.empty() ||
+                prev->params.res_type != TASK_RESPONSE_TYPE_OAI_CHAT || prev->id_slot != 0 ||
+                prev->params.oaicompat_cmpl_id != task.params.control_cmpl_id ||
+                consumed_tool_id == task.params.control_cmpl_id ||
+                !ticket(task.params.tool_ticket) || prev->params.tool_ticket != task.params.tool_ticket) {
+            return false;
+        }
+        if (qwen_tool_hint) {
+            return stage_qwen_checkpoint(task, slot);
+        }
+        if (!extends(p.tokens, task.tokens, slot.n_ctx) || task.tokens.size() > (size_t) n + max_extra ||
+                !task.tokens.validate(ctx_tgt) || p.tokens.pos_next() != n) {
+            SRV_INF("%s", "tool_prefill: skipped, incompatible rendered prefix or size\n");
+            return false;
+        }
+        for (auto * ctx : { ctx_tgt, ctx_dft }) {
+            const auto mem = llama_get_memory(ctx);
+            const auto lo = llama_memory_seq_pos_min(mem, 0);
+            if (lo < 0 || lo >= n - n_swa || llama_memory_seq_pos_max(mem, 0) != n - 1) {
+                return false;
+            }
+        }
+        if (!llama_sparse_kv_admit(ctx_tgt, n + rows) || !adm.enabled ||
+                admission_check(slot, rows, n + rows) != ADM_ADMIT || !adm.enabled) {
+            slot.adm_deferred = false;
+            return false;
+        }
+        server_batch prefix;
+        prefix.init(rows, 0);
+        tool_pending candidate;
+        candidate.ticket = task.params.tool_ticket;
+        for (size_t i = 0; i < rows; ++i) {
+            const llama_token tok = task.tokens[n + i];
+            prefix.add(0, tok, n + i, false, true);
+            candidate.rows.push_back(tok);
+        }
+        prefix.render();
+        const auto start = ggml_time_us();
+        if (!llama_muse_slot_state(ctx_tgt, ctx_dft, n, candidate.ticket, candidate.undo, false) ||
+                !queue_tasks.idle_for_tool_prefill()) {
+            return false;
+        }
+        consumed_tool_id = task.params.control_cmpl_id;
+        // A single already submitted ubatch is non-preemptible. No next
+        // batch is queued. No sampler, begin(), grammar, text or tool output.
+        try {
+            llama_set_embeddings(ctx_tgt, false);
+            llama_set_rs_rollback_depth(ctx_tgt, 0);
+            if (llama_decode(ctx_tgt, prefix.batch) != 0 || !common_speculative_process(spec.get(), prefix.batch)) {
+                throw std::runtime_error("ubatch");
+            }
+            llama_synchronize(ctx_tgt);
+            llama_synchronize(ctx_dft);
+            for (auto * ctx : { ctx_tgt, ctx_dft }) {
+                if (llama_memory_seq_pos_max(llama_get_memory(ctx), 0) != n + (int) rows - 1) {
+                    throw std::runtime_error("position");
+                }
+            }
+        } catch (...) {
+            slot.prompt_clear();
+            SRV_WRN("%s", "tool_prefill: decode failed, invalidated slot\n");
+            return false;
+        }
+        pending_tool = std::move(candidate);
+        SRV_INF("tool_prefill: staged rows=%zu generated=0 elapsed_us=%lld\n",
+                rows, (long long) (ggml_time_us() - start));
+        return true;
+    }
+
+    void refuse_restore(const server_task & task, json error) {
+        auto result = std::make_unique<server_slot_restore::refusal>();
+        result->id = task.id;
+        result->error = std::move(error);
+        queue_results.send(std::move(result));
+    }
+
+    // This is the linearization point. Only the model thread can continue
+    // into a load, with no yield between this check and the terminal result.
+    // The read-only worker must answer immediately, never park a request.
+    bool admit_empty_restore(const server_task & task, bool yielding) {
+        const auto & action = task.slot_action;
+        const int id = action.id_slot;
+        const auto conflict = [&] {
+            refuse_restore(task, json{{"code", 409}, {"type", "slot_conflict"},
+                                      {"message", "Slot is not idle and empty"}});
+            return false;
+        };
+        if (yielding) { return conflict(); }
+        // get_slot_by_id() intentionally wraps IDs for other APIs.
+        const auto * slot = get_slot_by_id(id);
+        if (!slot || slot->id != id || action.expected_tokens > slot->n_ctx) {
+            refuse_restore(task, format_error_response("Invalid slot or token count", ERROR_TYPE_INVALID_REQUEST));
+            return false;
+        }
+        if (slot->is_processing() || slot->task || slot->prompt.n_tokens() ||
+                pending_qwen || !pending_tool.ticket.empty() ||
+                llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) >= 0 ||
+                (ctx_dft && llama_memory_seq_pos_max(llama_get_memory(ctx_dft), id) >= 0)) {
+            return conflict();
+        }
+        return true;
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
+        // Run before any pending proposal can be invalidated.
+        if (task.type == SERVER_TASK_TYPE_SLOT_RESTORE && task.slot_action.expected_tokens &&
+                !admit_empty_restore(task, is_yielding)) {
+            return true;
+        }
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
+        }
+
+        if (pending_qwen && (!pending_qwen->active() || ggml_time_us() > pending_qwen->until ||
+                (task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET &&
+                 task.type != SERVER_TASK_TYPE_NEXT_RESPONSE && !pending_qwen->attach(task, ggml_time_us())))) {
+            pending_qwen.reset();
+        }
+        if (task.type == SERVER_TASK_TYPE_CONTROL && task.params.control_action == "tool_prefill") {
+            auto result = std::make_unique<server_task_result_control>();
+            result->id = task.id;
+            try {
+                result->success = prefill_tool(task);
+            } catch (const std::exception &) {
+                result->success = false;
+            }
+            queue_results.send(std::move(result));
+            return true;
+        }
+        // A matching foreground request may still fail validation or
+        // pre-mutation sparse admission. Commit only on a successful launch.
+        if (!pending_tool.ticket.empty() && (task.type != SERVER_TASK_TYPE_COMPLETION ||
+                task.id_slot != 0 || task.cli || task.is_parent() || task.is_child() ||
+                task.params.tool_confirm != pending_tool.ticket || !task.params.lora.empty())) {
+            finish_tool_prefill(task);
         }
 
         switch (task.type) {
@@ -5201,6 +5932,16 @@ private:
                                 id_task, task.child_tasks.size() + 1);
                         send_error(task, "n_cmpl > 1 (shared-prompt parent/child slots) is not supported with LLAMA_QSA_HOMOGENEOUS=1 and n_parallel > 1",
                                    ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    // [TAG_SPARSE_KV] Before slot selection or prompt eviction.
+                    // Check the bounded request, or the next token if uncapped.
+                    // No pages are bound here: placement rechecks each growth.
+                    const int32_t predict = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+                    if (!llama_sparse_kv_admit(ctx_tgt, uint64_t(task.tokens.size()) + std::max<int32_t>(1, predict))) {
+                        if (!pending_tool.ticket.empty()) { finish_tool_prefill(task); }
+                        send_error(task, "Sparse KV growth refused by memory admission", ERROR_TYPE_UNAVAILABLE);
                         break;
                     }
 
@@ -5248,10 +5989,14 @@ private:
                             break; // drop the task
                         }
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
+                        if (!pending_tool.ticket.empty()) { finish_tool_prefill(task); }
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
                     }
 
+                    if (!pending_tool.ticket.empty()) {
+                        finish_tool_prefill(*slot->task, true);
+                    }
                     if (params_base.cache_idle_slots) {
                         for (auto & slot : slots) {
                             if (!slot.is_processing()) {
@@ -5427,6 +6172,11 @@ private:
                         break;
                     }
 
+                    size_t nwrite_muse = 0;
+                    if (!save_muse_slot(filepath, *slot, nwrite_muse)) {
+                        send_error(task, "Unable to save slot: incomplete SWA appendix", ERROR_TYPE_SERVER);
+                        break;
+                    }
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
@@ -5436,19 +6186,27 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft + nwrite_muse;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
                     const int id_slot = task.slot_action.id_slot;
+                    const size_t expected = task.slot_action.expected_tokens;
+                    const auto fail = [&](const std::string & msg, error_type type) {
+                        if (expected) {
+                            refuse_restore(task, format_error_response(msg, type));
+                        } else {
+                            send_error(task, msg, type);
+                        }
+                    };
                     server_slot * slot = get_slot_by_id(id_slot);
                     if (slot == nullptr) {
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (!expected && slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         queue_tasks.defer(std::move(task));
@@ -5457,7 +6215,11 @@ private:
 
                     // [TAG_MULTISLOT] (item 5b) the restore allocates: within the concurrent reserve only
                     if (!admission_op_gate(*slot, SERVER_ADM_OP_RESTORE_SLOT)) {
-                        queue_tasks.defer(std::move(task));
+                        if (expected) {
+                            fail("No headroom for slot restore", ERROR_TYPE_UNAVAILABLE);
+                        } else {
+                            queue_tasks.defer(std::move(task));
+                        }
                         break;
                     }
 
@@ -5466,16 +6228,36 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
-                    if (disk_cache) {
+                    if (!expected && disk_cache) {
                         slot->disk_save(*disk_cache); // [TAG_DISK_PROMPT_CACHE] the restore overwrites the slot
                     }
 
                     size_t nread = 0;
+                    bool started = false;
                     try {
                         size_t n_packed = 0;
                         llama_tokens packed;
                         nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
                         if (nread != 0) {
+                            if (expected) {
+                                std::ifstream input(filepath, std::ios::binary);
+                                if (!input.seekg(nread) || !server_slot_restore::matches_count(input, n_packed, expected, mctx != nullptr)) {
+                                    fail("Invalid slot token count", ERROR_TYPE_INVALID_REQUEST);
+                                    break;
+                                }
+                            }
+                            // Commit before replacing live state. On refusal the
+                            // old prompt, draft and all bindings stay available.
+                            bool allocation = false;
+                            if (!llama_sparse_kv_stage_slot(ctx_tgt, filepath.c_str(), nread + n_packed*sizeof(llama_token), &allocation)) {
+                                if (expected && !allocation) {
+                                    fail("Invalid sparse slot metadata", ERROR_TYPE_INVALID_REQUEST);
+                                } else {
+                                    fail("Unable to stage sparse KV slot growth", ERROR_TYPE_UNAVAILABLE);
+                                }
+                                break;
+                            }
+                            started = true;
                             packed.resize(std::max<size_t>(1, n_packed));
                             nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
                         }
@@ -5486,6 +6268,9 @@ private:
 
                         server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
 
+                        if (expected && restored.size() != expected) {
+                            throw std::runtime_error("Invalid slot token count");
+                        }
                         if (restored.size() > (size_t) slot->n_ctx) {
                             throw std::runtime_error("Restored prompt does not fit in the slot context");
                         }
@@ -5495,6 +6280,7 @@ private:
                         }
 
                         slot->prompt.clear();
+                        ++slot->tool_generation;
                         slot->prompt.tokens = std::move(restored);
 
                         // [TAG_PARTIAL_PROMPT] the payload holds the target state only: the draft context's sequence
@@ -5512,15 +6298,18 @@ private:
                         slot->prompt.partial = true;
                         SLT_INF(*slot, "legacy restore of %zu tokens: draft sequence and carry reset, the prompt is partial (not published to the disk cache until fully recomputed or proven by the slot file)\n",
                                 slot->prompt.tokens.size());
+                        // Keep the ordinary optional checkpoint, draft and SWA compatibility rules.
+                        nread += load_slot_checkpoints(filepath, nread, *slot);
+                        const size_t nread_dft = load_slot_draft(filepath, nread, *slot);
+                        nread += nread_dft;
+                        if (nread_dft) { nread += load_muse_slot(filepath, *slot, nread); }
                     } catch (const std::exception & err) {
-                        slot->prompt_clear();
-                        send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
+                        // A guarded load began empty. Revoke the target, draft, carry and
+                        // any half-installed prompt before another task can run.
+                        if (!expected || started) { slot->prompt_clear(); }
+                        fail(std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-
-                    // nread is the end offset of the llama state payload within the file
-                    const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
-                    const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -5531,7 +6320,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nread + nread_ckpt + nread_dft;
+                    res->n_bytes  = nread;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -6470,12 +7259,12 @@ private:
                             spec_rt.ckpt_us += ggml_time_us() - t_ckpt0;
                         }
 
-                        if (server_spec_overlap() >= 1 && spec_prompt_unused) {
-                            // [TAG_T2_HOST_SPLIT] T2 step 1: the MTP drafter never reads the prompt (dp.prompt only feeds
-                            //   the n-gram drafters) - skip the O(depth) copy (0.23 ms per round at 678k)
+                        if ((server_spec_overlap() >= 1 && spec_prompt_unused) || dflash2_skip_prompt) {
+                            // [TAG_T2_HOST_SPLIT] MTP and DFlash2 use dp.id_last and dp.n_past.
+                            // Keep the vector itself for the generic debug size query.
                             slot.spec_prompt.clear();
                         } else {
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
                         }
 
                         int n_draft_req = n_draft_max;
@@ -6634,6 +7423,15 @@ private:
             // [TAG_G68_H3_FIX] drafts the n_min rule cleared (never verified; the drafter reports them, zeroed after reading)
             {
                 auto & dpc = common_speculative_get_draft_params(spec.get(), slot.id);
+                if (dpc.dflash2.executed > 0) {
+                    GGML_ASSERT(draft.size() <= (size_t) dpc.dflash2.requested);
+                    ++slot.dflash2.rounds;
+                    slot.dflash2.requested  += dpc.dflash2.requested;
+                    slot.dflash2.executed   += dpc.dflash2.executed;
+                    slot.dflash2.dynamic     = dpc.dflash2.dynamic;
+                    slot.dflash2.skip_prompt = dflash2_skip_prompt;
+                    dpc.dflash2 = {};
+                }
                 if (dpc.n_short_cleared > 0) {
                     slot.stats.n_draft_short_discarded++;
                     slot.stats.n_draft_short_eog_discarded += dpc.short_cleared_eog ? 1 : 0;
@@ -7065,7 +7863,22 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                if (pos_min >= pos_min_thold) {
+                                bool live_append = false;
+                                if (slot.muse_swa_window > 0 && slot.prompt.swa_live_n > 0) {
+                                    const auto dft_mem = llama_get_memory(ctx_dft);
+                                    live_append = pos_min_thold == 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                        slot.task->params.n_cache_reuse == 0 && slot.lora.empty() &&
+                                        slot.prompt.can_append_swa(input_tokens, n_past, n_swa, pos_next, pos_min,
+                                            llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id),
+                                            llama_memory_seq_pos_min(dft_mem, slot.id), llama_memory_seq_pos_max(dft_mem, slot.id));
+                                    if (live_append) {
+                                        SLT_INF(slot, "muse_swa_append: keeping live prefix n=%d\n", n_past);
+                                    } else {
+                                        slot.prompt.swa_live_n = 0;
+                                    }
+                                }
+
+                                if (pos_min >= pos_min_thold && !live_append) {
                                     const auto usable = [&](const auto & cur) {
                                         // guarantee that a checkpoint will result in at least one token being processed [TAG_PROMPT_LOGITS]
                                         SLT_TRC(slot, "checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
@@ -7591,8 +8404,18 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
+                        const int64_t c0 = qwen_pp_trace ? ggml_time_us() : 0;
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                        if (qwen_pp_trace) {
+                            SRV_INF("q38_pp: task=%d pos=%d n=%d checkpoint_us=%lld\n", slot.task->id,
+                                    (int) n_tokens_start, (int) n_tokens_cur, (long long) (ggml_time_us() - c0));
+                        }
                     }
+                    if (pending_qwen && pending_qwen->block.memory.ready() && do_checkpoint) {
+                        SRV_INF("q38_tool_pp: miss n=%zu rows=2048 checkpoint=1\n", (size_t) pending_qwen->checkpoint.n_tokens);
+                        pending_qwen.reset();
+                    }
+                    if (pending_qwen && !pending_qwen->block.memory.ready()) { pending_qwen.reset(); }
                 }
 
                 if (!slot_batched) {
@@ -7655,7 +8478,9 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         const int64_t t_verify0 = ggml_time_us(); // [TAG_SPEC_ROUND_TIMING]
-        queue_tasks.yield_to_queue([&]() {
+        const bool precomputed = qwen_tool_pp && pending_qwen &&
+                try_qwen_block(slots[0], batch_view, off, rs_depth);
+        if (!precomputed) queue_tasks.yield_to_queue([&]() {
             llama_set_rs_rollback_depth(ctx_tgt, rs_depth);
             ret = llama_decode(ctx_tgt, batch_view);
             // [TAG_T2_O1] LLAMA_SPEC_OVERLAP=2: the verify graph is submitted and runs on the GPU; the previous round's
@@ -7673,7 +8498,8 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
-        spec_rt.verify_us += ggml_time_us() - t_verify0;
+        const auto backend_us = ggml_time_us() - t_verify0;
+        spec_rt.verify_us += backend_us;
         spec_rt.n_rows    += batch_view.n_tokens; // [TAG_SPEC_DRAFT_POLICY]
 
         if (ret != 0) {
@@ -7735,10 +8561,17 @@ private:
         if (spec) {
             bool ok = true;
             const int64_t t_catchup0 = ggml_time_us(); // [TAG_SPEC_ROUND_TIMING]
-            queue_tasks.yield_to_queue([&]() {
+            if (!precomputed) queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch_view);
             });
-            spec_rt.catchup_us += ggml_time_us() - t_catchup0;
+            const auto mtp_us = ggml_time_us() - t_catchup0;
+            spec_rt.catchup_us += mtp_us;
+            if (qwen_pp_trace && batch.tokens[off].is_prompt && slots[0].task) {
+                // No extra fence. An asynchronous target may be waited for by MTP.
+                SRV_INF("q38_pp: task=%d pos=%d n=%d output=%d backend_us=%lld mtp_us=%lld%s\n",
+                        slots[0].task->id, (int) batch.tokens[off].pos, batch_view.n_tokens,
+                        (int) has_output, (long long) backend_us, (long long) mtp_us, precomputed ? " precomputed=1" : "");
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -8441,6 +9274,7 @@ server_context_meta server_context::get_meta() const {
 
     return server_context_meta {
         /* build_info             */ std::string(llama_build_info()),
+        /* tool_prefill           */ impl->tool_capability(),
         /* model_name             */ impl->model_name,
         /* model_aliases          */ impl->model_aliases,
         /* model_tags             */ impl->model_tags,
@@ -8517,7 +9351,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
-            task_response_type res_type) {
+            task_response_type res_type,
+            const server_chat_prompt * chat_prompt) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -8552,7 +9387,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // [TAG_CACHE_ALIGN] provenance per input (text-tokenized or caller-chosen ids)
         std::vector<bool> from_text;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        if (chat_prompt && chat_prompt->split) {
+            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, *chat_prompt, files, ctx_server.init_opt));
+            from_text.push_back(true);
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
             from_text.push_back(true);
@@ -8608,6 +9446,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             // OAI-compat
             task.params.res_type          = res_type;
             task.params.oaicompat_cmpl_id = completion_id;
+            if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT && task.id_slot == 0 &&
+                    server_env_int("LLAMA_TOOL_PREFILL", 0, 1, false) == 1) {
+                const auto key = json_value(data, "tool_prefill_ticket", std::string());
+                const auto ack = json_value(data, "tool_prefill_confirm", std::string());
+                if (server_tool_prefill::ticket(key)) { task.params.tool_ticket = key; }
+                if (server_tool_prefill::ticket(ack)) { task.params.tool_confirm = ack; }
+            }
             task.params.oaicompat_model   = meta->model_name;
 
             // prepare child tasks
@@ -8878,7 +9723,8 @@ static json get_res_models(const server_context_meta & meta) {
     };
 }
 
-static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping) {
+json server_context_meta::to_props(const common_params & params, bool is_sleeping) const {
+    const auto & meta = *this;
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
     task_params tparams;
@@ -8922,6 +9768,12 @@ static json get_res_props(const server_context_meta & meta, const common_params 
             {"n_max", meta.spec_n_max},
         } },
     };
+    if (!is_sleeping && params.endpoint_slots && !params.slot_save_path.empty()) {
+        props["slot_restore_if_empty"] = json{{"version", 1}};
+    }
+    if (!is_sleeping && !meta.tool_prefill.is_null()) {
+        props["tool_prefill"] = meta.tool_prefill;
+    }
     if (params.use_jinja) {
         if (!tmpl_tools.empty()) {
             props["chat_template_tool_use"] = tmpl_tools;
@@ -9082,6 +9934,20 @@ void server_routes::init_routes() {
 
         std::string action = req.get_param("action");
 
+        // Duplicate action values may collapse to a different map entry.
+        // Require exactly one parameter for this action, in either order.
+        if (action == "restore_if_empty" || ("&" + req.query_string + "&").find("&action=restore_if_empty&") != std::string::npos) {
+            if (!params.endpoint_slots) {
+                res->error(format_error_response("Slots unavailable", ERROR_TYPE_NOT_SUPPORTED));
+                return res;
+            }
+            if (req.query_string != "action=restore_if_empty" || id_slot < 0 || id_slot >= params.n_parallel ||
+                    std::to_string(id_slot) != id_slot_str) {
+                res->error(format_error_response("Invalid slot restore request", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            return handle_slots_restore(req, id_slot);
+        }
         if (action == "save") {
             return handle_slots_save(req, id_slot);
         }
@@ -9103,7 +9969,7 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_props);
         } else {
-            res->ok(get_res_props(*meta, params, false));
+            res->ok(meta->to_props(params, false));
         }
         return res;
     };
@@ -9226,16 +10092,19 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+        server_chat_prompt chat_prompt(params.chat_input_special, ctx_server.mctx != nullptr);
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
-            files);
+            files,
+            &chat_prompt);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_OAI_CHAT);
+            TASK_RESPONSE_TYPE_OAI_CHAT,
+            &chat_prompt);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -9244,12 +10113,85 @@ void server_routes::init_routes() {
 
     this->post_control = [this](const server_http_req & req) {
         auto res = create_response();
-        const json body = json::parse(req.body);
-
+        const json body = json::parse_no_throw(req.body);
+        if (!body.is_object()) {
+            res->error(format_error_response("invalid control request", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
         const std::string cmpl_id = json_value(body, "id", std::string());
         const std::string action  = json_value(body, "action", std::string());
         if (cmpl_id.empty()) {
             res->error(format_error_response("missing completion id", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (action == "tool_prefill") {
+            // Older servers reject this control action. Use the normal chat
+            // renderer and protected span tokenizer; the client supplies
+            // neither prompt token IDs nor executable instructions.
+            auto skip = [&]() { res->ok({{"success", false}}); };
+            if (server_env_int("LLAMA_TOOL_PREFILL", 0, 1, false) != 1 || params.chat_input_special ||
+                    !params.use_jinja || req.body.size() > (8u << 20)) {
+                skip();
+                return res;
+            }
+            auto & rd = res->rd;
+            auto cancelled = std::make_shared<std::atomic_bool>(false);
+            try {
+                if (body.at("id_slot") != 0 || !server_tool_prefill::tool_prefix(body.at("messages")) ||
+                        !server_tool_prefill::ticket(body.at("ticket").get<std::string>())) {
+                    skip();
+                    return res;
+                }
+                json subset = {{"messages", body.at("messages")}, {"add_generation_prompt", false},
+                               {"stream", false}, {"n_predict", 0}};
+                for (const char * key : { "tools", "parallel_tool_calls", "chat_template_kwargs", "reasoning_effort" }) {
+                    if (body.contains(key)) {
+                        subset[key] = body.at(key);
+                    }
+                }
+                server_chat_prompt chat_prompt(false, ctx_server.mctx != nullptr);
+                std::vector<raw_buffer> files;
+                const auto rendered = oaicompat_chat_params_parse(subset, meta->chat_params, files, &chat_prompt);
+                if (!chat_prompt.split || !files.empty()) {
+                    skip();
+                    return res;
+                }
+                server_task task(SERVER_TASK_TYPE_CONTROL);
+                task.id = rd.get_new_id();
+                task.id_slot = 0;
+                task.params.control_cmpl_id = cmpl_id;
+                task.params.control_action = action;
+                task.params.tool_ticket = body.at("ticket").get<std::string>();
+                task.tool_cancel = cancelled;
+                // Only server-rendered delimiters from the same protected chat
+                // parser. The control body cannot override this metadata.
+                if (ctx_server.tool_control_align()) {
+                    task.params.message_delimiters = common_chat_msg_delimiters_parse(rendered.at("message_delimiters"));
+                    task.params.message_delimiters.tokenize(ctx_server.vocab);
+                }
+                task.tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_prompt, files, ctx_server.init_opt);
+                if (req.should_stop()) { skip(); return res; }
+                rd.post_task(std::move(task));
+            } catch (const std::exception &) {
+                skip();
+                return res;
+            }
+            const bool trace = ctx_server.tool_control_trace();
+            auto result = rd.next([&] {
+                if (req.should_stop()) {
+                    const auto closed = trace ? ctx_server.tool_wall_us() : 0;
+                    if (!cancelled->exchange(true) && trace) {
+                        SRV_INF("q38_tool_cancel: closed_us=%lld\n", (long long)closed);
+                    }
+                }
+                return cancelled->load();
+            }, ctx_server.tool_control_poll_ms());
+            if (!result || req.should_stop()) { cancelled->store(true); }
+            if (result && !result->is_error()) {
+                res->ok(result->to_json());
+            } else {
+                skip();
+            }
             return res;
         }
         if (action != "reasoning_end") {
@@ -9285,16 +10227,19 @@ void server_routes::init_routes() {
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        server_chat_prompt chat_prompt(params.chat_input_special, ctx_server.mctx != nullptr);
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
-            files);
+            files,
+            &chat_prompt);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_OAI_RESP);
+            TASK_RESPONSE_TYPE_OAI_RESP,
+            &chat_prompt);
     };
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {
@@ -9310,23 +10255,27 @@ void server_routes::init_routes() {
         }
 
         std::vector<raw_buffer> files;
+        server_chat_prompt chat_prompt(params.chat_input_special);
         json body = convert_transcriptions_to_chatcmpl(
             json::parse(req.body),
             meta->chat_params.tmpls.get(),
             req.files,
-            files);
+            files,
+            chat_prompt.media_marker);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
-            files);
+            files,
+            &chat_prompt);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_OAI_ASR);
+            TASK_RESPONSE_TYPE_OAI_ASR,
+            &chat_prompt);
     };
 
     this->post_anthropic_messages = [this](const server_http_req & req) {
@@ -9335,16 +10284,19 @@ void server_routes::init_routes() {
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
+        server_chat_prompt chat_prompt(params.chat_input_special, ctx_server.mctx != nullptr);
         json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
-            files);
+            files,
+            &chat_prompt);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
-            TASK_RESPONSE_TYPE_ANTHROPIC);
+            TASK_RESPONSE_TYPE_ANTHROPIC,
+            &chat_prompt);
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
@@ -9356,10 +10308,12 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files; // dummy, unused
         json body = json::parse(req.body);
+        server_chat_prompt chat_prompt(params.chat_input_special);
         json data = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
-            files);
+            files,
+            &chat_prompt);
         res->ok({{ "prompt", std::move(data.at("prompt")) }});
         return res;
     };
@@ -9620,7 +10574,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const ser
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const server_http_req & req, int id_slot) {
     auto res = create_response();
-    const json request_data = json::parse(req.body);
+    const bool guarded = req.get_param("action") == "restore_if_empty";
+    const json request_data = guarded ? json::parse_no_throw(req.body) : json::parse(req.body);
+    const int expected = guarded ? server_slot_restore::expected(request_data) : 0;
+    if (guarded && !expected) {
+        res->error(format_error_response("Expected filename and positive expected_tokens", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
     std::string filename = request_data.at("filename");
     if (!fs_validate_filename(filename)) {
         res->error(format_error_response("Invalid filename", ERROR_TYPE_INVALID_REQUEST));
@@ -9632,6 +10592,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const 
     {
         server_task task(SERVER_TASK_TYPE_SLOT_RESTORE);
         task.id = rd.get_new_id();
+        task.slot_action.expected_tokens = expected;
         task.slot_action.id_slot  = id_slot;
         task.slot_action.filename = filename;
         task.slot_action.filepath = filepath;
@@ -9645,13 +10606,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_slots_restore(const 
         return res;
     }
 
-    if (result->is_error()) {
+    if (result->is_error() || dynamic_cast<server_slot_restore::refusal *>(result.get())) {
         res->error(result->to_json());
         return res;
     }
 
     GGML_ASSERT(dynamic_cast<server_task_result_slot_save_load*>(result.get()) != nullptr);
-    res->ok(result->to_json());
+    json reply = result->to_json();
+    if (guarded) { reply["restore_if_empty"] = true; }
+    res->ok(reply);
     return res;
 }
 
@@ -9805,16 +10768,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const l
             return res;
     }
 
+    server_chat_prompt chat_prompt(params.chat_input_special, mctx != nullptr);
     json body_parsed = oaicompat_chat_params_parse(
             body,
             meta->chat_params,
-            files);
+            files,
+            &chat_prompt);
     json prompt = body_parsed.at("prompt");
     // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
 
     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
     size_t n_tokens;
-    if (mctx != nullptr) {
+    if (chat_prompt.split) {
+        n_tokens = tokenize_chat_prompt(vocab, mctx, chat_prompt, files, init_opt, true).size();
+    } else if (mctx != nullptr) {
         if (!prompt.is_string()) {
             throw std::runtime_error("for mtmd, input prompt must be a string.");
         }
@@ -9837,7 +10804,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
 
     if (is_sleeping) {
         cached_models  = get_res_models(*meta);
-        cached_props   = get_res_props(*meta, params, true);
+        cached_props   = meta->to_props(params, true);
         cached_metrics = ctx_server.get_metrics();
 
         should_reset_buckets = false;

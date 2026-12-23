@@ -638,7 +638,8 @@ json convert_transcriptions_to_chatcmpl(
         const json & inp_body,
         const common_chat_templates * tmpls,
         const std::map<std::string, uploaded_file> & in_files,
-        std::vector<raw_buffer> & out_files) {
+        std::vector<raw_buffer> & out_files,
+        const std::string & media_marker) {
     // TODO @ngxson : this function may need to be improved in the future
     // handle input files
     out_files.clear();
@@ -663,7 +664,7 @@ json convert_transcriptions_to_chatcmpl(
     if (!language.empty()) {
         prompt += string_format(" (language: %s)", language.c_str());
     }
-    prompt += get_media_marker();
+    prompt += media_marker;
 
     json messages = json::array();
     if (!preset.system.empty()) {

@@ -63,6 +63,7 @@ struct llama_ubatch {
         std::vector<int8_t>         output;
 
         std::vector<llama_seq_id> seq_id_data;
+        std::vector<int32_t> dflash_rows; // original batch indices, including the injection offset
     };
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
@@ -82,7 +83,7 @@ public:
             const llama_memory_i * memory,
             uint32_t n_embd,
             uint32_t n_seq_max,
-            bool output_all);
+            bool output_all, int32_t dflash_first = -1);
 
     const llama_batch & get_batch() const;
 
@@ -138,6 +139,7 @@ private:
     const uint32_t n_pos_per_embd;
 
     uint32_t n_embd;
+    int32_t dflash_first = -1;
     uint32_t n_seq_max;
     uint32_t n_outputs;
     uint32_t rs_rollback_depth = 0;

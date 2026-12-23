@@ -115,6 +115,14 @@ int llama_server(int argc, char ** argv) {
 int llama_server(common_params & params, int argc, char ** argv) {
     bool is_run_by_cli = (argv == nullptr);
 
+    if (!params.chat_input_special) {
+        if (!params.use_jinja) {
+            SRV_ERR("%s", "--no-chat-input-special is not compatible with --no-jinja\n");
+            return 1;
+        }
+        SRV_WRN("%s", "--no-chat-input-special is experimental and not a security feature, do not rely on it to prevent prompt injection\n");
+    }
+
     common_models_handler models_handler;
 
     // note: router mode also accepts -hf remote-preset, so we need to check that first

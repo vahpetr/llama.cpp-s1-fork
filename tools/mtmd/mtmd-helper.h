@@ -254,8 +254,11 @@ MTMD_API int32_t mtmd_helper_gen_audio_get_output(
 #ifdef __cplusplus
 #include <set>
 #include <memory>
+#include <vector>
 
 namespace mtmd_helper {
+
+std::vector<int32_t> muse_frame_indices(int32_t n_src, float fps);
 
 //
 // C++ wrappers

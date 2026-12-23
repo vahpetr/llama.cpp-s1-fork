@@ -558,7 +558,41 @@ static void test_cooldown() {
     check(!m.cooling(), "a success resets the consecutive-failure count");
 }
 
+static void test_dflash2_width() {
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+    check(common_dflash2_single(params, 1, 16), "DFlash2, one sequence");
+    check(!common_dflash2_single(params, 2, 16), "multi-sequence must stay fixed");
+    check(!common_dflash2_single(params, 1, 0), "DFlash1 must stay fixed");
+    params.draft.probabilistic = true;
+    check(!common_dflash2_single(params, 1, 16), "probabilistic sampling keeps prompt");
+    params.draft.probabilistic = false;
+    params.synth_len = 1.0;
+    check(!common_dflash2_single(params, 1, 16), "synthetic draft keeps prompt");
+    params.synth_len = -1.0;
+    params.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+    check(!common_dflash2_single(params, 1, 16), "ngram chain needs prompt");
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK };
+    check(!common_dflash2_single(params, 1, 16), "DSpark anchor mode excluded");
+    params.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    check(!common_dflash2_single(params, 1, 16), "MTP unaffected");
+
+    for (int maximum : {3, 5, 7, 9, 11, 15}) {
+        for (int cap = -1; cap <= 17; ++cap) {
+            const int req = cap <= 0 ? maximum : std::min(cap, maximum);
+            const auto full = common_dflash2_plan(maximum, cap, 0, false);
+            const auto cut  = common_dflash2_plan(maximum, cap, 0, true);
+            check(full.requested == req && full.executed == maximum && !full.dynamic, "fixed mask, verify cap");
+            check(cut.requested == req && cut.executed == req && cut.dynamic, "short mask, verify cap");
+            check(cut.executed + 1 <= 16, "mask and anchor fit trained block");
+        }
+    }
+    check(common_dflash2_plan(7, 1, 3, true).executed == 7, "below n_min, trim after decode");
+    check(common_dflash2_plan(7, 3, 3, true).executed == 3, "cap at n_min");
+}
+
 int main() {
+    test_dflash2_width();
     test_rule();
     test_rollback_cycle();
     test_depth_buckets();

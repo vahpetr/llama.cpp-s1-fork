@@ -46,10 +46,17 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<void(void)>                 callback_idle_tick;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
     ~server_queue() { worker_stop(); }
+
+    bool idle_for_tool_prefill() {
+        std::lock_guard<std::mutex> lock(mutex_tasks);
+        return running && !worker.busy && queue_tasks.empty() &&
+               queue_tasks_deferred.empty() && queue_tasks_unhandled.empty();
+    }
 
     // Add a new task to the end of the queue
     int post(server_task && task, bool front = false);
@@ -138,6 +145,11 @@ public:
         callback_update_slots = std::move(callback);
     }
 
+    // Same thread as update_slots, no decode in progress. Never touch the queue here.
+    void on_idle_tick(std::function<void(void)> callback) {
+        callback_idle_tick = std::move(callback);
+    }
+
     // Register callback for sleeping state change; multiple callbacks are allowed
     // for example: register order cb0, cb1, cb2
     // entering sleep: queue.sleeping = true --> cb0(true) --> cb1(true) --> cb2(true)
@@ -192,7 +204,7 @@ public:
 
     // same as recv(), but have timeout in seconds
     // if timeout is reached, nullptr is returned
-    server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout);
+    server_task_result_ptr recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout, int poll_ms = 0);
 
     // single-task version of recv()
     server_task_result_ptr recv(int id_task);
@@ -241,7 +253,7 @@ struct server_response_reader {
 
     // return nullptr if should_stop() is true before receiving a result
     // note: if one error is received, it will stop further processing and return error result
-    server_task_result_ptr next(const std::function<bool()> & should_stop);
+    server_task_result_ptr next(const std::function<bool()> & should_stop, int poll_ms = 0);
 
     struct batch_response {
         bool is_terminated = false; // if true, indicates that processing was stopped before all results were received

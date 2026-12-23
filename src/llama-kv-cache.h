@@ -13,6 +13,60 @@ struct llama_hparams;
 struct llama_model;
 struct llama_context;
 
+// [TAG_SPARSE_KV] Physical prefixes only. The tensor shapes/addresses and logical
+// capacity never change. Keep one step of hysteresis across speculation rollbacks.
+struct llama_sparse_kv {
+    static constexpr uint32_t step = 8192;
+    size_t row_bytes = 512; // Muse F16, or Qwen4Exp Q8_0 (544 bytes)
+    using resize_fn = bool (*)(ggml_backend_buffer_t, size_t);
+    resize_fn resize = nullptr;
+    resize_fn check = nullptr;
+    ggml_backend_buffer_t first = nullptr;
+    uint32_t committed = 0;
+
+    // [TAG_Q38_TOOL_DELTA] Reverse exactly one tentative growth. ensure()
+    // deliberately retains the most recent page on normal speculation trims.
+    bool undo_growth(uint32_t old, uint32_t live, uint32_t capacity) {
+        if (!resize || !old || old % step || old > capacity || live > old) {
+            return false;
+        }
+        if (old == committed) { return true; }
+        if (committed > capacity || committed < old || committed - old != step ||
+                !resize(first, size_t(old) * row_bytes)) { return false; }
+        committed = old;
+        return true;
+    }
+
+    bool admit(uint32_t cells, uint32_t capacity, uint32_t pad) const {
+        if (!resize) {
+            return true;
+        }
+        if (cells > capacity || capacity % step != 0 || !pad || step % pad != 0) {
+            return false;
+        }
+        return cells <= committed || (check && check(first, size_t((cells - 1)/step + 1)*step*row_bytes));
+    }
+
+    bool ensure(uint32_t cells, uint32_t capacity, uint32_t pad) {
+        if (!resize) {
+            return true;
+        }
+        if (cells > capacity || capacity % step != 0 || !pad || step % pad != 0) {
+            return false;
+        }
+        // step is a multiple of the FA padding. Cover the entire padded tail, too.
+        const uint32_t want = cells ? ((cells - 1)/step + 1)*step : 0;
+        if (want == committed || (want && want < committed && committed - want == step)) {
+            return true;
+        }
+        if (!resize(first, size_t(want)*row_bytes)) {
+            return false;
+        }
+        committed = want;
+        return true;
+    }
+};
+
 // the KQ-mask fill over explicit cells - the body of llama_kv_cache::set_input_kq_mask, as a free
 // function so tests can run it on synthetic cells. data: [n_kv, n_tps, 1, n_stream] of type (F16/F32)
 void llama_kv_cells_fill_kq_mask(
@@ -57,6 +111,8 @@ llama_kqvis_prof_fill & llama_kqvis_prof_fill_tls();
 //
 
 class llama_kv_cache : public llama_memory_i {
+    friend struct llama_q38_image;
+    friend struct llama_muse_slot;
 public:
     struct stream_copy_info {
         bool empty() const {
@@ -250,6 +306,12 @@ public:
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
+    bool sparse_prepare(const slot_info * sinfos, size_t count);
+    uint32_t sparse_resident() const { return sparse.committed; }
+    bool sparse_enabled() const { return sparse.resize != nullptr; }
+    bool sparse_admit(uint32_t cells) const { return sparse.admit(cells, get_size(), n_pad); }
+    bool sparse_stage_restore(uint32_t cells, size_t remaining, bool * allocation = nullptr);
+
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 
     // find a slot of kv cells that can hold the ubatch
@@ -368,6 +430,8 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+    llama_sparse_kv sparse;
+    bool seq_rm_impl(llama_seq_id seq_id, llama_pos p0, llama_pos p1, bool keep_resident);
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

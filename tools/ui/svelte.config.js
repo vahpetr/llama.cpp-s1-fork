@@ -10,6 +10,8 @@ const config = {
 	extensions: ['.svelte', '.svx'],
 
 	kit: {
+		// A version must be unique per released bundle. Pin this optional build for offline replay.
+		...(process.env.Q38_UI_VERSION ? { version: { name: process.env.Q38_UI_VERSION } } : {}),
 		adapter: adapter({
 			assets: outDir,
 			fallback: 'index.html',

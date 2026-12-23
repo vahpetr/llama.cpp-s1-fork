@@ -3,6 +3,16 @@
 // (vocab-only load; skipped with a note when the GGUF / .tok files are absent, CACHE_ALIGN_REQUIRE_REAL=1 = fail)
 #include "server-cache-align.h"
 #include "server-common.h"
+#include "server-context.h"
+#include "server-task.h"
+#include "server-tool-prefill.h"
+#include "server-slot-restore.h"
+#include <sstream>
+#include "../ggml/src/ggml-vulkan/submit-guard.hpp"
+#include "server-ckpt-buffer.h"
+#include "../src/llama-gdn-admission.h"
+#include "../src/llama-kv-cache.h"
+#include "../src/llama-q38-tool.h"
 #include "chat.h"
 #include "common.h"
 #include "llama.h"
@@ -353,6 +363,62 @@ static mtmd_input_chunk * audio_chunk(uint32_t n_tokens, const std::string & id)
     return mtmd_input_chunk_load(b.data(), b.size());
 }
 
+// [TAG_MUSE_SWA_APPEND] Same text LCP, position ranges and slot-local
+// provenance as the server. Any uncertainty must keep the checkpoint path.
+static void test_swa_append() {
+    const auto text = [](int n) { return server_tokens(llama_tokens(n, HELLO), true); };
+    for (int n : { 1, 575, 1087, 2047, 2048, 2049, 32831 }) {
+        server_prompt p;
+        p.tokens = text(n);
+        p.mark_swa_live(true, 0);
+        const auto next = text(n + 512);
+        const int lcp = p.tokens.get_common_prefix(next);
+        CHECK(p.can_append_swa(next, lcp, 2048, n, 0, n-1, 0, n-1) == (n <= 2048));
+        CHECK(!p.can_append_swa(next, lcp, 0, n, 0, n-1, 0, n-1));
+        CHECK(!p.can_append_swa(next, lcp, 2048, n, 1, n-1, 0, n-1)); // wrapped target
+        CHECK(!p.can_append_swa(next, lcp, 2048, n, 0, n-1, 1, n-1)); // wrapped draft
+        CHECK(!p.can_append_swa(next, lcp, 2048, n, 0, n, 0, n-1));   // untrimmed target
+        CHECK(!p.can_append_swa(next, lcp, 2048, n, 0, n-1, 0, n-2)); // missing draft tail
+        CHECK(!p.can_append_swa(next, lcp, 2048, n+1, 0, n-1, 0, n-1));
+        CHECK(!p.can_append_swa(p.tokens, n, 2048, n, 0, n-1, 0, n-1)); // identical: re-evaluate logits
+    }
+
+    server_prompt p;
+    p.tokens = text(575);
+    const auto next = text(1087);
+    auto eligible = [&]() { return p.can_append_swa(next, 575, 2048, 575, 0, 574, 0, 574); };
+    CHECK(!eligible()); // restored states do not inherit live provenance
+    p.mark_swa_live(true, 507);
+    CHECK(!eligible()); // old checkpoint
+    p.mark_swa_live(true, 0);
+    CHECK(eligible());
+    auto divergent = text(574);
+    divergent.push_back(WORLD);
+    divergent.push_back(HELLO);
+    CHECK(!p.can_append_swa(divergent, p.tokens.get_common_prefix(divergent), 2048, 574, 0, 574, 0, 574));
+    auto media_input = text(575);
+    mtmd::input_chunk_ptr chunk(audio_chunk(3, "append"));
+    CHECK(chunk);
+    if (chunk) {
+        media_input.push_back(chunk.get());
+        CHECK(!p.can_append_swa(media_input, 575, 2048, 575, 0, 574, 0, 574));
+    }
+    p.partial = true; CHECK(!eligible()); p.partial = false;
+    p.noncanonical = true; CHECK(!eligible()); p.noncanonical = false;
+    p.draft_gap = 1; CHECK(!eligible()); p.draft_gap = 0;
+    p.adopted_from = "other"; CHECK(!eligible()); p.adopted_from.clear();
+    CHECK(p.clone().swa_live_n == 0);
+    p.mark_swa_live(false, 575); CHECK(!eligible()); // cancel
+    p.mark_swa_live(true, 0); CHECK(eligible());
+    p.clear();
+    p.tokens = text(575);
+    CHECK(!eligible()); // identical /slots restore including a valid draft appendix
+    p.mark_swa_live(true, 0);
+    p.tokens = text(1087);
+    p.mark_swa_live(true, 575);
+    CHECK(p.swa_live_n == 1087); // a second live append
+}
+
 static void media() {
     const auto v = toy_vocab();
     const auto d = toy_delims();
@@ -569,7 +635,497 @@ static int real_cases() {
     return rc;
 }
 
+// Earlier generated turns can render the same bytes under a different BPE
+// segmentation. An incomplete tool result must prove the entire live prefix.
+static void test_tool_prefix_alignment() {
+    const auto v = toy_vocab();
+    const auto d = toy_delims();
+    task_params prev;
+    prev.cache_align_active = prev.cache_align_from_text = true;
+    prev.message_delimiters = d;
+    constexpr size_t reply = 20688;
+    llama_tokens C(639, X), N = C;
+    for (int k = 0; k < 8; ++k) {
+        C.push_back(BOX2);
+        N.insert(N.end(), { BOX, BOX });
+        for (auto * rows : { &C, &N }) {
+            rows->insert(rows->end(), { IM_END, NL, IM_START, USER, NL, HELLO, IM_END, NL, IM_START, ASSISTANT });
+        }
+    }
+    C.resize(20728, X);
+    N.resize(C.size()+8, X);
+    N.push_back(IM_END);
+    N.resize(N.size()+6500, X);
+    const auto align = [&](const llama_tokens & in, bool block = true, bool delta = true) {
+        return server_tool_prefill::align_tool_prefix(C, in, reply, block, delta, &v, prev, d);
+    };
+    const auto good = align(N);
+    const auto & m = good.match;
+    CHECK(!good.reason && m.n_lcp == 639 && m.n_lcp < reply && m.aligned());
+    CHECK(m.n_c == C.size() && m.n_n == C.size()+8 && m.n_tried == 0);
+    const auto S = server_cache_align_splice(C, N, m);
+    CHECK(spans_match(d, N, S, m) && bytes_of(v, N) == bytes_of(v, S));
+    CHECK(std::equal(C.begin(), C.end(), S.begin()));
+    CHECK(std::equal(N.begin()+m.n_n, N.end(), S.begin()+m.n_c));
+    CHECK(align(N, false).reason && align(N, true, false).reason);
+    CHECK(!align(S).reason && align(S).match.n_n == C.size());
+    auto edit = N;
+    edit[12] = WORLD;
+    CHECK(align(edit).reason);
+    edit = N;
+    edit.erase(edit.begin()+641);
+    edit.insert(edit.begin()+641, { LT, BAR, IM, UEND, BAR_GT });
+    CHECK(bytes_of(v, edit) == bytes_of(v, N) && align(edit).reason);
+    edit = N;
+    edit.resize(C.size()+8+2*server_tool_prefill::pp);
+    CHECK(align(edit).reason);
+    prev.cache_align_from_text = false;
+    CHECK(align(N).reason);
+    prev.cache_align_from_text = true;
+    prev.cache_align_active = false;
+    CHECK(align(N).reason);
+    prev.cache_align_active = true;
+    prev.message_delimiters.delimiters[0].role = COMMON_CHAT_ROLE_USER;
+    CHECK(align(N).reason);
+    prev.message_delimiters = {};
+    CHECK(align(N).reason);
+    fprintf(stdout, "tool_prefix_align raw=%zu reply=%zu live=%zu input=%zu reason=%d\n",
+            m.n_lcp, reply, m.n_c, m.n_n, good.reason);
+}
+
+static void test_slot_restore() {
+    namespace sr = server_slot_restore;
+    const json good = {{"filename","a.bin"}, {"expected_tokens",2}};
+    CHECK(sr::expected(good) == 2);
+    for (auto bad : json::array({0,-1,1.0,true,"2",2147483648ULL,UINT64_MAX,nullptr})) {
+        auto body = good;
+        body["expected_tokens"] = bad;
+        CHECK(!sr::expected(body));
+    }
+    CHECK(!sr::expected(json{{"filename","a.bin"}}));
+    auto extra = good;
+    extra["action"] = "restore";
+    CHECK(!sr::expected(extra));
+    const auto accepts = [](llama_tokens head, size_t words, bool media = false) {
+        std::istringstream f(std::string(reinterpret_cast<const char *>(head.data()), head.size()*sizeof(llama_token)));
+        return sr::matches_count(f, words, 2, media);
+    };
+    CHECK(accepts({1,2}, 2) && !accepts({1,2}, 6));
+    const llama_tokens header = {LLAMA_TOKEN_NULL, SERVER_TOKENS_STATE_VERSION, 2, 1, 2, 0};
+    CHECK(accepts(header, 6) && !accepts(header, 2) && !accepts(header, 7));
+    CHECK(accepts(header, 6, true) && !accepts(header, UINT32_MAX, true) && !accepts(header, 5, true));
+    // Synthetic envelope only. The model deserializer still checks the chunk itself.
+    llama_tokens media = {LLAMA_TOKEN_NULL, SERVER_TOKENS_STATE_VERSION, 2, LLAMA_TOKEN_NULL, 2, 1, 0, 3, 123};
+    CHECK(accepts(media, 9, true) && !accepts(media, 9) && !accepts(media, 10, true));
+    media[7] = 5;
+    CHECK(!accepts(media, 9, true));
+    media[5] = 3;
+    CHECK(!accepts(media, 9, true));
+    CHECK(!accepts({LLAMA_TOKEN_NULL,SERVER_TOKENS_STATE_VERSION,3}, 6, true));
+    CHECK(!accepts({LLAMA_TOKEN_NULL,SERVER_TOKENS_STATE_VERSION}, 6, true));
+    CHECK(!accepts({LLAMA_TOKEN_NULL,99,2}, 6));
+    sr::refusal conflict;
+    CHECK(conflict.is_stop() && !conflict.is_error());
+    printf("restore_if_empty: typed count, packed text, media header, legacy and terminal rejection checked\n");
+}
+
+// No model, tensor layout or hardware assumption in the transaction contract.
+static void test_memory_transaction() {
+    using result = llama_memory_tx_result;
+    struct fake final : llama_memory_append_backend {
+        int state = 1, writes = 0;
+        bool capture = true, throw_write = false, verify = true;
+        bool capture_after() override { return capture && state == 2; }
+        bool matches_before() override { return state == 1; }
+        bool restore_verified(bool after) override {
+            ++writes;
+            state = after ? 2 : 1;
+            if (after && throw_write) { throw 1; }
+            return verify;
+        }
+        stats usage() const override { return {}; }
+    };
+    auto yes = [] { return true; };
+    auto no = [] { return false; };
+    auto unsupported = llama_memory_begin_append(nullptr, nullptr, 1, 2, true);
+    CHECK(!unsupported && !unsupported.ready());
+    CHECK(unsupported.prepare(yes, yes, yes) == result::rejected);
+    CHECK(unsupported.adopt(yes, yes) == result::rejected);
+    for (int mode = 0; mode <= 12; ++mode) {
+        auto backend = std::make_unique<fake>();
+        auto & mem = *backend;
+        llama_memory_transaction tx(std::move(backend));
+        mem.capture = mode != 5;
+        mem.verify = mode != 6;
+        const auto status = tx.prepare([&] {
+            mem.state = 2;
+            if (mode == 1) { throw 1; }
+            return mode != 2;
+        }, yes, [&] {
+            if (mode == 3) { throw 1; }
+            return mode != 4;
+        });
+        CHECK(mem.state == 1 && mem.writes == 1);
+        CHECK(status == (mode == 0 || mode >= 7 ? result::prepared :
+                         mode <= 2 || mode == 5 ? result::rejected : result::invalid));
+        CHECK(tx.prepare(yes, yes, yes) == result::rejected);
+        if (!tx.ready()) {
+            CHECK(tx.adopt(yes, yes) == result::rejected && mem.writes == 1);
+            continue;
+        }
+        if (mode == 7) { continue; } // discard a prepared trial, already restored
+        if (mode == 8) { mem.state = 3; } // intervening mutation must survive
+        mem.throw_write = mode == 9;
+        auto owner = std::move(tx);
+        CHECK(!tx.ready() && tx.adopt(yes, yes) == result::rejected);
+        const auto applied = owner.adopt([&] {
+            if (mode == 10) { throw 1; }
+            return mode < 11;
+        }, [&] { return mode != 12; });
+        CHECK(applied == (!mode ? result::applied : mode == 12 ? result::invalid : result::rejected));
+        CHECK(mem.state == (!mode ? 2 : mode == 8 ? 3 : 1));
+        CHECK(owner.adopt(yes, no) == result::rejected);
+        CHECK(mem.writes == (!mode ? 2 : mode == 8 ? 1 : 3));
+    }
+    printf("append transaction: unsupported, abort, mismatch, exceptions, invalid and single use checked\n");
+}
+
+static void test_tool_prefill() {
+    namespace pf = server_tool_prefill;
+    const auto text = [](int n) { return server_tokens(llama_tokens(n, HELLO), true); };
+    constexpr int n = 4096;
+    auto live = text(n);
+    auto ext = text(n + 1029);
+    CHECK(pf::extends(live, ext, 8192));
+    CHECK(!pf::extends(live, text(n + 1028), 8192));
+    CHECK(!pf::extends(live, ext, n + 1029));
+    CHECK(!pf::extends(text(2048), ext, 8192));
+    using mode = llama_gdn_save_mode;
+    constexpr uint64_t mib = 1024u * 1024u;
+    const llama_gdn_heap heaps[] = { { 620*mib, 1*mib, true }, { 620*mib, 500*mib, false } };
+    const uint64_t avail = llama_gdn_heaps_free(heaps, 2, true);
+    CHECK(llama_gdn_save_decision(avail, 108*mib, 512*mib, false) == mode::in_place);
+    CHECK(llama_gdn_save_decision(avail, 108*mib, 512*mib, true) == mode::skip);
+    CHECK(llama_gdn_save_decision(avail+mib, 108*mib, 512*mib, true) == mode::copy);
+    CHECK(llama_gdn_save_decision(0, 108*mib, 512*mib, true) == mode::skip);
+
+    pf::qwen_hint hint;
+    hint.live = live.get_raw_tokens();
+    hint.checkpoint.update_pos(n, n-1, n-1);
+    hint.owner = std::string(32, 'b');
+    hint.until = 110;
+    server_task real(SERVER_TASK_TYPE_COMPLETION);
+    real.id = 10;
+    real.id_slot = 0;
+    real.params.cache_prompt = true;
+    real.params.cache_align_active = true;
+    real.params.res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+    real.params.tool_confirm = std::string(32, 'c');
+    real.tokens = text(n + 128);
+    CHECK(!hint.attach(real, 101));
+    real.params.tool_confirm = hint.owner;
+    CHECK(!hint.attach(real, 111));
+    real.params.cache_prompt = false;
+    CHECK(!hint.attach(real, 101));
+    real.params.cache_prompt = true;
+    real.id_slot = 1;
+    CHECK(!hint.attach(real, 101));
+    real.id_slot = 0;
+    CHECK(hint.attach(real, 101));
+    CHECK(!hint.attach(real, 101));
+    CHECK(hint.matches(real, 105, n, n-1, n-1));
+    CHECK(!hint.matches(real, 111, n, n-1, n-1));
+    CHECK(!hint.matches(real, 105, n-1, n-1, n-1));
+    CHECK(!hint.matches(real, 105, n, n-1, n));
+    real.id++;
+    CHECK(!hint.matches(real, 105, n, n-1, n-1));
+    real.id--;
+    real.tokens = text(n + 512);
+    CHECK(hint.matches(real, 105, n, n-1, n-1));
+    hint.live.back() = WORLD;
+    CHECK(!hint.matches(real, 105, n, n-1, n-1));
+    auto changed = ext.get_raw_tokens();
+    changed[n-1] = WORLD;
+    CHECK(!pf::extends(live, server_tokens(std::move(changed), true), 8192));
+    CHECK(pf::ticket(std::string(32, 'd')) && !pf::ticket(std::string(33, 'd')) && !pf::ticket(""));
+    CHECK(common_mtp_image::valid_shape(10240, 2048, 2048u*10240));
+    CHECK(!common_mtp_image::valid_shape(10240, 2049, 2049u*10240));
+    CHECK(!common_mtp_image::valid_shape(10240, 2048, 2048u*10240-1));
+    CHECK(!common_mtp_image::valid_shape(1024, 2048, 2048u*1024));
+    int checks = 0;
+    const auto yes = [&] { ++checks; return true; };
+    const auto no = [&] { ++checks; return false; };
+    CHECK(pf::delta_capability(false, true, 256, yes, yes).is_null() && checks == 0);
+    CHECK(pf::delta_capability(true, true, 0, yes, yes).is_null() && checks == 0);
+    CHECK(pf::delta_capability(true, false, 256, yes, yes).is_null() && checks == 0);
+    CHECK(pf::delta_capability(true, true, 256, no, yes).is_null() && checks == 1);
+    CHECK(pf::delta_capability(true, true, 256, yes, no).is_null() && checks == 3);
+    auto cap = pf::delta_capability(true, false, 0, yes, no);
+    CHECK(checks == 4 && cap.size() == 5 && cap.at("version") == 1 && cap.at("mode") == "delta" &&
+          cap.at("batch_rows") == 2048 && cap.at("max_prefix") == 520191 && cap.at("cancel") == false);
+    cap["cancel"] = true;
+    CHECK(pf::delta_capability(true, true, 256, yes, yes) == cap && checks == 6);
+    // Use the route's actual serializer. No live model, server, or operator settings.
+    server_chat_params chat = {};
+    chat.tmpls = common_chat_templates_init(nullptr, "chatml");
+    common_params params;
+    params.n_parallel = 1;
+    params.use_jinja = true;
+    server_context_meta fixture {
+        "fixture-build", cap, "unit-model", {}, {}, "/models/fixture.gguf", false, false, false, false,
+        json{{"q38ToolPrefill", true}, {"q38ToolAdaptive", true}, {"q38ToolAdaptiveStats", true}},
+        1048576, LLAMA_POOLING_TYPE_NONE,
+        chat, json{{"supports_tools", true}, {"supports_tool_calls", true}},
+        "", "", 0, 0, 0, 0, 0, 0, {}, LLAMA_VOCAB_TYPE_NONE, 0, 1048576, 0, 0, 0, "fixture",
+        false, "", "draft-mtp", 5,
+    };
+    const auto bytes = fixture.to_props(params, false).dump();
+    const auto parsed = json::parse(bytes);
+    CHECK(parsed.at("tool_prefill") == cap && parsed.at("total_slots") == 1);
+    CHECK(!fixture.to_props(params, true).contains("tool_prefill"));
+    CHECK(!parsed.contains("slot_restore_if_empty"));
+    params.endpoint_slots = true;
+    params.slot_save_path = "/slots/";
+    CHECK(fixture.to_props(params, false).at("slot_restore_if_empty").at("version") == 1);
+    CHECK(!fixture.to_props(params, true).contains("slot_restore_if_empty"));
+    params.endpoint_slots = false;
+    CHECK(!fixture.to_props(params, false).contains("slot_restore_if_empty"));
+    fixture.tool_prefill = nullptr;
+    CHECK(!fixture.to_props(params, false).contains("tool_prefill"));
+    printf("tool_prefill_props=%s\n", bytes.c_str());
+
+    CHECK(pf::qwen_range(520191, 4097, true) && !pf::qwen_range(520192, 4097, true));
+    CHECK(!llama_memory_supports_delta(nullptr, nullptr) && !llama_submit_guard_supported(nullptr, 256));
+    CHECK(!common_mtp_image::supported(nullptr));
+    CHECK(pf::qwen_range(6144, 4097) && pf::qwen_range(3013, 4636));
+    CHECK(!pf::qwen_range(6145, 4608) && !pf::qwen_range(3013, 4096));
+    CHECK(!pf::qwen_range(0, 4608) && !pf::qwen_range(257, 32769));
+    CHECK(!pf::qwen_range(1, 4096, true) && !pf::qwen_range(1, 32769, true));
+    CHECK(pf::qwen_range(524288 - 4608, 4608, true) && !pf::qwen_range(524288 - 4607, 4608, true));
+    CHECK(!llama_q38_tool::growth(0, 8192, 8192) && !llama_q38_tool::growth(8193, 8192, 16384));
+    CHECK(!llama_q38_tool::growth(8191, 8192, 8192) && !llama_q38_tool::growth(8191, 8192, 24576));
+    CHECK(!llama_q38_tool::growth(8192, 8191, 16384) && llama_q38_tool::growth(8192, 16384, 16384));
+    for (int h : { 6144,6145,8191,8192,8193,32768,63487,63488,63489,65535,65536,65537,67647,131072,262144 }) {
+        CHECK(pf::qwen_range(h, 4608, true));
+        CHECK(llama_q38_tool::route_qsa(h) == (h + 2048 >= 65536));
+        llama_sparse_kv pages;
+        pages.row_bytes = 544;
+        pages.resize = [](ggml_backend_buffer_t, size_t size) { return size > 0 && size % (544 * 8192) == 0; };
+        pages.check = pages.resize;
+        constexpr uint32_t max_cells = 1048576;
+        CHECK(pages.ensure(h, max_cells, 256));
+        const uint32_t old = pages.committed;
+        CHECK(pages.admit(h + pf::pp, max_cells, 256) && pages.committed == old);
+        CHECK(pages.ensure(h + pf::pp, max_cells, 256));
+        const uint32_t grown = pages.committed;
+        CHECK(llama_q38_tool::growth(h, old, grown));
+        CHECK(pages.ensure(h, max_cells, 256) && pages.committed == grown); // normal hysteresis
+        CHECK(pages.undo_growth(old, h, max_cells) && pages.committed == old);
+        CHECK(pages.ensure(h + pf::pp, max_cells, 256) && pages.committed == grown);
+        auto resize = pages.resize;
+        pages.resize = [](ggml_backend_buffer_t, size_t) { return false; };
+        CHECK(pages.undo_growth(old, h, max_cells) == (old == grown));
+        CHECK(pages.committed == grown && !pages.undo_growth(old, old + 1, max_cells));
+        pages.resize = resize;
+        CHECK(pages.undo_growth(old, h, max_cells) && pages.committed == old);
+    }
+    auto prefix = live.get_raw_tokens();
+    hint.live.clear();
+    hint.previous = 77;
+    hint.generation = 101;
+    CHECK(hint.matches(real, 105, n, n-1, n-1, &prefix, 101, 77));
+    CHECK(!hint.matches(real, 105, n, n-1, n-1, &prefix, 102, 77));
+    CHECK(!hint.matches(real, 105, n, n-1, n-1, &prefix, 101, 78));
+    prefix[100] = WORLD;
+    CHECK(!hint.matches(real, 105, n, n-1, n-1, &prefix, 101, 77));
+    prefix[100] = HELLO;
+    hint.cancelled = std::make_shared<std::atomic_bool>(true);
+    CHECK(!hint.matches(real, 105, n, n-1, n-1, &prefix, 101, 77));
+    hint.request = -1;
+    CHECK(!hint.attach(real, 101));
+    printf("Q38 delta: generation, ownership, cancellation, page rollback and QSA depth checked\n");
+    pf::qwen_block q;
+    q.ids.assign(pf::pp, HELLO);
+    auto b = llama_batch_init(pf::pp, 0, 1);
+    b.n_tokens = pf::pp;
+    for (int i = 0; i < pf::pp; ++i) {
+        b.token[i] = HELLO;
+        b.pos[i] = 3013 + i;
+        b.n_seq_id[i] = 1;
+        b.seq_id[i][0] = 0;
+        b.logits[i] = 0;
+    }
+    CHECK(q.same_rows(3013, b));
+    b.token[12] = WORLD;
+    CHECK(!q.same_rows(3013, b));
+    b.token[12] = HELLO;
+    b.pos[pf::pp-1]--;
+    CHECK(!q.same_rows(3013, b));
+    b.pos[pf::pp-1]++;
+    b.seq_id[100][0] = 1;
+    CHECK(!q.same_rows(3013, b));
+    b.seq_id[100][0] = 0;
+    b.logits[0] = 1;
+    CHECK(!q.same_rows(3013, b));
+    b.logits[0] = 0;
+    b.n_tokens--;
+    CHECK(!q.same_rows(3013, b));
+    llama_batch_free(b);
+    test_memory_transaction();
+    printf("Q38 trial: bounds, carry shape, full native rows, cancellation, exceptions and rollback checked\n");
+    auto messages = json::parse(R"([{"role":"user","content":"task"},{"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]},{"role":"tool","tool_call_id":"a","content":"first"}])");
+    CHECK(pf::tool_prefix(messages));
+    messages[1]["tool_calls"][1]["id"] = "a";
+    CHECK(!pf::tool_prefix(messages));
+    messages[1]["tool_calls"][1]["id"] = "";
+    CHECK(!pf::tool_prefix(messages));
+    messages[1]["tool_calls"][1]["id"] = 2;
+    CHECK(!pf::tool_prefix(messages));
+    messages[1]["tool_calls"][1]["id"] = "b";
+    CHECK(pf::tool_prefix(messages));
+    messages[2]["tool_call_id"] = "b";
+    CHECK(!pf::tool_prefix(messages));
+    messages[2]["tool_call_id"] = "a";
+    messages[0]["content"] = json::parse(R"([{"type":"image_url"}])");
+    CHECK(!pf::tool_prefix(messages));
+    messages[0]["content"] = "task";
+    messages.push_back(json::parse(R"({"role":"tool","tool_call_id":"b","content":"last"})"));
+    CHECK(!pf::tool_prefix(messages));
+}
+
+static void test_ckpt_buffer() {
+    const auto victim = []() {
+        common_prompt_checkpoint c = {};
+        c.id_task = 7;
+        c.update_pos(101, 100, 100);
+        c.data_tgt.resize(257, 0xab);
+        c.data_spec = { 7, 8 };
+        c.flags_tgt = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+        return c;
+    };
+    for (int kind = 0; kind < 6; ++kind) {
+        server_ckpt_buffer spare;
+        auto old = victim();
+        if (kind == 0) { old.id_task = SERVER_SLOT_FILE_CKPT_ID_TASK; }
+        if (kind == 1) { old.foreign_unverified = true; }
+        if (kind == 2) { old.flags_tgt |= LLAMA_STATE_SEQ_FLAGS_ON_DEVICE; }
+        if (kind == 3) { old.flags_tgt = 0; }
+        if (kind == 4) { old.data_dft.push_back(9); }
+        if (kind == 5) { old.flags_dft = LLAMA_STATE_SEQ_FLAGS_ON_DEVICE; }
+        spare.take_discarded(old);
+        CHECK(spare.bytes.empty() && old.data_tgt.size() == 257);
+    }
+    const auto carry = [](std::vector<uint8_t> & v) { v = { 77, 88 }; return true; };
+    const auto write = [](uint8_t * p, size_t n) {
+        for (size_t i = 0; i < n; ++i) { p[i] = (uint8_t) (1 + i); }
+        return n;
+    };
+    for (size_t n : { 256, 257, 258 }) {
+        auto old = victim();
+        const auto published = old;
+        const auto * address = old.data_tgt.data();
+        server_ckpt_buffer spare;
+        spare.take_discarded(old);
+        auto second = victim();
+        spare.take_discarded(second);
+        CHECK(old.data_tgt.empty() && spare.bytes.data() == address && !second.data_tgt.empty());
+        CHECK(spare.prepare(n) == (n == 257));
+        common_prompt_checkpoint got = {};
+        got.id_task = 9;
+        got.update_pos(201, 200, 200);
+        CHECK(spare.capture(got, write, carry));
+        std::vector<uint8_t> fresh(n);
+        write(fresh.data(), n);
+        CHECK(got.data_tgt == fresh && (n != 257 || got.data_tgt.data() == address));
+        CHECK(published.data_tgt == victim().data_tgt && old.data_spec == victim().data_spec);
+        CHECK(got.flags_tgt == LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY && got.id_task == 9 && got.n_tokens == 201);
+        CHECK(got.data_spec == std::vector<uint8_t>({77, 88}) && !got.flags_dft && got.data_dft.empty());
+    }
+    for (int kind = 0; kind < 4; ++kind) {
+        server_ckpt_buffer spare;
+        auto old = victim();
+        spare.take_discarded(old);
+        spare.prepare(kind ? 257 : 0);
+        common_prompt_checkpoint out = {};
+        bool called = false;
+        CHECK(!spare.capture(out, [&](uint8_t * p, size_t n) {
+            called = true;
+            return write(p, kind == 1 ? n-1 : n);
+        }, [&](std::vector<uint8_t> & v) { if (kind == 2) { v.push_back(1); } return kind != 2; }));
+        CHECK(called == (kind != 0) && !out.flags_tgt && out.data_tgt.empty() && out.data_spec.empty());
+    }
+    printf("checkpoint buffer: ownership, full host write, carry, flags, failed writes checked\n");
+}
+
+// Synthetic command buffers, no device, model or inference. A stop after a
+// completed submission must drain it before the next graph reuses the backend.
+static void test_submit_guard() {
+    vk_submit_guard endpoint;
+    bool cancel = false;
+    ggml_backend_submit_guard g = {};
+    g.should_abort = [](void * data) { return *static_cast<bool *>(data); };
+    g.user_data = &cancel;
+    CHECK(!endpoint.set(&g, true)); // zero cadence
+    g.node_interval = 6;
+    auto other = g;
+    int sum = 0, pending = 0, waits = 0, drained = 0;
+    const auto compute = [&](bool cancel_on_wait) {
+        int remaining = 15;
+        for (int n : {3, 4, 1, 7}) {
+            pending += n;
+            remaining -= n;
+            if (endpoint.stop(n, remaining, [&] {
+                    ++waits;
+                    sum += pending;
+                    pending = 0;
+                    cancel = cancel_on_wait;
+                }, [&] {
+                    ++drained;
+                    sum += pending;
+                    pending = 0;
+                })) {
+                return GGML_STATUS_ABORTED;
+            }
+        }
+        sum += pending;
+        pending = 0;
+        return GGML_STATUS_SUCCESS;
+    };
+    CHECK(endpoint.set(&g, true) && !endpoint.set(&other, true) && !endpoint.set(&other, false));
+    std::thread alien([&] {
+        CHECK(!endpoint.set(&g, false));
+        CHECK(!endpoint.stop(3, 12, [] { CHECK(false); }, [] { CHECK(false); }));
+    });
+    alien.join();
+    CHECK(compute(true) == GGML_STATUS_ABORTED);
+    CHECK(sum == 7 && drained == 1 && !pending && g.remaining == 8 && g.submits == 2 && g.waits == 1);
+    CHECK(endpoint.set(&g, false));
+    sum = 0;
+    CHECK(compute(true) == GGML_STATUS_SUCCESS && sum == 15 && waits == 1 && drained == 1);
+    CHECK(endpoint.set(&other, true));
+    CHECK(compute(false) == GGML_STATUS_ABORTED && !pending && drained == 2 && other.remaining == 12);
+    CHECK(endpoint.set(&other, false));
+    cancel = false;
+    sum = 0;
+    auto ok = other;
+    CHECK(endpoint.set(&ok, true));
+    CHECK(compute(false) == GGML_STATUS_SUCCESS && sum == 15 && !pending && drained == 2);
+    CHECK(endpoint.set(&ok, false));
+    auto fail = other;
+    fail.should_abort = [](void *) -> bool { throw 1; };
+    CHECK(endpoint.set(&fail, true));
+    CHECK(compute(false) == GGML_STATUS_ABORTED && !pending && drained == 3);
+    CHECK(endpoint.set(&fail, false));
+    printf("submit guard: pacing, drain, ownership, callback failure and next graph checked\n");
+}
+
 int main() {
+    test_submit_guard();
+    test_ckpt_buffer();
+    test_tool_prefix_alignment();
+    test_slot_restore();
+    test_tool_prefill();
+    test_swa_append();
     synthetic();
     coordinates();
     media();

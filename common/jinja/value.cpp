@@ -232,6 +232,33 @@ static std::string json_ensure_ascii_preserving_format(const std::string & json_
     return output;
 }
 
+// Many-to-one serialization loses individual spans. Retain the input mark if any
+// string contributes input bytes (including object keys and custom separators).
+static bool contains_input_text(const value & v, int depth = 0) {
+    if (is_val<value_string>(v)) {
+        for (const auto & part : v->val_str.parts) {
+            if (part.is_input) {
+                return true;
+            }
+        }
+    } else if (depth >= 64) {
+        return true;
+    } else if (is_val<value_array>(v)) {
+        for (const auto & item : v->as_array()) {
+            if (contains_input_text(item, depth + 1)) {
+                return true;
+            }
+        }
+    } else if (is_val<value_object>(v)) {
+        for (const auto & pair : v->as_ordered_object()) {
+            if (contains_input_text(pair.first, depth + 1) || contains_input_text(pair.second, depth + 1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static value tojson(const func_args & args) {
     args.ensure_count(1, 5);
     value val_ascii      = args.get_kwarg_or_pos("ensure_ascii", 1);
@@ -258,7 +285,7 @@ static value tojson(const func_args & args) {
     if (ensure_ascii) {
         json_str = json_ensure_ascii_preserving_format(json_str);
     }
-    return mk_val<value_string>(json_str);
+    return mk_val<value_string>(string(json_str, contains_input_text(args.get_pos(0)) || contains_input_text(val_separators)));
 }
 
 template<bool is_reject>
@@ -515,8 +542,28 @@ const func_builtins & global_builtins() {
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
             // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            args.ensure_count(2);
+            auto a = args.get_pos(0);
+            auto b = args.get_pos(1);
+            bool res = false;
+            if (!is_val<value_undefined>(a) && !is_val<value_undefined>(b)) {
+                if (is_val<value_none>(a) && is_val<value_none>(b)) {
+                    res = true;
+                } else if (is_val<value_bool>(a) && is_val<value_bool>(b)) {
+                    if (a->as_bool() == b->as_bool()) {
+                        res = true;
+                    }
+                } else if (is_val<value_int>(a) && is_val<value_int>(b)) {
+                    const int64_t x = a->as_int();
+                    // Allow comparison within small-int cache range
+                    if (x >= -5 && x <= 256 && x == b->as_int()) {
+                        res = true;
+                    }
+                } else if (a == b) {
+                    res = true;
+                }
+            }
+            return mk_val<value_bool>(res);
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;
@@ -682,7 +729,9 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string token;
             while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
                 token = str.substr(0, pos);
-                result->push_back(mk_val<value_string>(token));
+                auto item = mk_val<value_string>(token);
+                item->val_str.mark_input_based_on(val_input->val_str);
+                result->push_back(std::move(item));
                 str.erase(0, pos + delim.length());
                 --maxsplit;
             }
@@ -709,7 +758,9 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string token;
             while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
                 token = str.substr(pos + delim.length());
-                result->push_back(mk_val<value_string>(token));
+                auto item = mk_val<value_string>(token);
+                item->val_str.mark_input_based_on(val_input->val_str);
+                result->push_back(std::move(item));
                 str.erase(pos);
                 --maxsplit;
             }
@@ -746,9 +797,7 @@ const func_builtins & value_string_t::get_builtins() const {
                     }
                 }
             }
-            auto res = mk_val<value_string>(str);
-            res->val_str.mark_input_based_on(args.get_pos(0)->val_str);
-            return res;
+            return mk_val<value_string>(string(str, contains_input_text(args.get_pos(0)) || contains_input_text(args.get_pos(2))));
         }},
         {"format", [](const func_args & args) -> value {
             value val_input = args.get_pos(0);
@@ -944,10 +993,6 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args &) {
-    throw not_implemented_exception("Array unique builtin not implemented");
-}
-
 const func_builtins & value_array_t::get_builtins() const {
     static const func_builtins builtins = {
         {"default", default_value},
@@ -1027,8 +1072,8 @@ const func_builtins & value_array_t::get_builtins() const {
                 throw raised_exception("join() attribute must be string or integer");
             }
             const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
-            std::string result;
+            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
+            string result;
             for (size_t i = 0; i < arr.size(); ++i) {
                 value val_arr = arr[i];
                 if (!attribute->is_undefined()) {
@@ -1041,9 +1086,9 @@ const func_builtins & value_array_t::get_builtins() const {
                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                     throw raised_exception("join() can only join arrays of strings or numerics");
                 }
-                result += val_arr->as_string().str();
+                result.append(val_arr->as_string());
                 if (i < arr.size() - 1) {
-                    result += delim;
+                    result.append(delim);
                 }
             }
             return mk_val<value_string>(result);
@@ -1191,7 +1236,44 @@ const func_builtins & value_array_t::get_builtins() const {
             }
             return result;
         }},
-        {"unique", array_unique_not_implemented},
+        {"unique", [](const func_args & args) -> value {
+            args.ensure_count(1, 3);
+            args.ensure_vals<value_array>();
+            value val       = args.get_pos(0);
+            value val_case  = args.get_kwarg_or_pos("case_sensitive", 1);
+            value attribute = args.get_kwarg_or_pos("attribute",      2);
+            const bool case_sensitive = val_case->as_bool();
+            value undef = mk_val<value_undefined>();
+            std::vector<value> result;
+            std::vector<value> seen;
+            for (const auto & item : val->as_array()) {
+                value key = item;
+                if (!attribute->is_undefined()) {
+                    if (is_val<value_int>(attribute) && is_val<value_array>(item)) {
+                        key = item->at(attribute->as_int(), undef);
+                    } else if (is_val<value_object>(item)) {
+                        key = item->at(attribute, undef);
+                    } else {
+                        key = undef;
+                    }
+                }
+                if (!case_sensitive && is_val<value_string>(key)) {
+                    key = mk_val<value_string>(key->as_string().lowercase());
+                }
+                bool dup = false;
+                for (const auto & s : seen) {
+                    if (value_compare(s, key, value_compare_op::eq)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    seen.push_back(key);
+                    result.push_back(item);
+                }
+            }
+            return mk_val<value_array>(std::move(result));
+        }},
     };
     return builtins;
 }
@@ -1379,7 +1461,7 @@ static value from_json(const common_json & j, bool mark_input) {
     } else if (j.is_object()) {
         auto obj = mk_val<value_object>();
         for (auto it = j.begin(); it != j.end(); ++it) {
-            obj->insert(it.key(), from_json(it.value(), mark_input));
+            obj->insert(mk_val<value_string>(string(it.key(), mark_input)), from_json(it.value(), mark_input));
         }
         return obj;
     } else {

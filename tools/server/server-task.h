@@ -3,6 +3,7 @@
 #include "common.h"
 #include "llama.h"
 
+#include <atomic>
 #include <string>
 #include <unordered_set>
 #include <list>
@@ -93,6 +94,9 @@ struct task_params {
     // realtime control (SERVER_TASK_TYPE_CONTROL)
     std::string        control_action;
     std::string        control_cmpl_id;
+    // One-time owner proofs, never serialized by task_params::to_json.
+    std::string        tool_ticket;
+    std::string        tool_confirm;
 
     // per-request parameters for chat parsing
     common_chat_parser_params chat_parser_params;
@@ -158,6 +162,9 @@ struct server_task {
     // used by SERVER_TASK_TYPE_CANCEL
     int id_target = -1;
     int id_slot   = -1;
+    // Control disconnects are detected by the HTTP reader. The compute
+    // thread never accesses the HTTP request or its socket.
+    std::shared_ptr<std::atomic_bool> tool_cancel;
 
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;
@@ -180,6 +187,7 @@ struct server_task {
     // used by SERVER_TASK_TYPE_SLOT_SAVE, SERVER_TASK_TYPE_SLOT_RESTORE, SERVER_TASK_TYPE_SLOT_ERASE
     struct slot_action {
         int id_slot;
+        int expected_tokens = 0; // positive only for restore_if_empty
         std::string filename;
         std::string filepath;
     };
@@ -703,6 +711,27 @@ struct server_prompt {
     bool    last_stop_finished = false;
     int32_t last_reply_start   = -1;
 
+    // [TAG_MUSE_SWA_APPEND] Proof of a completed, contiguous live generation.
+    // Never copied to a checkpoint, file or clone. Slot restore calls clear().
+    int32_t swa_live_n = 0;
+
+    void mark_swa_live(bool completed, int32_t cached) {
+        const bool continuous = cached == 0 || (swa_live_n > 0 && cached == swa_live_n);
+        swa_live_n = completed && continuous && !partial && !draft_partial() && !noncanonical &&
+                     adopted_from.empty() && !tokens.has_media() ? n_tokens() : 0;
+    }
+
+    // prefix is the exact token LCP (no reuse shifts). Rewinding either
+    // sequence, even by one token for prompt logits, takes the normal path.
+    bool can_append_swa(const server_tokens & input, int32_t prefix, int32_t window, llama_pos next,
+                        llama_pos tgt_min, llama_pos tgt_max, llama_pos dft_min, llama_pos dft_max) const {
+        return prefix > 0 && prefix <= window && prefix == swa_live_n && prefix == n_tokens() &&
+               (size_t) prefix < input.size() && next == prefix &&
+               tgt_min == 0 && dft_min == 0 && tgt_max == next - 1 && dft_max == next - 1 &&
+               !partial && !draft_partial() && !noncanonical && adopted_from.empty() &&
+               !tokens.has_media() && !input.has_media();
+    }
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
@@ -714,6 +743,7 @@ struct server_prompt {
         adopted_from.clear();
         last_stop_finished = false;
         last_reply_start   = -1;
+        swa_live_n = 0;
     }
 
     // [TAG_TURN_BOUNDARY] a user message of this prompt starts at or after pos: a whole later turn lies there
@@ -742,6 +772,7 @@ struct server_prompt {
             adopted_from,
             last_stop_finished,
             last_reply_start,
+            0, // swa_live_n is local to the original slot
         };
     }
 };

@@ -33,7 +33,9 @@ add_library(llama
             llama-memory-hybrid-iswa.cpp
             llama-memory-hybrid-idx.cpp
             llama-memory-recurrent.cpp
+            llama-q38-tool.cpp
             llama-mmap.cpp
+            llama-muse-slot.cpp
             llama-model-loader.cpp
             llama-model-saver.cpp
             llama-model.cpp

@@ -142,6 +142,8 @@ public:
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
 
+    ggml_tensor * dflash_rows = nullptr; // I32 [n_tokens] for SET_ROWS or GET_ROWS
+
     const int64_t n_embd = 0;
 };
 
@@ -867,6 +869,9 @@ struct llm_graph_params {
     ggml_tensor * mtp_read  = nullptr;
     int64_t mtp_read_offset = 0;
 
+    ggml_tensor * dflash_write = nullptr;
+    ggml_tensor * dflash_read  = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -935,6 +940,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             mtp_write == other.mtp_write && mtp_read == other.mtp_read && mtp_read_offset == other.mtp_read_offset &&
+            dflash_write == other.dflash_write && dflash_read == other.dflash_read &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
             arch  == other.arch  &&
             gtype == other.gtype &&
@@ -1467,6 +1473,7 @@ struct llm_graph_context {
     // sampling (backend sampling)
     //
 
+    void build_dflash_rows(ggml_tensor * rows) const;
     void build_sampling() const;
 
     //

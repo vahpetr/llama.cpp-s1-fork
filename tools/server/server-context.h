@@ -14,7 +14,10 @@
 struct server_context_impl; // private implementation
 
 struct server_context_meta {
+    json to_props(const common_params & params, bool is_sleeping) const;
+
     std::string build_info;
+    json tool_prefill; // immutable after startup, absent if unsupported
     std::string model_name;
     std::set<std::string> model_aliases;
     std::set<std::string> model_tags;
@@ -174,7 +177,8 @@ private:
             server_task_type type,
             const json & data,
             const std::vector<raw_buffer> & files,
-            task_response_type res_type);
+            task_response_type res_type,
+            const server_chat_prompt * chat_prompt = nullptr);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

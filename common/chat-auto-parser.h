@@ -73,6 +73,8 @@ struct generation_params {
     bool                                  add_inference = false;
     bool                                  mark_input    = true;  // whether to mark input strings in the jinja context
 
+    common_chat_prompt *                  prompt_parts  = nullptr;
+
     bool has_continuation() const {
         return continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !continue_msg.empty();
     }

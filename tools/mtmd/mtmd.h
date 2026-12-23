@@ -61,6 +61,11 @@ enum mtmd_input_chunk_type {
     MTMD_INPUT_CHUNK_TYPE_COUNT, // for validation
 };
 
+enum mtmd_video_template {
+    MTMD_VIDEO_TEMPLATE_DEFAULT,
+    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER,
+};
+
 // opaque types
 struct mtmd_context;
 struct mtmd_bitmap;
@@ -76,6 +81,12 @@ struct mtmd_input_text {
     bool parse_special;
 };
 
+struct mtmd_input_part {
+    // only text or bitmap can be set, not both
+    const struct mtmd_input_text * text;
+    const struct mtmd_bitmap * bitmap;
+};
+
 //
 // C API
 //
@@ -86,6 +97,7 @@ typedef struct mtmd_image_tokens mtmd_image_tokens;
 typedef struct mtmd_input_chunk  mtmd_input_chunk;
 typedef struct mtmd_input_chunks mtmd_input_chunks;
 typedef struct mtmd_input_text   mtmd_input_text;
+typedef struct mtmd_input_part   mtmd_input_part;
 typedef struct mtmd_batch        mtmd_batch;
 
 typedef bool (*mtmd_progress_callback)(float progress, void * user_data);
@@ -148,6 +160,9 @@ MTMD_API bool mtmd_support_audio(const mtmd_context * ctx);
 // get audio sample rate in Hz, for example 16000 for Whisper
 // return -1 if audio is not supported
 MTMD_API int mtmd_get_audio_sample_rate(const mtmd_context * ctx);
+
+// Video sampling and frame markers used by the helper.
+MTMD_API enum mtmd_video_template mtmd_get_video_template(const mtmd_context * ctx);
 
 // get the current marker string
 MTMD_API const char * mtmd_get_marker(const mtmd_context * ctx);
@@ -300,6 +315,18 @@ MTMD_API int32_t mtmd_tokenize(mtmd_context * ctx,
                                const mtmd_input_text * text,
                                const mtmd_bitmap ** bitmaps,
                                size_t n_bitmaps);
+
+// same as mtmd_tokenize(), but takes an array of mtmd_input_part
+// use cases:
+// - when you don't want to use media markers (they will be tokenized as normal text)
+// - when you want to control parse_special for each text part
+// note: per-part add_special will be ignored
+// return 1 if a part has both text and bitmap set (or neither)
+MTMD_API int32_t mtmd_tokenize_from_parts(mtmd_context * ctx,
+                                          mtmd_input_chunks * output,
+                                          const mtmd_input_part * const * parts,
+                                          size_t n_parts,
+                                          bool add_special);
 
 DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens),
            "use mtmd_encode_chunk() instead");

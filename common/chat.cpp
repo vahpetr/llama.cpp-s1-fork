@@ -977,6 +977,37 @@ static void foreach_parameter(const json &                                      
     }
 }
 
+void common_chat_prompt::append(const std::string & text, bool is_input) {
+    if (text.empty()) {
+        return;
+    }
+    if (!parts.empty() && parts.back().is_input == is_input) {
+        parts.back().text += text;
+    } else {
+        parts.push_back({text, is_input});
+    }
+}
+
+std::string common_chat_prompt::str() const {
+    std::string result;
+    for (const auto & part : parts) {
+        result += part.text;
+    }
+    return result;
+}
+
+// These bytes are appended outside Jinja. Mark continued content at construction time,
+// including Qwen's whitespace normalization, even if it repeats a template delimiter.
+void common_chat_params::append_generation(const common_chat_prompt & generation, common_chat_prompt * prompt_parts) {
+    generation_prompt = generation.str();
+    prompt += generation_prompt;
+    if (prompt_parts) {
+        for (const auto & part : generation.parts) {
+            prompt_parts->append(part.text, part.is_input);
+        }
+    }
+}
+
 static std::string common_chat_template_direct_apply_impl(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
@@ -1023,11 +1054,38 @@ static std::string common_chat_template_direct_apply_impl(
     }
 
     jinja::global_from_json(ctx, inp, inputs.mark_input);
+    if (inputs.prompt_parts) {
+        // Only the model owns these values, even if a request supplies similarly named kwargs.
+        ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(tmpl.bos_token()));
+        ctx.set_val("eos_token", jinja::mk_val<jinja::value_string>(tmpl.eos_token()));
+    }
 
     // render
     jinja::runtime runtime(ctx);
     const jinja::value results = runtime.execute(tmpl.prog);
     auto parts = jinja::runtime::gather_string_parts(results);
+
+    if (inputs.prompt_parts) {
+        auto & result = *inputs.prompt_parts;
+        result.parts.clear();
+        for (const auto & part : parts->val_str.parts) {
+            result.append(part.val, part.is_input);
+        }
+        // BOS/EOS are added once around the sequence. Never strip a literal in input.
+        if (inputs.add_bos && !result.parts.empty()) {
+            auto & first = result.parts.front();
+            if (!first.is_input && string_starts_with(first.text, tmpl.bos_token())) {
+                first.text.erase(0, tmpl.bos_token().size());
+            }
+        }
+        if (inputs.add_eos && !result.parts.empty()) {
+            auto & last = result.parts.back();
+            if (!last.is_input && string_ends_with(last.text, tmpl.eos_token())) {
+                last.text.resize(last.text.size() - tmpl.eos_token().size());
+            }
+        }
+        return result.str();
+    }
 
     std::string result = parts->as_string().str();
 
@@ -1055,6 +1113,7 @@ static std::string common_chat_template_generation_prompt_impl(
     const std::optional<json> & additional_context = std::nullopt) {
 
     autoparser::generation_params params = inputs;
+    params.prompt_parts = nullptr; // parser probes must never replace the actual rendered prompt
     params.add_generation_prompt = false;
     params.continue_final_message = COMMON_CHAT_CONTINUATION_NONE;
     std::string no_gen_prompt    = common_chat_template_direct_apply_impl(tmpl, params, messages_override, tools_override, additional_context);
@@ -1138,13 +1197,16 @@ static common_chat_params common_chat_params_init_ministral_3(const common_chat_
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = "[THINK]" + msg.reasoning_content;
+        generation.append("[THINK]");
+        generation.append(msg.reasoning_content, true);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "[/THINK]" + msg.render_content();
+            generation.append("[/THINK]");
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
@@ -1268,13 +1330,15 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = GEN_PREFIX;
+        generation.append(GEN_PREFIX);
         if (supports_reasoning) {
             if (compact_think) {
-                data.generation_prompt += "<think>" + msg.reasoning_content;
+                generation.append("<think>");
+                generation.append(msg.reasoning_content, true);
                 if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                    data.generation_prompt += "</think>";
+                    generation.append("</think>");
                 }
             } else if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
                 // render the boundary as generated: the parser keeps the trailing whitespace of the
@@ -1288,16 +1352,19 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
                     rc.erase(rc.find_last_not_of(ws) + 1); // npos + 1 = 0: all whitespace -> empty
                     rc += "\n";
                 }
-                data.generation_prompt += "<think>\n" + rc + "</think>\n\n";
+                generation.append("<think>\n");
+                generation.append(rc, true);
+                generation.append("</think>\n\n");
             } else {
-                data.generation_prompt += "<think>\n" + msg.reasoning_content;
+                generation.append("<think>\n");
+                generation.append(msg.reasoning_content, true);
             }
         }
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += msg.render_content();
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     std::vector<std::string> tool_call_starts = { "<tool_call>" };
@@ -1456,7 +1523,18 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
     if (inputs.is_inference && !inputs.add_generation_prompt) {
         static constexpr std::string_view return_token = "<|return|>";
         static constexpr std::string_view end_token    = "<|end|>";
-        if (size_t pos = prompt.rfind(return_token); pos != std::string::npos) {
+        if (inputs.prompt_parts) {
+            auto & parts = inputs.prompt_parts->parts;
+            for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+                if (!it->is_input) {
+                    if (size_t pos = it->text.rfind(return_token); pos != std::string::npos) {
+                        it->text.replace(pos, return_token.length(), end_token);
+                        break;
+                    }
+                }
+            }
+            prompt = inputs.prompt_parts->str();
+        } else if (size_t pos = prompt.rfind(return_token); pos != std::string::npos) {
             prompt.replace(pos, return_token.length(), end_token);
         }
     }
@@ -1486,13 +1564,16 @@ static common_chat_params common_chat_params_init_gpt_oss(const common_chat_temp
     // Adjust prompt for continuation
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = "<|start|>assistant<|channel|>analysis<|message|>" + msg.reasoning_content;
+        generation.append("<|start|>assistant<|channel|>analysis<|message|>");
+        generation.append(msg.reasoning_content, true);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "<|end|><|start|>assistant<|channel|>final<|message|>" + msg.render_content();
+            generation.append("<|end|><|start|>assistant<|channel|>final<|message|>");
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
@@ -1611,6 +1692,9 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
         // from emitting its proper reasoning token sequence.
         data.generation_prompt = "<|turn>model\n";
         data.prompt += data.generation_prompt;
+        if (inputs.prompt_parts) {
+            inputs.prompt_parts->append(data.generation_prompt);
+        }
     }
 
     data.message_delimiters = {
@@ -1633,14 +1717,17 @@ static common_chat_params common_chat_params_init_gemma4(const common_chat_templ
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = string_ends_with(data.prompt, "<turn|>\n") ? "<|turn>model\n" : "";
-        data.generation_prompt += "<|channel>thought\n" + msg.reasoning_content;
+        generation.append(string_ends_with(data.prompt, "<turn|>\n") ? "<|turn>model\n" : "");
+        generation.append("<|channel>thought\n");
+        generation.append(msg.reasoning_content, true);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "<channel|>" + msg.render_content();
+            generation.append("<channel|>");
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
@@ -1778,8 +1865,10 @@ static common_chat_params common_chat_params_init_functionary_v3_2(const common_
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
-        data.generation_prompt = "<|start_header_id|>assistant<|end_header_id|>\n\n>>>all\n" + msg.render_content();
-        data.prompt += data.generation_prompt;
+        common_chat_prompt generation;
+        generation.append("<|start_header_id|>assistant<|end_header_id|>\n\n>>>all\n");
+        generation.append(msg.render_content(), true);
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
@@ -1900,13 +1989,16 @@ static common_chat_params common_chat_params_init_kimi_k2(const common_chat_temp
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
+        generation.append(GEN_PROMPT + THINK_START);
+        generation.append(msg.reasoning_content, true);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += THINK_END + msg.render_content();
+            generation.append(THINK_END);
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
@@ -2041,13 +2133,16 @@ static common_chat_params common_chat_params_init_lfm2(const common_chat_templat
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
+        generation.append(GEN_PROMPT + THINK_START);
+        generation.append(msg.reasoning_content, true);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += THINK_END + msg.render_content();
+            generation.append(THINK_END);
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
@@ -2121,8 +2216,10 @@ static common_chat_params common_chat_params_init_gigachat_v3(
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
-        data.generation_prompt = "assistant<|role_sep|>\n" + msg.render_content();
-        data.prompt += data.generation_prompt;
+        common_chat_prompt generation;
+        generation.append("assistant<|role_sep|>\n");
+        generation.append(msg.render_content(), true);
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto has_tools         = inputs.tools.is_array() && !inputs.tools.empty();
@@ -2304,20 +2401,23 @@ static common_chat_params common_chat_params_init_deepseek_v3_2(const common_cha
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
         if (is_v4 && msg.reasoning_content.empty()) {
-            data.generation_prompt = GEN_PROMPT + THINK_END;
+            generation.append(GEN_PROMPT + THINK_END);
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += msg.render_content();
+                generation.append(msg.render_content(), true);
             }
         } else {
-            data.generation_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
+            generation.append(GEN_PROMPT + THINK_START);
+            generation.append(msg.reasoning_content, true);
             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-                data.generation_prompt += THINK_END + msg.render_content();
+                generation.append(THINK_END);
+                generation.append(msg.render_content(), true);
             }
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     bool require_tools   = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
@@ -2527,13 +2627,16 @@ static common_chat_params common_chat_params_init_kimi_k3(const common_chat_temp
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = MSG_START + THINK_START + msg.reasoning_content;
+        generation.append(MSG_START + THINK_START);
+        generation.append(msg.reasoning_content, true);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += THINK_END + RESP_START + msg.render_content();
+            generation.append(THINK_END + RESP_START);
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
@@ -2711,13 +2814,16 @@ static common_chat_params common_chat_params_init_cohere2moe(const common_chat_t
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = GEN_PREFIX + THINK_START + msg.reasoning_content;
+        generation.append(GEN_PREFIX + THINK_START);
+        generation.append(msg.reasoning_content, true);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += THINK_END + TEXT_START + msg.render_content();
+            generation.append(THINK_END + TEXT_START);
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
@@ -2839,13 +2945,16 @@ static common_chat_params common_chat_params_init_minimax_m3(const common_chat_t
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = GEN_PROMPT + THINK_START + msg.reasoning_content;
+        generation.append(GEN_PROMPT + THINK_START);
+        generation.append(msg.reasoning_content, true);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += THINK_END + msg.render_content();
+            generation.append(THINK_END);
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
@@ -3309,13 +3418,16 @@ static common_chat_params common_chat_params_init_minicpm5(const common_chat_tem
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = "<|im_start|>assistant\n<think>\n" + msg.reasoning_content;
+        generation.append("<|im_start|>assistant\n<think>\n");
+        generation.append(msg.reasoning_content, true);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "\n</think>\n\n" + msg.render_content();
+            generation.append("\n</think>\n\n");
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
@@ -3431,6 +3543,9 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
 
+    data.thinking_start_tag = "<|start|>assistant to=self<|message|>";
+    data.thinking_end_tags  = {"<|eom|>"};
+
     data.preserved_tokens = {
         "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
         // ATEM tool-call markup emitted on " to=<tool>" turns.
@@ -3447,20 +3562,23 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
+        common_chat_prompt generation;
 
-        data.generation_prompt = "<|start|>assistant to=self<|message|>" + msg.reasoning_content;
+        generation.append("<|start|>assistant to=self<|message|>");
+        generation.append(msg.reasoning_content, true);
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "<|eom|><|start|>assistant to=user<|message|>" + msg.render_content();
+            generation.append("<|eom|><|start|>assistant to=user<|message|>");
+            generation.append(msg.render_content(), true);
         }
 
-        data.prompt += data.generation_prompt;
+        data.append_generation(generation, inputs.prompt_parts);
     }
 
     auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
 
-    auto has_tools = inputs.tools.is_array() && !inputs.tools.empty();
-    // Constrained grammar whenever tools are offered.
-    auto include_grammar = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    auto has_response_format = inputs.json_schema.is_object();
+    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
     auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
         auto start = p.rule("start", p.literal("<|start|>assistant"));
@@ -3475,10 +3593,21 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
             p.rule("analysis", p.literal(" to=self<|message|>") + p.content(p.until("<|eom|>")) + p.literal("<|eom|>"));
         }
         auto analysis = p.ref("analysis");
+        auto preamble = p.rule("preamble", p.literal(" to=commentary<|message|>") +
+                                          p.content(p.until("<|eom|>")) + p.literal("<|eom|>"));
+        auto aside    = p.rule("aside", analysis | preamble);
 
         auto recipient  = p.optional(p.literal(" to=user"));
         auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
-                                              p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
+                                              p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })) +
+                                              p.optional(p.literal("<|eot|>")));
+
+        if (has_response_format) {
+            auto response_json = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
+            auto response_format = p.rule("response-format", recipient + p.literal("<|message|>") +
+                    ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
+            return p.zero_or_more(start + analysis) + start + response_format;
+        }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
             auto string_value = p.ac(
@@ -3486,7 +3615,10 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
                 "</atem:parameter>");
 
             auto tool_choice = p.choice();
+            // Rule names are normalized by the PEG builder. Keep user names only in literals.
+            size_t tool_index = 0;
             foreach_function(inputs.tools, [&](const json & tool) {
+                const std::string tool_rule = "tool-" + std::to_string(tool_index++);
                 const auto &      function = tool.at("function");
                 const std::string name     = function.at("name");
                 auto              params   = function.contains("parameters") ? function.at("parameters") : json::object();
@@ -3497,13 +3629,15 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
                     schema_info.resolve_refs(params);
 
                     auto arg_choice = p.choice();
+                    size_t param_index = 0;
                     for (const auto & [prop_name, prop_schema] : params.at("properties").items()) {
+                        const std::string param_rule = tool_rule + "-arg-" + std::to_string(param_index++) + "-schema";
                         auto value_parser = p.eps();
                         if (schema_info.resolves_to_string(prop_schema)) {
                             value_parser = string_value;
                         } else {
                             value_parser = p.tool_arg_json_value(
-                                    p.schema(p.json(), "tool-" + name + "-arg-" + prop_name + "-schema", prop_schema, false))
+                                    p.schema(p.json(), param_rule, prop_schema, false))
                                 + p.tool_arg_close(p.literal("</atem:parameter>"));
                         }
 
@@ -3517,46 +3651,45 @@ static common_chat_params common_chat_params_init_muse_glimmer(const common_chat
                 }
 
                 auto tool_parser = p.tool(
-                    p.tool_open(p.literal(" to=") + p.until("<|message|>") +
+                    p.tool_open(p.literal(" to=" + name) +
                                 p.literal("<|message|><atem:function_calls>") + p.space() +
                                 p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space())
                     << p.tool_args(args)
                     << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
 
-                tool_choice |= p.rule("tool-" + name, tool_parser);
+                tool_choice |= p.rule(tool_rule, tool_parser);
             });
 
-            auto tool_calls = inputs.parallel_tool_calls
-                ? p.trigger_rule("tool-call", tool_choice + p.zero_or_more(p.literal("<|eom|>") + start + tool_choice))
-                : p.trigger_rule("tool-call", tool_choice);
-
+            auto more = inputs.parallel_tool_calls ? p.zero_or_more(p.literal("<|eom|>") + start + tool_choice) : p.eps();
+            auto tool_calls = p.rule("tool-calls", tool_choice + more);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + analysis) + start + tool_calls;
+                return p.optional(start + analysis) + start + tool_calls;
             }
             auto trailing_calls = p.optional(p.literal("<|eom|>") + start + tool_calls);
-            return p.zero_or_more(start + analysis) + start + (tool_calls | (final_msg + trailing_calls));
+            return p.zero_or_more(start + aside) + start + (tool_calls | (final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + analysis) + start + final_msg;
+        return p.zero_or_more(start + aside) + start + final_msg;
     });
 
     data.parser = parser.save();
 
     if (include_grammar) {
-        data.grammar_lazy = inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        // The first recipient follows the generation prompt, before any lazy trigger could fire.
+        data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             foreach_function(inputs.tools, [&](const json & tool) {
                 const auto & function = tool.at("function");
                 auto         schema   = function.contains("parameters") ? function.at("parameters") : json::object();
                 builder.resolve_refs(schema);
             });
+            if (has_response_format) {
+                auto schema = inputs.json_schema;
+                builder.resolve_refs(schema);
+            }
             parser.build_grammar(builder, data.grammar_lazy);
         });
-        data.grammar_triggers = {
-            { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN,
-              "<\\|start\\|>assistant( to=(?!self<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)" },
-        };
     }
 
     return data;
@@ -3700,6 +3833,7 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
 static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                             const struct common_chat_templates_inputs & inputs) {
     autoparser::generation_params params;
+    params.prompt_parts = inputs.prompt_parts;
     params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
     if (!inputs.tool_choice.allowed.empty()) {
         params.prompt_tools = std::move(params.tools);
@@ -3929,8 +4063,17 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
 common_chat_params common_chat_templates_apply(const struct common_chat_templates *        tmpls,
                                                const struct common_chat_templates_inputs & inputs) {
     GGML_ASSERT(tmpls != nullptr);
-    return inputs.use_jinja ? common_chat_templates_apply_jinja(tmpls, inputs) :
-                              common_chat_templates_apply_legacy(tmpls, inputs);
+    if (!inputs.use_jinja) {
+        if (inputs.prompt_parts) {
+            throw std::invalid_argument("input marks require Jinja");
+        }
+        return common_chat_templates_apply_legacy(tmpls, inputs);
+    }
+    auto params = common_chat_templates_apply_jinja(tmpls, inputs);
+    if (inputs.prompt_parts && inputs.prompt_parts->str() != params.prompt) {
+        throw std::runtime_error("chat template lost prompt parts");
+    }
+    return params;
 }
 
 common_chat_msg common_chat_parse(const std::string &               input,

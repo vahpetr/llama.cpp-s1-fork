@@ -1,6 +1,6 @@
 #include "models.h"
 
-ggml_tensor * clip_graph_qwen2vl::build_inp_with_temporal_merge() {
+ggml_tensor * clip_graph::build_inp_with_temporal_merge() {
     ggml_tensor * inp_raw = build_inp_raw();
 
     GGML_ASSERT(img.nx() % (patch_size * 2) == 0);

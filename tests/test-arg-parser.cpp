@@ -205,6 +205,36 @@ static void test(void) {
 
     std::vector<std::string> argv;
 
+    {
+        common_params server;
+        argv = {"llama-server", "-m", "muse.gguf", "-np", "1", "--spec-type", "draft-dflash", "--spec-draft-n-max", "7"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), server, LLAMA_EXAMPLE_SERVER));
+        auto & spec = server.speculative;
+        assert(server.n_parallel == 1 && spec.draft.n_max == 7);
+        assert((spec.types == std::vector<common_speculative_type>{
+            COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH }));
+        assert(common_dflash2_single(spec, server.n_parallel, 16));
+        spec.types.push_back(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+        assert(!common_dflash2_single(spec, server.n_parallel, 16));
+        spec.types.back() = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH;
+        assert(!common_dflash2_single(spec, server.n_parallel, 16));
+        spec.types = { COMMON_SPECULATIVE_TYPE_NONE };
+        assert(!common_dflash2_single(spec, server.n_parallel, 16));
+    }
+
+    {
+        common_params hybrid;
+        assert(hybrid.cache_type_k_swa == GGML_TYPE_COUNT && hybrid.cache_type_v_swa == GGML_TYPE_COUNT);
+        argv = {"llama-server", "-m", "muse.gguf", "-ctk", "q4_1", "-ctv", "q4_1",
+                "--cache-type-k-swa", "f16", "--cache-type-v-swa", "f16"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), hybrid, LLAMA_EXAMPLE_SERVER));
+        assert(hybrid.cache_type_k == GGML_TYPE_Q4_1 && hybrid.cache_type_v == GGML_TYPE_Q4_1);
+        assert(hybrid.cache_type_k_swa == GGML_TYPE_F16 && hybrid.cache_type_v_swa == GGML_TYPE_F16);
+        const auto draft = common_base_params_to_speculative(hybrid);
+        assert(draft.cache_type_k == GGML_TYPE_F16 && draft.cache_type_v == GGML_TYPE_F16);
+        assert(draft.cache_type_k_swa == GGML_TYPE_COUNT && draft.cache_type_v_swa == GGML_TYPE_COUNT);
+    }
+
     printf("test-arg-parser: test invalid usage\n\n");
 
     // missing value

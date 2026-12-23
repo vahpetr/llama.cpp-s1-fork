@@ -1,5 +1,14 @@
 #include "models.h"
 
+ggml_tensor * clip_graph_muse_glimmer::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
+    if (proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
+        // This Vulkan backend uses F32 accumulation for the upstream BF16 precision request.
+        ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
+    }
+    return cur;
+}
+
 // MuseGlimmer vision encoder: 50-layer ViT with 2D RoPE, sparse block-diagonal
 // window attention (every 4th + last layer global), pixel-shuffle downsample, then
 // adapter MLP + LLM's vision_projection.
@@ -9,13 +18,16 @@
 //   muse_glimmer_pos_w/_h [n_tok] i32         : 1-indexed RoPE positions (sparse-permuted order)
 //   muse_glimmer_sp_perm  [n_tok] i32         : window grouping permutation (applied after ln_pre)
 //   muse_glimmer_inv_perm [n_tok] i32         : inverse of sp_perm (applied after blocks)
-//   muse_glimmer_ds_perm  [n_tok] i32         : pixel-shuffle gather (original order)
+//   muse_glimmer_ds_perm  [n_pooled] i32      : pixel-shuffle gather (original order)
 //   muse_glimmer_sp_mask  [n_tok, n_tok] f32  : block-diagonal window mask (sparse layers)
 ggml_cgraph * clip_graph_muse_glimmer::build() {
     const int ds = hparams.n_merge;              // downsample factor (2)
     const int sf = hparams.muse_glimmer_sparse_factor;   // 4
-    const int n_tok     = n_patches;
-    const int n_out     = (n_patches_x / ds) * (n_patches_y / ds);
+    const int pf = img.is_video ? hparams.video_pool_factor : 1;
+    GGML_ASSERT(n_patches_x % (ds * pf) == 0 && n_patches_y % (ds * pf) == 0);
+    const int n_tok    = n_patches;
+    const int n_pooled = (n_patches_x / pf) * (n_patches_y / pf);
+    const int n_out    = n_pooled / (ds * ds);
     const float rope_base = hparams.rope_theta;  // 10000
 
     auto inp_i32 = [&](const char * name, int64_t n) {
@@ -29,14 +41,30 @@ ggml_cgraph * clip_graph_muse_glimmer::build() {
     ggml_tensor * pos_h    = inp_i32("muse_glimmer_pos_h",    n_tok);
     ggml_tensor * sp_perm  = inp_i32("muse_glimmer_sp_perm",  n_tok);
     ggml_tensor * inv_perm = inp_i32("muse_glimmer_inv_perm", n_tok);
-    ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_tok);
+    ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_pooled);
 
     ggml_tensor * sp_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_tok, n_tok);
     ggml_set_name(sp_mask, "muse_glimmer_sp_mask");
     ggml_set_input(sp_mask);
 
-    // patchify via build_inp (conv2d over raw pixels) + bilinear-resized learned pos-emb
-    ggml_tensor * x = build_inp();                                                     // [n_embd, n_tok, 1]
+    // Glimmer 1.5 uses row-major IJ positions and a two-frame patch embedding.
+    ggml_tensor * x = nullptr;
+    if (proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5 && model.patch_embeddings_1) {
+        x = build_inp_with_temporal_merge();
+        x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
+        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+    } else if (n_batch == 2) {
+        // Older projectors fold both temporal kernels into one.
+        ggml_tensor * raw = build_inp_raw();
+        ggml_tensor * a = ggml_view_3d(ctx0, raw, img.nx(), img.ny(), 3, raw->nb[1], raw->nb[2], 0);
+        ggml_tensor * b = ggml_view_3d(ctx0, raw, img.nx(), img.ny(), 3, raw->nb[1], raw->nb[2], raw->nb[3]);
+        ggml_tensor * avg = ggml_scale(ctx0, ggml_add(ctx0, a, b), 0.5f);
+        x = ggml_conv_2d(ctx0, model.patch_embeddings_0, avg, patch_size, patch_size, 0, 0, 1, 1);
+        x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
+        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+    } else {
+        x = build_inp();
+    }
     x = ggml_add(ctx0, x, resize_position_embeddings(GGML_SCALE_MODE_BILINEAR));
     cb(x, "after_posemb", -1);
 
@@ -66,21 +94,30 @@ ggml_cgraph * clip_graph_muse_glimmer::build() {
     x = ggml_get_rows(ctx0, x, inv_perm);
     cb(x, "after_inv_perm", -1);
 
+    if (pf > 1) {
+        x = ggml_reshape_3d(ctx0, x, n_embd, n_patches_x, n_patches_y);
+        x = ggml_cont(ctx0, ggml_permute(ctx0, x, 2, 0, 1, 3));
+        x = ggml_pool_2d(ctx0, x, GGML_OP_POOL_AVG, pf, pf, pf, pf, 0, 0);
+        x = ggml_permute(ctx0, x, 1, 2, 0, 3);
+        x = ggml_cont_2d(ctx0, x, n_embd, n_pooled);
+        cb(x, "after_video_pool", -1);
+    }
+
     // pixel-shuffle downsample: gather f*f spatial neighbors then concat channel-outer.
     // out[c*(ds*ds)+s, o] = x[ds_perm gathered][o*(ds*ds)+s, c]
-    x = ggml_get_rows(ctx0, x, ds_perm);                 // [n_embd, n_tok], grouped
+    x = ggml_get_rows(ctx0, x, ds_perm);                 // [n_embd, n_pooled], grouped
     x = ggml_reshape_3d(ctx0, x, n_embd, ds * ds, n_out);// [c, s, o]
     x = ggml_permute(ctx0, x, 1, 0, 2, 3);               // [s, c, o]
     x = ggml_cont(ctx0, x);
     x = ggml_reshape_2d(ctx0, x, n_embd * ds * ds, n_out); // [6144, n_out]
     cb(x, "encoder_out", -1);
 
-    // adapter (6144->4096->4096, exact GELU each) + LLM vision_projection (4096->6656)
+    // Adapter with exact GELU, followed by LLM vision_projection.
     x = build_mm(model.mm_0_w, x);
     x = ggml_gelu_erf(ctx0, x);
     x = build_mm(model.mm_1_w, x);
     x = ggml_gelu_erf(ctx0, x);
-    x = build_mm(model.mm_2_w, x);                       // [6656, n_out]
+    x = build_mm(model.mm_2_w, x);                       // [n_mmproj_embd, n_out]
     cb(x, "projected", -1);
 
     ggml_build_forward_expand(gf, x);

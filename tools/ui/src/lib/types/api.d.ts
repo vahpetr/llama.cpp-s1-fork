@@ -181,6 +181,14 @@ export interface ApiModelListResponse {
 }
 
 export interface ApiLlamaCppServerProps {
+	/** Optional protocol advertisement. All values must also be checked at runtime. */
+	tool_prefill?: {
+		version: number;
+		mode: string;
+		batch_rows: number;
+		max_prefix: number;
+		cancel: boolean;
+	};
 	default_generation_settings: {
 		id: number;
 		id_task: number;

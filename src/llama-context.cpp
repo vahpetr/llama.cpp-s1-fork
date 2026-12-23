@@ -693,7 +693,9 @@ static const llm_fused_op_probe llm_fused_op_dsv4_hc_post_probe = {
 
 llama_context::llama_context(
         const llama_model & model,
-              llama_context_params params) :
+              llama_context_params params,
+              ggml_type type_k_swa,
+              ggml_type type_v_swa) :
     model(model),
     cvec(std::make_unique<llama_adapter_cvec>()),
     loras(std::make_unique<llama_adapter_loras>()),
@@ -1098,6 +1100,8 @@ llama_context::llama_context(
             /*.swa_full  =*/ params.swa_full,
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
+            /*.type_k_swa=*/ type_k_swa,
+            /*.type_v_swa=*/ type_v_swa,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -1184,7 +1188,7 @@ llama_context::llama_context(
         sched_reserve();
 
         if (!cparams.flash_attn) {
-            if (ggml_is_quantized(params.type_v)) {
+            if (ggml_is_quantized(params.type_v) || ggml_is_quantized(type_v_swa)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
             }
         }
@@ -1826,6 +1830,90 @@ int llama_context::decode_mtp_prefill(llama_context & target, const llama_batch 
     const int rc = decode(batch);
     synchronize(); // release the borrowed rows on success, partial decode, or abort
     mtp_reading = false;
+    return rc;
+}
+
+bool llama_context::enable_dflash_rows(llama_context & draft) {
+    const auto & layers = draft.model.target_layer_ids;
+    auto * dev = model.dev_output();
+    if (draft.model.arch != LLM_ARCH_DFLASH || layers.empty() || dflash_rows || draft.dflash_source ||
+        cparams.n_seq_max != 1 || draft.cparams.n_seq_max != 1 || !dev || draft.model.dev_output() != dev ||
+        (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+        return false;
+    }
+
+    // SET_ROWS packs columns in increasing layer order. The FC input must use exactly this order.
+    size_t next = 0;
+    for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+        if (!cparams.embeddings_layer_inp[il]) {
+            continue;
+        }
+        if (next == layers.size() || layers[next++] != (int32_t) il || il >= model.hparams.n_layer() || model.dev_layer(il) != dev) {
+            return false;
+        }
+    }
+
+    const int64_t width = (int64_t) layers.size()*model.hparams.n_embd;
+    auto * buft = ggml_backend_dev_buffer_type(dev);
+    if (next != layers.size() || width <= 0 || width != draft.model.hparams.n_embd_inp_enc() || !buft ||
+        width > INT32_MAX || n_batch() > INT32_MAX || n_batch() > ggml_backend_buft_get_max_size(buft)/(width*sizeof(float))) {
+        return false;
+    }
+
+    // A backend added only for the target can copy the entire buffer before GET_ROWS.
+    if (std::none_of(draft.model.devices.begin(), draft.model.devices.end(), [dev, buft](const llama_device & d) {
+            return d.dev == dev && ggml_backend_dev_supports_buft(d.dev, buft);
+        })) {
+        return false;
+    }
+
+    ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+    if (!ctx) {
+        return false;
+    }
+    auto * rows = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, n_batch());
+    ggml_set_name(rows, "layer_inp_dev");
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    if (!buf) {
+        LLAMA_LOG_WARN("%s: could not allocate DFlash layer input buffer, using host copies\n", __func__);
+        return false;
+    }
+    LLAMA_LOG_INFO("%s: %s layer input buffer size = %zu bytes (%zu layers)\n", __func__,
+            ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get()), layers.size());
+
+    dflash_rows_ctx = std::move(ctx);
+    dflash_rows_buf = std::move(buf);
+    draft.dflash_source = dflash_rows = rows;
+    sched_need_reserve = draft.sched_need_reserve = true;
+    return true;
+}
+
+void llama_context::disable_dflash_rows(llama_context & draft) {
+    // Both graph caches can hold views of the same target tensor.
+    for (auto * ctx : { &draft, this }) {
+        ctx->synchronize();
+        ctx->graph_cache_clear();
+        ggml_backend_sched_reset(ctx->sched.get());
+        ctx->gf_res_prev->reset();
+        ctx->gf_res_reserve->reset();
+        ctx->sched_need_reserve = true;
+    }
+    draft.dflash_source = dflash_rows = nullptr;
+    dflash_valid = 0;
+    dflash_rows_buf.reset();
+    dflash_rows_ctx.reset();
+}
+
+int llama_context::decode_dflash_rows(llama_context & target, llama_batch batch, int32_t first) {
+    if (!dflash_source || dflash_source != target.dflash_rows || first < 0 || batch.n_tokens <= 0 ||
+        first > target.dflash_valid - batch.n_tokens || (uint32_t) batch.n_tokens > n_ubatch()) {
+        return -1;
+    }
+    target.synchronize();
+    batch.token = nullptr;
+    batch.embd = nullptr;
+    const int rc = decode(batch, first);
+    synchronize(); // release the borrowed rows also after an aborted decode
     return rc;
 }
 
@@ -3005,7 +3093,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     if (status != GGML_STATUS_SUCCESS) {
-        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        if (!(guarded_decode && status == GGML_STATUS_ABORTED)) {
+            LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        }
         ret = status;
         return nullptr;
     }
@@ -3275,7 +3365,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch & batch_inp) {
+int llama_context::decode(const llama_batch & batch_inp, int32_t dflash_first) {
+    dflash_valid = 0;
     mtp_rows_count = 0;
     mtp_host_valid = false;
     const bool prof = sched_prof_enabled();
@@ -3291,7 +3382,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     }
     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
     // so accept either present rather than requiring exactly one.
-    GGML_ASSERT(batch_inp.token || batch_inp.embd);
+    GGML_ASSERT(batch_inp.token || batch_inp.embd || (dflash_first >= 0 && dflash_source));
 
     const uint32_t rs_rollback_depth_cur = std::min(rs_rollback_depth, cparams.n_rs_seq);
     rs_rollback_depth = 0;
@@ -3311,7 +3402,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
 
     const int64_t n_vocab = vocab.n_tokens();
     const bool    mtp_embd = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && batch_inp.embd;
-    const int64_t n_embd  = mtp_embd ? hparams.n_embd_out() : hparams.n_embd_inp();
+    // DFlash embd batches carry the fused target features at the encoder input width
+    const bool    dflash_embd = model.arch == LLM_ARCH_DFLASH && batch_inp.embd;
+    const int64_t n_embd  = mtp_embd ? hparams.n_embd_out() : dflash_embd ? hparams.n_embd_inp_enc() : hparams.n_embd_inp();
 
     // when computing embeddings, all tokens are output
     const bool output_all   = cparams.embeddings;
@@ -3371,7 +3464,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     }
 
     balloc->set_rs_rollback_depth(rs_rollback_depth_cur);
-    if (!balloc->init(batch_inp, vocab, memory.get(), n_embd, n_seq_max, output_all)) {
+    if (!balloc->init(batch_inp, vocab, memory.get(), n_embd, n_seq_max, output_all, dflash_rows ? 0 : dflash_first)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -3647,7 +3740,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
             }
         }
 
-        extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        if (!dflash_rows) {
+            extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        }
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -3753,8 +3848,9 @@ int llama_context::decode(const llama_batch & batch_inp) {
                 (t_now_us - t_prof_loop1_us)/1000.0, (t_now_us - t_prof_decode_us)/1000.0);
     }
 
-    // wait for the computation to finish (automatically done when obtaining the model output)
-    //synchronize();
+    if (dflash_rows) {
+        dflash_valid = n_tokens_all;
+    }
 
     return 0;
 }
@@ -3799,7 +3895,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     }
 
     for (bool enabled : cparams.embeddings_layer_inp) {
-        if (enabled) {
+        if (enabled && !dflash_rows) {
             embd_layer_inp_float_count += (size_t) n_embd * n_batch;
         }
     }
@@ -3871,7 +3967,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     offset += embd_nextn.size * sizeof(float);
 
     for (uint32_t il = 0; il < embd_layer_inp.size(); ++il) {
-        if (cparams.embeddings_layer_inp[il]) {
+        if (cparams.embeddings_layer_inp[il] && !dflash_rows) {
             embd_layer_inp[il] = buffer_view<float>{(float *) (base + offset), (size_t) n_embd * n_batch};
             offset += embd_layer_inp[il].size * sizeof(float);
         } else {
@@ -4220,6 +4316,8 @@ llm_graph_params llama_context::graph_params(
         /*.mtp_write   =*/ mtp_writing ? mtp_rows : nullptr,
         /*.mtp_read    =*/ mtp_read_offset >= 0 ? mtp_source : nullptr,
         /*.mtp_read_offset =*/ std::max(0, mtp_read_offset),
+        /*.dflash_write =*/ dflash_rows,
+        /*.dflash_read  =*/ !ubatch.token && !ubatch.embd ? dflash_source : nullptr,
     };
 }
 
@@ -4249,7 +4347,9 @@ ggml_status llama_context::graph_compute(
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
-    if (status != GGML_STATUS_SUCCESS) {
+    if (guarded_decode && status == GGML_STATUS_ABORTED) {
+        LLAMA_LOG_DEBUG("%s: cancelled at a submit boundary\n", __func__);
+    } else if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
@@ -4777,7 +4877,16 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
+// llama_io_write_host defers tensor_get until its destructor. This guard
+// must outlive the writer, even when the destination is too short.
+struct llama_hint_snapshot_scope {
+    llama_memory_recurrent * recr;
+    ~llama_hint_snapshot_scope() { if (recr) { recr->gdn_release(); } }
+};
+
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
+    llama_hint_snapshot_scope cleanup {
+        memory && (flags & LLAMA_STATE_SEQ_FLAGS_READ_ONLY_HINT) ? llama_gdn_recr(memory.get()) : nullptr };
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
     try {
         io.write(&io_magic, sizeof(io_magic));
@@ -4791,6 +4900,12 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    if ((flags & LLAMA_STATE_SEQ_FLAGS_READ_ONLY_HINT) &&
+            flags != (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_READ_ONLY_HINT)) {
+        return 0; // no device snapshots may refer to the transient GDN copy
+    }
+    llama_hint_snapshot_scope cleanup {
+        memory && (flags & LLAMA_STATE_SEQ_FLAGS_READ_ONLY_HINT) ? llama_gdn_recr(memory.get()) : nullptr };
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
@@ -5049,14 +5164,19 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
 
 size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
-        gdn_commit(seq_id);
+        const bool hint = flags & LLAMA_STATE_SEQ_FLAGS_READ_ONLY_HINT;
+        flags &= ~LLAMA_STATE_SEQ_FLAGS_READ_ONLY_HINT;
+        if (hint && flags != LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) {
+            throw std::invalid_argument("a checkpoint hint requires a partial host snapshot");
+        }
+        gdn_commit(seq_id, false, hint);
         memory->state_write(io, seq_id, flags);
     }
 
     return io.n_bytes();
 }
 
-void llama_context::gdn_commit(llama_seq_id seq_id, bool in_place) {
+void llama_context::gdn_commit(llama_seq_id seq_id, bool in_place, bool hint) {
     llama_memory_recurrent * recr = llama_gdn_recr(memory.get());
     if (recr == nullptr) {
         return;
@@ -5075,7 +5195,7 @@ void llama_context::gdn_commit(llama_seq_id seq_id, bool in_place) {
             }
         }
         return nullptr;
-    });
+    }, hint);
     if (!ok) {
         throw std::runtime_error("failed to commit the deferred gated delta net states");
     }
@@ -5411,12 +5531,120 @@ llama_context_params llama_context_default_params() {
     return result;
 }
 
+static llama_kv_cache * llama_sparse_target(llama_context * ctx) {
+    auto * memory = ctx->get_memory();
+    if (auto * muse = dynamic_cast<llama_kv_cache_iswa *>(memory)) {
+        return muse->get_base();
+    }
+    if (auto * qwen = dynamic_cast<llama_memory_hybrid_idx *>(memory)) {
+        return qwen->get_mem_attn();
+    }
+    return nullptr;
+}
+
+bool llama_q38_stage_empty(llama_context * ctx, uint32_t cells, uint64_t bytes, llama_q38_stage op) try {
+    // [TAG_Q38_CKPT_OVERLAP] No implicit trimming or replacing an existing allocation.
+    auto * mem = ctx ? dynamic_cast<llama_memory_hybrid_idx *>(ctx->get_memory()) : nullptr;
+    auto * kv = mem ? mem->get_mem_attn() : nullptr;
+    if (!kv || !kv->sparse_enabled() || kv->get_n_stream() != 1 || kv->get_size() != 1048576 ||
+            kv->type_k() != GGML_TYPE_Q8_0 || kv->type_v() != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (op == llama_q38_stage::discard) {
+        // Also covers a failed target read with partially installed metadata.
+        return mem->seq_rm(0, -1, -1) && kv->sparse_resident() == 0;
+    }
+    constexpr uint32_t step = llama_sparse_kv::step;
+    if (!cells || cells > 9*step || cells > bytes/(24*544) || bytes > SIZE_MAX ||
+            kv->sparse_resident() || kv->get_cells(0).get_used() || kv->get_layer_ids().size() != 12) {
+        return false;
+    }
+    if (op == llama_q38_stage::check) {
+        // Reserve headroom, not pages: 4 x 102 MiB covers two bounded file
+        // bodies, one decoded checkpoint and the reader stack. Admission and
+        // every actual Vulkan allocation still apply their ordinary checks.
+        return kv->sparse_admit(cells + 4*step);
+    }
+    return op == llama_q38_stage::bind && kv->sparse_stage_restore(cells, (size_t) bytes);
+} catch (const std::exception &) {
+    return false;
+}
+
+bool llama_sparse_kv_admit(llama_context * ctx, uint64_t cells) {
+    auto * kv = llama_sparse_target(ctx);
+    return !kv || !kv->sparse_enabled() || kv->sparse_admit(std::min<uint64_t>(cells, kv->get_size()));
+}
+
+bool llama_sparse_kv_stage_slot(llama_context * ctx, const char * path, size_t metadata_offset, bool * allocation) try {
+    auto * kv = llama_sparse_target(ctx);
+    if (!kv || !kv->sparse_enabled()) {
+        return true;
+    }
+    // Both supported targets write global KV first. The packed server prompt
+    // can contain media, so read the real count. Never trust this peek as
+    // proof of validity: state_read_sinfo still validates the entire stream.
+    llama_file file(path, "rb");
+    if (metadata_offset > file.size()) {
+        return false;
+    }
+    file.seek(metadata_offset, SEEK_SET);
+    const uint32_t streams = file.read_u32();
+    if (!streams || streams > LLAMA_MAX_SEQ) {
+        return false;
+    }
+    for (uint32_t i = 0; i < streams; ++i) {
+        const uint32_t cells = file.read_u32();
+        if (cells) {
+            return kv->sparse_stage_restore(cells, file.size() - file.tell(), allocation);
+        }
+    }
+    return true;
+} catch (const std::exception &) {
+    return false;
+}
+
 llama_context * llama_init_from_model(
                  llama_model * model,
         llama_context_params   params) {
+    return llama_init_from_model_swa(model, params, GGML_TYPE_COUNT, GGML_TYPE_COUNT);
+}
+
+llama_context * llama_init_from_model_swa(
+                 llama_model * model,
+        llama_context_params   params,
+                   ggml_type   type_k_swa,
+                   ggml_type   type_v_swa) {
     if (!model) {
         LLAMA_LOG_ERROR("%s: model cannot be NULL\n", __func__);
         return nullptr;
+    }
+
+    // [TAG_SPARSE_KV] Only the global K/V of the real target is sparse.
+    // DFlash and MTP retain their original independent/shared memory policy.
+    const char * sparse = std::getenv("LLAMA_KV_SPARSE");
+    bool sparse_target = false;
+    if (sparse && *sparse && strcmp(sparse, "0") != 0) {
+        const auto & hp = model->hparams;
+        const bool qwen = model->arch == LLM_ARCH_QWEN4EXP;
+        const bool draft = model->arch == LLM_ARCH_DFLASH || (qwen && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
+        const bool f16 = params.type_k == GGML_TYPE_F16 && params.type_v == GGML_TYPE_F16;
+        const bool muse = model->arch == LLM_ARCH_MUSE_GLIMMER && f16 && !params.swa_full &&
+                (type_k_swa == GGML_TYPE_COUNT || type_k_swa == GGML_TYPE_F16) &&
+                (type_v_swa == GGML_TYPE_COUNT || type_v_swa == GGML_TYPE_F16);
+        bool qsa = qwen && hp.indexer_head_size > 0 && hp.swa_type == LLAMA_SWA_TYPE_NONE &&
+                params.type_k == GGML_TYPE_Q8_0 && params.type_v == GGML_TYPE_Q8_0 &&
+                llama_hparams_qsa_ratio_trunk(hp, params.qsa_ratio) == 4;
+        for (uint32_t il = 0; qsa && il < hp.n_layer(); ++il) {
+            qsa = hp.is_recr(il) || llama_hparams_qsa_ratio(hp, params.qsa_ratio, il) == 4;
+        }
+        if (strcmp(sparse, "1") != 0 || model->split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+                params.n_seq_max != 1 || (draft && !f16) ||
+                (!draft && (!(muse || qsa) || !params.offload_kqv || params.ctx_other ||
+                    params.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED))) {
+            LLAMA_LOG_ERROR("%s: LLAMA_KV_SPARSE=1 requires a single Muse F16 compact SWA or Qwen4Exp QSA4 Q8_0 target, FA on, KQV offload and F16 drafts\n", __func__);
+            return nullptr;
+        }
+        sparse_target = !draft && !hp.no_alloc;
     }
 
     if (params.n_batch == 0 && params.n_ubatch == 0) {
@@ -5450,7 +5678,17 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
-    if (ggml_is_quantized(params.type_v) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+    if ((type_k_swa != GGML_TYPE_COUNT || type_v_swa != GGML_TYPE_COUNT) && model->arch != LLM_ARCH_MUSE_GLIMMER) {
+        LLAMA_LOG_ERROR("%s: separate SWA cache types require Muse Glimmer in this build\n", __func__);
+        return nullptr;
+    }
+    if (type_k_swa == GGML_TYPE_COUNT) {
+        type_k_swa = params.type_k;
+    }
+    if (type_v_swa == GGML_TYPE_COUNT) {
+        type_v_swa = params.type_v;
+    }
+    if ((ggml_is_quantized(params.type_v) || ggml_is_quantized(type_v_swa)) && params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
         if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
             LLAMA_LOG_INFO("%s: enabling flash_attn since it is required for quantized V cache\n", __func__);
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -5461,23 +5699,25 @@ llama_context * llama_init_from_model(
         }
     }
 
-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_k)) {
-        const uint32_t blck_size = ggml_blck_size(params.type_k);
+    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && (ggml_is_quantized(params.type_k) || ggml_is_quantized(type_k_swa))) {
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+            const ggml_type type_k = model->hparams.is_swa(il) ? type_k_swa : params.type_k;
+            const uint32_t blck_size = ggml_blck_size(type_k);
             if (model->hparams.n_embd_head_k(il) % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: K cache type %s with block size %u does not divide n_embd_head_k=%u\n",
-                    __func__, ggml_type_name(params.type_k), blck_size, model->hparams.n_embd_head_k(il));
+                    __func__, ggml_type_name(type_k), blck_size, model->hparams.n_embd_head_k(il));
                 return nullptr;
             }
         }
     }
 
-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && ggml_is_quantized(params.type_v)) {
-        const uint32_t blck_size = ggml_blck_size(params.type_v);
+    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && (ggml_is_quantized(params.type_v) || ggml_is_quantized(type_v_swa))) {
         for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+            const ggml_type type_v = model->hparams.is_swa(il) ? type_v_swa : params.type_v;
+            const uint32_t blck_size = ggml_blck_size(type_v);
             if (model->hparams.n_embd_head_v(il) % blck_size != 0) {
                 LLAMA_LOG_ERROR("%s: V cache type %s with block size %u does not divide n_embd_head_v=%u\n",
-                    __func__, ggml_type_name(params.type_v), blck_size, model->hparams.n_embd_head_v(il));
+                    __func__, ggml_type_name(type_v), blck_size, model->hparams.n_embd_head_v(il));
                 return nullptr;
             }
         }
@@ -5498,7 +5738,15 @@ llama_context * llama_init_from_model(
     }
 
     try {
-        auto * ctx = new llama_context(*model, params);
+        auto * ctx = new llama_context(*model, params, type_k_swa, type_v_swa);
+        if (sparse_target) {
+            const auto * kv = llama_sparse_target(ctx);
+            if (!kv || !kv->sparse_enabled()) {
+                LLAMA_LOG_ERROR("%s: requested sparse KV target was not constructed\n", __func__);
+                delete ctx;
+                return nullptr;
+            }
+        }
         return ctx;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: failed to initialize the context: %s\n", __func__, err.what());
@@ -5660,6 +5908,18 @@ int llama_mtp_prefill_decode(llama_context * draft, llama_context * target, llam
 }
 void llama_mtp_prefill_read(llama_context * target, int32_t first, int32_t count, float * out) {
     target->read_mtp_prefill(first, count, out);
+}
+
+bool llama_dflash_rows_enable(llama_context * target, llama_context * draft) {
+    return target->enable_dflash_rows(*draft);
+}
+
+void llama_dflash_rows_disable(llama_context * target, llama_context * draft) {
+    target->disable_dflash_rows(*draft);
+}
+
+int llama_dflash_rows_decode(llama_context * draft, llama_context * target, llama_batch batch, int32_t first) {
+    return draft->decode_dflash_rows(*target, batch, first);
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
@@ -6021,6 +6281,52 @@ int32_t llama_encode(
     }
 
     return ret;
+}
+
+int32_t llama_context::decode_guarded(const llama_batch * batch, ggml_backend_submit_guard & guard) {
+    // Never replace a user callback or attach to an ambiguous scheduler. The
+    // ordinary CPU abort callback remains independent and completely untouched.
+    if (guarded_decode || cparams.cb_eval || abort_callback || graph_cache_check >= 2) {
+        return -1;
+    }
+    ggml_backend_t device = nullptr;
+    for (auto & backend : backends) {
+        const auto type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
+        if (type == GGML_BACKEND_DEVICE_TYPE_CPU || type == GGML_BACKEND_DEVICE_TYPE_ACCEL) { continue; }
+        if (device || (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU)) { return -1; }
+        device = backend.get();
+    }
+    if (!device) { return -1; }
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(device));
+    if (!reg) { return -1; }
+    const auto set = (ggml_backend_set_submit_guard_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_submit_guard");
+    if (!set || !set(device, &guard, true)) { return -1; }
+    struct scope {
+        ggml_backend_set_submit_guard_t set;
+        ggml_backend_t device;
+        ggml_backend_submit_guard * guard;
+        bool & active;
+        ~scope() {
+            const bool removed = set(device, guard, false);
+            GGML_ASSERT(removed);
+            active = false;
+        }
+    } clear {set, device, &guard, guarded_decode};
+    guarded_decode = true;
+    return batch ? decode(*batch) : 0;
+}
+
+int32_t llama_decode_guarded(llama_context * ctx, llama_batch batch, ggml_backend_submit_guard & guard) {
+    return ctx->decode_guarded(&batch, guard);
+}
+
+bool llama_submit_guard_supported(llama_context * ctx, uint32_t interval) {
+    // During initialisation only. Exercise the actual attach/detach checks
+    // without a batch, command submission, or a persistent callback.
+    ggml_backend_submit_guard guard = {};
+    guard.node_interval = interval;
+    guard.should_abort = [](void *) { return false; };
+    return ctx && interval && ctx->decode_guarded(nullptr, guard) == 0;
 }
 
 int32_t llama_decode(
