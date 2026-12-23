@@ -21,9 +21,15 @@ usage() { sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 parse_args "$@"
 
 COMPOSE="$HERE/docker-compose.hands.yml"; CONTAINER=llama-s1-hands; NEED_GTT_MIB=79872
-export MODELS_DIR="${MODELS_DIR:-$HERE/models}"
-export SLOTS_DIR="${SLOTS_DIR:-$HERE/slots}"
-export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v77k}"
+MODELS_DIR=$(realpath -m -- "${MODELS_DIR:-$HERE/models}")
+export MODELS_DIR
+SLOTS_DIR=$(realpath -m -- "${SLOTS_DIR:-$HERE/slots}")
+export SLOTS_DIR
+if [ "${BUILD:-0}" = 1 ]; then
+    # Keep local builds separate from the published image tag.
+    LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-llama-s1:local}"
+fi
+export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v79k}"
 PORT=8000
 TOOL="$ROOT/tools/s1/gguf_hc_q8.py"
 
@@ -152,7 +158,7 @@ fi
 if want up; then
     log "image $LLAMA_S1_IMAGE"
     if [ "${BUILD:-0}" = 1 ]; then
-        info "building from this tree (same recipe as my prod images: .devops/vulkan.Dockerfile, target server)"
+        info "building the standalone server target from this tree (.devops/vulkan.Dockerfile)"
         run docker compose -f "$COMPOSE" build
     elif ! docker image inspect "$LLAMA_S1_IMAGE" >/dev/null 2>&1; then
         run docker pull "$LLAMA_S1_IMAGE" || die "pull failed; build it instead: BUILD=1 $0"
@@ -164,16 +170,16 @@ if want up; then
         [ "$DRY_RUN" = 1 ] || [ -e "$MODELS_DIR/$f" ] || die "missing $MODELS_DIR/$f (run without --only up first)"
     done
     log "start ($COMPOSE)"
-    run mkdir -p "$SLOTS_DIR"
+    (umask 077; run mkdir -p "$SLOTS_DIR/v79/hands")
     if [ "$DRY_RUN" = 0 ] && docker ps --format '{{.Names}}' | grep -qE '^llama-s1-(brain|hands)' \
         && ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
         die "another llama-s1 container is running; stop it first (docker ps)"
     fi
     run docker compose -f "$COMPOSE" up -d
-    info "expected: GTT after load below the 78 GiB limit; image :v77k; deploy smoke on v77k: 28.8 t/s on a short chat"
+    info "expected: GTT after load below the 78 GiB limit; image $LLAMA_S1_IMAGE"
     if [ "$DRY_RUN" = 0 ]; then
-        wait_health "$PORT" 1200
-        smoke "$PORT"
+        wait_health "$PORT" 1200 docker exec "$CONTAINER"
+        smoke "$PORT" docker exec "$CONTAINER"
     fi
-    log "done - webui at http://<this host>:$PORT/ , logs: docker logs -f $CONTAINER"
+    log "done - webui at http://${LLAMA_S1_BIND:-127.0.0.1}:$PORT/ , logs: docker logs -f $CONTAINER"
 fi

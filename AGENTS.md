@@ -1,13 +1,14 @@
 # Notes for coding agents (and people) working on this fork
 
-This is a runtime fork of llama.cpp for one model family (Qwen3.8-Flash-Next, `qwen4exp`) on AMD iGPUs with Vulkan. Upstream's
+This is a runtime fork of llama.cpp for Qwen3.8 Flash-Next, Qwen4 and Muse Glimmer on AMD iGPUs with Vulkan. Upstream's
 contributor rules for llama.cpp itself are in
 [upstream AGENTS.md](https://github.com/ggml-org/llama.cpp/blob/master/AGENTS.md); they apply to anything sent upstream from here.
 Read README.md first, then docs/s1/KNOBS.md (every flag and env knob) and docs/s1/PATCHES.md (every change, numbered).
 
-The engine in this tree is `ffb9df672`. The `vahpetr/llama-cpp-s1-fork:v78-qwen4` image serves the
-Qwen3.8 and Qwen4 s1 brain profiles. The numbered stable image and `:latest` use v77 (`ba604efa9`),
-and the hands use `:v77k`. [Deploy steps](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
+The v79 runtime commit `a9384e453` is based on `ffb9df672`. Docker Hub `vahpetr/llama-cpp-s1-fork:v79`
+serves the single-slot brain profiles and `:v79k` serves the hands profile. Use the public branch for
+the Compose files and setup scripts. Keep slot files private and separate by profile and release.
+[Deploy steps](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
 
 ## Where the fork's code lives
 

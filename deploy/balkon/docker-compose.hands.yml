@@ -7,12 +7,12 @@
 #     (P(EOS) at a mid-code stop 0.021 on IQ3_S-hc8, 0.001 on IQ3_S-hc8-o8).
 # Context: one pool of 917 504 cells shared by 5 slots (--kv-unified), any single slot can grow to the whole pool;
 # YaRN x4 over 262 144 + QSA above 64k. Needs a 78 GiB GTT limit.
-# Image: :v77k (release v77; the same image as the brain's :v77). Deploy smoke on v77k: 28.8 t/s on a short chat.
+# Image: v79k uses the v79 runtime. The historical 780M smoke ran on v77k.
 #
 #   deploy/balkon/setup-hands.sh        # downloads + checks the weights, pulls the image, starts this file, smoke-tests it
-#   or by hand: docker compose -f docker-compose.hands.yml up -d   (MODELS_DIR / SLOTS_DIR / LLAMA_S1_IMAGE override the defaults)
+#   after creating the private slot directory (deploy/README.md): docker compose -f docker-compose.hands.yml up -d   (MODELS_DIR / SLOTS_DIR / LLAMA_S1_IMAGE override the defaults)
 #
-# Volumes: ./models holds the GGUFs, ./slots the saved slots and the disk prompt cache.
+# Volumes: ./models holds the GGUFs, ./slots/v79 holds saved slots and the disk prompt cache.
 name: llama-s1-hands
 services:
   llama:
@@ -20,7 +20,7 @@ services:
       context: ../..
       dockerfile: .devops/vulkan.Dockerfile
       target: server
-    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v77k}   # prebuilt; `docker compose build` builds the same thing from this tree
+    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v79k}
     container_name: llama-s1-hands
     restart: unless-stopped
     stop_grace_period: 90s            # on SIGTERM the server writes its slots to the disk prompt cache
@@ -31,9 +31,9 @@ services:
       timeout: 5s
       start_period: 600s
       retries: 3
-    ports: ["8000:8000"]
+    ports: ["${LLAMA_S1_BIND:-127.0.0.1}:8000:8000"]
     devices: ["/dev/dri:/dev/dri"]
-    group_add: ["44", "993"]          # video, render - check yours: getent group video render
+    group_add: ["${VIDEO_GID:-44}", "${RENDER_GID:-993}"]          # video, render - check yours: getent group video render
     environment:
       # Same runtime knobs as the s1 brain (see deploy/s1/docker-compose.brain-1m.yml for what each does), without the GTT
       # admission keys and without the sparse MTP draft / graph cache (not gated on this box yet).
@@ -62,7 +62,10 @@ services:
       - LLAMA_MTP_CATCHUP_ATTN=0
     volumes:
       - ${MODELS_DIR:-./models}:/models:ro
-      - ${SLOTS_DIR:-./slots}:/slots
+      - type: bind
+        source: ${SLOTS_DIR:-./slots}/v79/hands
+        target: /slots
+        bind: { create_host_path: false }
       - ../../models/templates:/app/models/templates:ro   # chat template files of this tree (the image ships no models/)
     command:
       - "-m"
@@ -135,12 +138,6 @@ services:
       - "--cache-disk-async"
       - "1024"                          # asynchronous save with 1 024 MiB of host staging
       - "--cache-disk-incr"             # incremental re-save: unchanged KV blocks come from the last save (byte-identical files)
-      # Upgrading from v59k or older only (v60k-v73k share one key): to keep the stored conversations, uncomment the next two
-      # lines with the OLD key (the ns-<key> directory name in /slots/prompt-cache/hands, or "key" in GET /disk-cache of the old
-      # server). Read-only; without adoption the cache cleanup deletes the old namespace once idle past the TTL or once foreign
-      # namespaces exceed half the quota (docs/s1/DEPLOY.md, section 4). A fresh install has nothing to adopt.
-      # - "--cache-disk-adopt"
-      # - "<old key>"
       - "--no-context-shift"
       - "--spec-type"
       - "draft-mtp"

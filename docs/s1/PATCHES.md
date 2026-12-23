@@ -503,3 +503,28 @@ reproduce the v64 tree (`6f39b1652`, rev `c5b3462ed`, `prod-v11-stage9-pkg3`). T
 tier of the oracle (its release gate record, not in this tree; the deep tripwire the night after re-ran the control arms), plus each
 kernel's byte classifier against the v63 build and its op tests; 0252's probabilistic mode is on in the v64 composes but was
 not part of the gated (greedy) configuration.
+
+## v79 integrated source
+
+The [runtime snapshot](https://github.com/vahpetr/llama.cpp-s1-fork/commit/a9384e453ea00bed1b35497f241acd645ccbacc4)
+contains the following changes on top of `ffb9df672` in application order.
+The numbers identify patch sets. Gaps are intentional. In particular, the experimental
+0549 narrow MoE dispatch is excluded. See [validation scope](RELEASE-NOTES.md#validation-scope)
+for the measured profiles and [settings](KNOBS.md#v79) for defaults.
+
+| Patches | Change | Check or limitation |
+|---|---|---|
+| 0520–0524 | Muse text, vision and video support, DFlash device rows, structured input handling and separate SWA KV types | Architecture and media tests. The example selects host DFlash2. |
+| 0531–0535 | DFlash2 adaptive width, sparse KV, short SWA append and Muse slot ring preservation | Single-slot trials. Short append stays off. |
+| 0541 | Private markers for structured chat attachments with input-span tracking | Literal markers in user and tool text, image and malformed-count checks. |
+| 0542 | Direct disk block reader | `test-cache-compat-key`, including split, short and corrupt reads. |
+| 0537, 0543–0544 | Muse tool preparation, Flash-Next checkpoint hints and checkpoint buffer reuse | `test-cache-align`, including ownership and failed writes. |
+| 0545–0547, 0551–0552 | Guarded trial, transactional tool delta, UI and cooperative Vulkan cancellation, capability reporting | Opt-in. `test-cache-align` and single-slot trials, subject to execution-order changes. |
+| 0550, 0553–0554 | Client timing rule, capability negotiation and strict aligned prefix validation | UI tests, cancellation and changed-history checks. |
+| 0548 | Overlap sparse allocation and disk checkpoint reads | `test-cache-compat-key` and paired cold restores. |
+| 0555 | Conditional slot restore on the model thread | Contending restore, busy, truncated and count-mismatch cases. |
+| 0556 | Internal memory append transaction and verified rollback | `test-cache-align` covers failure, cancellation, invalidation and one-shot adoption. |
+
+The protocol and storage checks do not constitute an EXACT gate on every model or
+prompt length. Speculative execution can change batching and is treated as a
+COMPOSITION risk. Timing comparisons apply only to the measured configurations.

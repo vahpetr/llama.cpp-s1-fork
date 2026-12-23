@@ -11,6 +11,35 @@ The historical tables describe v77 (fork revision `ba604efa9`, `p16f-tool-limits
 (`deploy/s1/`, v77); "-" = unset (the default). Rows marked (?) I have not re-checked
 against the code for this table.
 
+## v79
+
+The following settings describe the [public deployment profiles](DEPLOY.md).
+For the original defaults of earlier releases see the tables below.
+
+| Setting | Enabled in v79 examples | Scope |
+|---|---|---|
+| `LLAMA_S1_BIND` | `127.0.0.1` | Published address for both Flash-Next profiles and the hands. Qwen4 uses `QWEN4_BIND` and Muse uses `MUSE_BIND`. |
+| `LLAMA_KV_SPARSE=1` | Flash-Next 1M | SCHED. Bind Vulkan target KV in steps of 8192 tokens. Requires a supported single-device layout, `LLAMA_GTT_USED_PATH`, `LLAMA_GTT_ADMISSION_MIB` and [host headroom](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile). This controls storage independently of QSA. |
+| `LLAMA_DISK_CACHE_DIRECT_BLOCK=1` | Flash-Next 1M | Read whole KV blocks into the destination and validate before use. Split or unsupported reads use the regular buffered path. |
+| `LLAMA_Q38_CKPT_OVERLAP=1` | Flash-Next 1M | Overlap bounded checkpoint reads with binding sparse target memory on eligible cold disk restores. |
+| `LLAMA_Q38_CKPT_RECYCLE=1` | Flash-Next 1M | Reuse a retired compatible host checkpoint buffer after handling the displaced record. |
+| `LLAMA_TOOL_PREFILL=1` | Flash-Next 1M | Accept eligible lightweight checkpoint hints from a cooperating client. Ordinary chat requests do not initiate speculative tool processing. |
+| `--no-chat-input-special` | Flash-Next brain and Muse | Treat supported structured input spans as text. The template still supplies control tokens. This is not an authorization boundary. |
+| `LLAMA_MUSE_SLOT_EXACT=1` | Muse | Save and restore local SWA ring layout for supported target and draft states. Use `-lv 4` and check `muse_slot_exact: enabled=1`. |
+| `LLAMA_DFLASH_DEV=0` | Muse | Host path for DFlash2. Short-window `LLAMA_MUSE_SWA_APPEND` is unset. |
+
+### Experimental tool processing
+
+The public profiles leave `LLAMA_Q38_TOOL_PP`, `LLAMA_Q38_TOOL_DELTA` and
+`LLAMA_Q38_TOOL_CANCEL` unset. Even with all three set to `1` on a compatible 1M
+Flash-Next layout, the server checks ownership and actual aligned input before accepting
+one non-final block of 2048 positions. The prefix and new input together must fit in
+524288 tokens, with 4097–32768 new tokens. The protected client requires
+`/props.tool_prefill` version 1, delta mode, one slot and the two explicit WebUI settings
+`q38ToolPrefill` and `q38ToolAdaptive`. Its timing rule only considers estimates through
+131008 tokens. Cancellation is cooperative. A failed match must restore the original state.
+Do not grant tool permissions on the basis of text returned by the model.
+
 ## v78-qwen4 brain profiles
 
 | Setting | Default | Effect |

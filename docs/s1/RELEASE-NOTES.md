@@ -1,10 +1,87 @@
 # Release notes
 
+## v79
+
+The Docker Hub images `vahpetr/llama-cpp-s1-fork:v79` (brain) and
+`vahpetr/llama-cpp-s1-fork:v79k` (hands) contain the same Linux amd64 runtime.
+Pin the published manifest for repeatable pulls.
+
+```sh
+docker pull vahpetr/llama-cpp-s1-fork@sha256:124bf4bec37ca04e70742149d1a0eea9a9442e3d54fb132e90c6ba0fbf92ee85
+```
+
+Use that full reference as `LLAMA_S1_IMAGE` to run by digest. The image config digest is
+`sha256:be475588e830eaff655f2871cf83f68220b243e6216c7cecb2c670a4eb2bbfbe`.
+The manifest contains the same config and 15 uncompressed layer identities as the
+tested amd64 platform. A local multi-manifest build with provenance has a different index ID.
+
+- The [engine commit](https://github.com/vahpetr/llama.cpp-s1-fork/commit/a9384e453ea00bed1b35497f241acd645ccbacc4)
+  has Git tree `8106690dff772b1ca1e1855d8d1a2f2e0139ff2b`, based on `ffb9df672`.
+  `GET /props` reports `build_info` as `b11402-ffb9df672-s1-v79`. The CLI reports build
+  `11402` and commit `ffb9df672-s1-v79`. The public branch adds deployment files and documentation. The branch commit count identifies the public distribution
+  separately from the embedded build number.
+- The UI was built from `tools/ui` with Node 24.23.0,
+  `LLAMA_BUILD_NUMBER=b11402-0553` and `Q38_UI_VERSION=q38-0553-v1`.
+  The [source build](../../deploy/README.md#the-image) and the scheduled GitHub Actions
+  container builds use a different packaging recipe.
+- The 1M Flash-Next profile enables sparse allocation of physical KV pages, direct disk block reads,
+  checkpoint buffer reuse and overlap on eligible cold restores. Tool hints can checkpoint a live slot.
+  The public examples leave speculative processing of tool output and early cancellation off.
+- Native Qwen4 retains dense KV and optional MTP. Muse adds text, vision and DFlash2 support.
+  Its example saves F16 sliding-window state and keeps short-window append disabled.
+- With structured chat, literal media markers in text no longer count as attachments.
+  The raw completion and audio transcription APIs are outside that change.
+- Host port 8000 defaults to loopback. New private slot directories keep the earlier versions intact.
+  Read [upgrade and rollback](DEPLOY.md#4-upgrading) before switching.
+
+### Conditional slot restore
+
+Check for `"slot_restore_if_empty":{"version":1}` in `GET /props` on an awake server
+with slots and a slot-save path enabled. A trusted client that knows the model, session,
+filename and positive logical token count from a matching save can send one request.
+This example assumes `saved.bin` is the matching 143-token snapshot.
+
+```http
+POST /slots/0?action=restore_if_empty HTTP/1.1
+Content-Type: application/json
+
+{"filename":"saved.bin","expected_tokens":143}
+```
+
+The model thread checks the slot as it processes the operation. A busy or occupied slot returns
+409 without being cleared. A malformed ID, bad count or invalid main payload returns 400.
+Insufficient memory can return 503. Skip restore on an unsupported server. A prior
+`GET /slots` cannot reserve a slot. Never retry a failed conditional restore with unconditional
+`restore` or `erase`. A successful restore does not grant an ongoing lease.
+
+On 200 require `restore_if_empty: true`, the same `id_slot` and `filename`, the expected
+`n_restored`, a positive `n_read` no greater than the saved size, and a finite nonnegative
+`timings.restore_ms`. For media, use the logical count from the save, which can differ from
+the packed word count. On timeout or a malformed response the state is unknown.
+
+### Validation scope
+
+Ten CTest targets and the Muse architecture test passed. Isolated CPU tests checked
+competing restores, a request during generation, count mismatch, truncation and image state.
+In each of three two-request races only one restore succeeded. A busy slot retained its tokens.
+
+Single-slot Vulkan trials used an allocated capacity of 1,048,576 on Qwen3.8, native Qwen4 and Muse.
+They compared live and file-restored continuations at 8,255 and 32,831 saved tokens, with
+512 new positions and 64 output tokens. Muse also ran three shorter pairs. The trials included
+PNG input and ordinary streaming tool calls. A correct protocol exchange did not always
+produce the requested answer. These checks establish neither 1M recall nor universal state equivalence.
+
+The public Qwen3.8 setup downloads a full-vocabulary draft. The test used a pruned draft.
+The portable examples use different host paths and bindings. All five Compose files were
+checked with `docker compose config`. The 524k, optional Qwen4 MTP and five-slot 780M
+configurations have no new hardware qualification for v79. Older performance tables retain
+their original revisions.
+
 ## v78-qwen4 · s1 brain
 
 Use `vahpetr/llama-cpp-s1-fork:v78-qwen4` for the Qwen3.8 Flash-Next 1M/524k profiles
 or native Qwen4-35B-A3B at 1M. The engine revision is `ffb9df672388e9be8819e4bf5e66e5a95579550b`.
-The numbered stable release and `:latest` are v77; hands use v77k.
+At the time of that release the stable brain ran v77 and the hands ran v77k.
 
 | Engine revision | Changes carried into the brain image |
 |---|---|

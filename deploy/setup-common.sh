@@ -58,8 +58,13 @@ check_docker() {
 # check_disk DIR BYTES_NEEDED
 check_disk() {
     local dir="$1" need="$2" avail
-    mkdir -p "$dir"
-    avail=$(df -PB1 "$dir" | awk 'NR == 2 { print $4 }')
+    local probe="$dir"
+    if [ "$DRY_RUN" = 1 ]; then
+        while [ ! -d "$probe" ]; do probe=$(dirname -- "$probe"); done
+    else
+        mkdir -p "$dir"
+    fi
+    avail=$(df -PB1 "$probe" | awk 'NR == 2 { print $4 }')
     info "free space in $dir: $(human "$avail") (this run may still need up to $(human "$need"))"
     if [ "$avail" -lt "$need" ]; then
         warn "not enough free space for the remaining steps"
@@ -70,12 +75,19 @@ check_disk() {
 GTT_TOTAL_MIB=0
 # check_gtt NEEDED_MIB: read the GTT limit the amdgpu driver reports (falls back to ttm.pages_limit)
 check_gtt() {
-    local need="$1" f bytes pages
+    local need="$1" requested="${2:-}" f bytes pages
+    local paths=(/sys/bus/pci/drivers/amdgpu/*/mem_info_gtt_total /sys/class/drm/card*/device/mem_info_gtt_total)
+    if [ -n "$requested" ]; then
+        [[ "$requested" =~ ^/sys/.*/mem_info_gtt_used$ ]] || die "invalid LLAMA_GTT_USED_PATH"
+        paths=("${requested%_used}_total")
+    fi
     # the amdgpu driver dir first: the path handed to the server must survive a reboot, and /sys/class/drm/cardN does not
     # (my s1 went card1 -> card0 at a reboot and the server silently ran with headroom admission disabled for two days)
-    for f in /sys/bus/pci/drivers/amdgpu/*/mem_info_gtt_total /sys/class/drm/card*/device/mem_info_gtt_total; do
+    for f in "${paths[@]}"; do
         [ -r "$f" ] || continue
-        bytes=$(cat "$f"); GTT_TOTAL_MIB=$(( bytes / 1048576 ))
+        bytes=$(cat "$f")
+        [[ "$bytes" =~ ^[0-9]+$ ]] || die "invalid GTT total at $f"
+        GTT_TOTAL_MIB=$(( bytes / 1048576 ))
         case "$f" in /sys/bus/pci/drivers/amdgpu/*) f="/sys/bus/pci/devices/$(basename "$(dirname "$f")")/mem_info_gtt_total";; esac
         GTT_USED_PATH="${f%_total}_used"
         break
@@ -95,6 +107,10 @@ check_gtt() {
 
 check_vulkan() {
     local image="$1"
+    if [ "$DRY_RUN" = 1 ]; then
+        [ -e /dev/dri ] || warn "/dev/dri is missing. Startup requires a visible GPU."
+        return 0
+    fi
     [ -e /dev/dri ] || die "/dev/dri does not exist: no GPU visible to the host"
     if command -v vulkaninfo >/dev/null 2>&1; then
         info "Vulkan devices on the host:"

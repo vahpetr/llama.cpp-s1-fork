@@ -48,9 +48,15 @@ case "$BRAIN_MODEL" in
         ;;
     *) die "BRAIN_MODEL must be qwen38 or qwen4" ;;
 esac
-export MODELS_DIR="${MODELS_DIR:-$HERE/models}"
-export SLOTS_DIR="${SLOTS_DIR:-$HERE/slots}"
-export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v78-qwen4}"
+MODELS_DIR=$(realpath -m -- "${MODELS_DIR:-$HERE/models}")
+export MODELS_DIR
+SLOTS_DIR=$(realpath -m -- "${SLOTS_DIR:-$HERE/slots}")
+export SLOTS_DIR
+if [ "${BUILD:-0}" = 1 ]; then
+    # Keep local builds separate from the published image tag.
+    LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-llama-s1:local}"
+fi
+export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v79}"
 
 # ---- weights, sha256 as published on Hugging Face (LFS oid) and checked against my local files, as of 2026-10-10 ----------
 # Target: mradermacher's imatrix Q4_K_M of orcarouter/Qwen3.8-Flash-Next-Uncensored, published as 3 parts to concatenate.
@@ -76,22 +82,34 @@ log "prerequisites ($BRAIN_MODEL $BRAIN_CTX profile, models in $MODELS_DIR)"
 check_docker
 want download && find_hf
 command -v curl >/dev/null || die "curl is missing"
-check_gtt "$NEED_GTT_MIB"
+if [ "$BRAIN_MODEL" = qwen38 ] && [ "$BRAIN_CTX" = 1m ] && want up && [ -z "${LLAMA_GTT_USED_PATH:-}" ]; then
+    # The same counter can appear under both PCI and DRM. Count each GPU once.
+    counter=
+    for path in /sys/bus/pci/drivers/amdgpu/*/mem_info_gtt_used /sys/class/drm/card*/device/mem_info_gtt_used; do
+        [ -r "$path" ] || continue
+        if [ -z "$counter" ]; then
+            counter="$path"
+        elif ! [ "$path" -ef "$counter" ]; then
+            die "multiple AMD GPUs: set LLAMA_GTT_USED_PATH to the selected device's mem_info_gtt_used"
+        fi
+    done
+fi
+check_gtt "$NEED_GTT_MIB" "${LLAMA_GTT_USED_PATH:-}"
 if [ "$GTT_TOTAL_MIB" -gt 0 ]; then
     # The bar is GTT - 3 424: 107 168 MiB on the current 108 GiB s1 cap. s1's committed compose still pins 109 216 (from the
     # 110 GiB era, 2026-10-03); this script's value is for hosts that follow the formula. No behaviour change.
     export LLAMA_GTT_ADMISSION_MIB=$(( GTT_TOTAL_MIB - 3424 ))
     info "GTT admission bar for this host: $LLAMA_GTT_ADMISSION_MIB MiB (GTT - 3 424; = 107 168 on a 108 GiB cap, while s1's compose pins 109 216 from the 110 GiB era)"
 fi
-[ -n "${GTT_USED_PATH:-}" ] && export LLAMA_GTT_USED_PATH="$GTT_USED_PATH"
-# check_disk creates its path. A dry run can check the same filesystem through the nearest existing parent.
-check_model_space() {
-    local dir="$1"
-    if [ "$DRY_RUN" = 1 ]; then
-        while [ ! -d "$dir" ]; do dir=$(dirname "$dir"); done
+export LLAMA_GTT_USED_PATH="${LLAMA_GTT_USED_PATH:-${GTT_USED_PATH:-}}"
+if [ "$BRAIN_MODEL" = qwen38 ] && [ "$BRAIN_CTX" = 1m ] && want up; then
+    # The Vulkan sparse allocator reads this environment variable independently of server admission.
+    if [[ ! "$LLAMA_GTT_USED_PATH" =~ ^/sys/.*/mem_info_gtt_used$ || ! -r "$LLAMA_GTT_USED_PATH" ]] ||
+       ! grep -qxE '[0-9]+' "$LLAMA_GTT_USED_PATH"; then
+        die "1M sparse KV requires a readable GPU counter. Set LLAMA_GTT_USED_PATH (deploy/README.md)."
     fi
-    check_disk "$dir" "$2"
-}
+    info "sparse KV counter: $LLAMA_GTT_USED_PATH"
+fi
 weight_files=("$TARGET" "$MMPROJ" "$DRAFT")
 if [ "$BRAIN_MODEL" = qwen4 ]; then
     # These are independent GGUF shards. llama-server opens all three from the first filename.
@@ -115,7 +133,7 @@ vision 614194208 a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc49
 mtp 1069870752 8dd9648352fd1f95c83998acac8850aa993dc24ced00209708212c1aa08a35a1 mtp-Qwen4-35B-A3B-Q4_0.gguf
 WEIGHTS
     if want download; then
-        check_model_space "$model_dir" "$need"
+        check_disk "$model_dir" "$need"
         log "Qwen4 weights at $rev"
         for i in "${!weight_files[@]}"; do
             file="$MODELS_DIR/${weight_files[$i]}"
@@ -133,7 +151,7 @@ elif want download; then
     [ -f "$MODELS_DIR/$TARGET" ] || need=$(( 119150723360 + 39728447488 ))
     [ -f "$MODELS_DIR/$MMPROJ" ] || need=$(( need + MMPROJ_SIZE ))
     [ -f "$MODELS_DIR/$DRAFT" ] || need=$(( need + DRAFT_SIZE ))
-    check_model_space "$MODELS_DIR" "$need"
+    check_disk "$MODELS_DIR" "$need"
     log "weights"
     if [ -f "$MODELS_DIR/$TARGET" ] && [ ! -f "$MODELS_DIR/$TARGET.assembling" ] && [ "$DRY_RUN" = 0 ] \
         && sha_ok "$MODELS_DIR/$TARGET" "$TARGET_SHA"; then
@@ -175,7 +193,7 @@ fi
 if want up; then
     log "image $LLAMA_S1_IMAGE"
     if [ "${BUILD:-0}" = 1 ]; then
-        info "building from this tree (same recipe as my prod images: .devops/vulkan.Dockerfile, target server)"
+        info "building the standalone server target from this tree (.devops/vulkan.Dockerfile)"
         run docker compose -f "$COMPOSE" build
     elif ! docker image inspect "$LLAMA_S1_IMAGE" >/dev/null 2>&1; then
         run docker pull "$LLAMA_S1_IMAGE" || die "pull failed; build it instead: BUILD=1 $0"
@@ -187,7 +205,11 @@ if want up; then
         [ "$DRY_RUN" = 1 ] || [ -f "$MODELS_DIR/$f" ] || die "missing $MODELS_DIR/$f (run without --only up first)"
     done
     log "start ($COMPOSE)"
-    run mkdir -p "$SLOTS_DIR"
+    slot_profile="brain-$BRAIN_CTX"
+    if [ "$BRAIN_MODEL" = qwen4 ]; then
+        slot_profile="qwen4-$QWEN4_CTX-v$QWEN4_VISION-mtp$QWEN4_MTP"
+    fi
+    (umask 077; run mkdir -p "$SLOTS_DIR/v79/$slot_profile")
     if [ "$DRY_RUN" = 0 ] && docker ps --format '{{.Names}}' | grep -qE '^llama-s1-(brain|hands)' \
         && ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
         warn "another llama-s1 container is running; two model loads on one GPU run the box out of memory"
@@ -200,5 +222,7 @@ if want up; then
         wait_health 8000 900 docker exec "$CONTAINER"
         smoke 8000 docker exec "$CONTAINER"
     fi
-    log "done - webui at http://<this host>:$PORT/ , logs: docker logs -f $CONTAINER"
+    addr="${LLAMA_S1_BIND:-127.0.0.1}"
+    if [ "$BRAIN_MODEL" = qwen4 ]; then addr="${QWEN4_BIND:-127.0.0.1}"; fi
+    log "done - webui at http://$addr:$PORT/ , logs: docker logs -f $CONTAINER"
 fi

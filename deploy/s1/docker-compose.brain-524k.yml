@@ -1,11 +1,11 @@
-# Brain, 524k context, one slot - AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S / gfx1151), 128 GB, Vulkan. Engine v78-qwen4.
-# Same as docker-compose.brain-1m.yml except the context size (and the names / cache dir). Use this one if your GTT limit is
-# below 108 GiB or you want more headroom. Not measured on v73. Same YaRN and QSA as the 1M profile.
+# Brain, 524k context, one slot - AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S / gfx1151), 128 GB, Vulkan. Engine v79.
+# Same YaRN and QSA as the 1M profile, with dense KV allocation and the standard disk reader.
+# The capacity of 525312 tokens is not divisible by 8192. Do not set LLAMA_KV_SPARSE here.
 #
 #   BRAIN_CTX=524k deploy/s1/setup-brain.sh        # downloads + checks the weights, pulls the image, starts this file, smoke-tests it
-#   or by hand: docker compose -f docker-compose.brain-524k.yml up -d   (MODELS_DIR / SLOTS_DIR / LLAMA_S1_IMAGE override the defaults)
+#   after creating the private slot directory (deploy/README.md): docker compose -f docker-compose.brain-524k.yml up -d   (MODELS_DIR / SLOTS_DIR / LLAMA_S1_IMAGE override the defaults)
 #
-# Volumes: ./models holds the GGUFs (deploy/README.md), ./slots the saved slots and the disk prompt cache. One GPU server at a time.
+# Volumes: ./models holds the GGUFs (deploy/README.md), ./slots/v79 holds saved slots and the disk prompt cache. One GPU server at a time.
 name: llama-s1-brain-524k
 services:
   llama:
@@ -13,7 +13,7 @@ services:
       context: ../..
       dockerfile: .devops/vulkan.Dockerfile
       target: server
-    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v78-qwen4}   # prebuilt; `docker compose build` builds the same thing from this tree
+    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v79}
     container_name: llama-s1-brain-524k
     restart: unless-stopped
     stop_grace_period: 90s            # on SIGTERM the server writes its slot to the disk prompt cache (a few seconds)
@@ -39,9 +39,9 @@ services:
       timeout: 5s
       start_period: 300s
       retries: 3
-    ports: ["8000:8000"]
+    ports: ["${LLAMA_S1_BIND:-127.0.0.1}:8000:8000"]
     devices: ["/dev/dri:/dev/dri"]
-    group_add: ["44", "992"]          # video, render - check yours: getent group video render
+    group_add: ["${VIDEO_GID:-44}", "${RENDER_GID:-992}"]          # video, render - check yours: getent group video render
     environment:
       # --- Vulkan backend ---
       - GGML_VK_DISABLE_MMQ_CM1=1       # keep the int8 coopmat1 MMQ path off: it lowered MTP draft acceptance at depth on my box
@@ -81,10 +81,13 @@ services:
       - LLAMA_GTT_ONCE_MIB=1200         # one-time first-use growth allowed before the slope applies
       - LLAMA_GTT_SLACK_PCT=0
       - LLAMA_GTT_ADMISSION_MAX_WAIT_S=300   # after 300 s of waiting the request gets HTTP 503
-      - LLAMA_GTT_USED_PATH=${LLAMA_GTT_USED_PATH:-/sys/bus/pci/devices/0000:bd:00.0/mem_info_gtt_used}   # my GPU; setup-brain.sh sets yours (docs/s1/DEPLOY.md, "GPU sysfs paths")
+      - LLAMA_GTT_USED_PATH=${LLAMA_GTT_USED_PATH:-}   # autodetect or set by setup-brain.sh
     volumes:
       - ${MODELS_DIR:-./models}:/models:ro
-      - ${SLOTS_DIR:-./slots}:/slots
+      - type: bind
+        source: ${SLOTS_DIR:-./slots}/v79/brain-524k
+        target: /slots
+        bind: { create_host_path: false }
       - ../../models/templates:/app/models/templates:ro   # chat template files of this tree (the image ships no models/)
     command:
       - -m
@@ -157,12 +160,6 @@ services:
       - --cache-disk-async
       - "1024"                          # asynchronous save: 1 024 MiB of host staging, worker threads write the blocks
       - --cache-disk-incr               # incremental re-save: unchanged KV blocks come from the last save (byte-identical files)
-      # --- upgrading from v59 or older only (v60-v73 share one key): keep the stored conversations (docs/s1/DEPLOY.md, section 4) ---
-      # Uncomment the next two lines and put the OLD key there (the ns-<key> directory name, or "key" in GET /disk-cache of the
-      # old server). The old namespace is opened read-only; without adoption the cache cleanup deletes it once idle past
-      # --cache-disk-ttl-days or once foreign namespaces exceed half of --cache-disk-gib. A fresh install has nothing to adopt.
-      # - --cache-disk-adopt
-      # - "<old key>"
       - --slot-prompt-similarity
       - "0.5"
       - --no-context-shift              # the recurrent layers cannot shift; the client must compact before the window is full
@@ -193,6 +190,7 @@ services:
       - --repeat-penalty
       - "1.0"
       - --jinja
+      - --no-chat-input-special
       - --chat-template-file            # the GGUF template with the reasoning/content boundary kept as generated (patches 0475/0476)
       - /app/models/templates/qwen3.8-flash-next-preserve-ws.jinja
       - --drift-guard                   # opt-in stop on a second </think> in the content phase (stop_type think_reenter); off here

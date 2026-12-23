@@ -1,13 +1,24 @@
 # Weights: what I run, why, and how it was checked
 
 I upload no weights. Everything below is a third-party upload on Hugging Face (mradermacher, SC117, dzannotti, kingjones777,
-orcarouter, unsloth, ggml-org) under its own license and model card; you download it yourself. The setup scripts
+orcarouter, unsloth, ggml-org, meta-models) under its own license and model card; you download it yourself. The setup scripts
 (`deploy/s1/setup-brain.sh`, `deploy/balkon/setup-hands.sh`) do the downloads, the sha256 checks and the local re-encode; this
 page explains the choices. The Qwen4 checksums below refer to a pinned GGUF revision. The Flash-Next hashes were checked on 2026-10-10.
 
 The Flash-Next model family is Qwen3.8-Flash-Next (architecture `qwen4exp`): 48 layers (12 x [3 Gated-DeltaNet + 1 attention]), 512
 experts top-10 + 1 shared, 125B parameters + a 51B per-layer n-gram embedding table (PLE) + a 4B MTP head, ~6B active per token,
 native context 262 144.
+
+## Muse Glimmer 1.5 30B
+
+The [optional Compose profile](../../deploy/README.md#muse-glimmer-15-30b) uses three files
+from [meta-models/Muse-Glimmer-1.5-30B-GGUF at revision 916bf4e](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/tree/916bf4e6737f6e99751310a7d4c569f21da516aa).
+Review the model terms, obtain all three files from that revision and check their digests against the
+publisher's records. Put them directly in `deploy/s1/models/muse-glimmer-1.5-30b/`.
+
+- `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
+- `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`
+- `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
 
 ## Qwen4-35B-A3B
 
