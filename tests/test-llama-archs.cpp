@@ -189,6 +189,7 @@ static void usage(char ** argv) {
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
     LOG("  --s1-engram              -a deepseek41 -o only: 4-grams, 8 heads/order, top 6 of 8 experts\n");
+    LOG("  --s1-skipped-rows        -a deepseek41 -o only: 7 layers with top-k reuse after the last KV source\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
@@ -828,12 +829,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
 
     if (arch == LLM_ARCH_DEEPSEEK41) {
+        // [TAG_UP34914] In the seven-layer fixture, layer 5 reuses the top-k from the last KV source (layer 4).
+        std::vector<uint32_t> ratios = {0, 0, 2, 2};
+        ratios.resize(n_layer, 1);
         ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,          uint32_t(8));
         ms.add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,            uint32_t(32));
-        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,             std::vector<uint32_t>({0, 0, 2, 2, 1, 1}));
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,             ratios);
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,     160000.0f);
         ms.add_kv(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,            std::vector<uint32_t>({2, 4}));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS,       std::vector<uint32_t>({2, 4, 5}));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS,       std::vector<uint32_t>({2, 4, n_layer - 1}));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, int32_t(4));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, uint32_t(4096));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   uint32_t(4));
@@ -1516,7 +1520,7 @@ static void set_s1_engram_fixture(gguf_context * ctx) {
 }
 
 static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity,
-                       const std::string & dir, const bool s1_engram) {
+                       const std::string & dir, const bool s1_engram, const bool s1_skipped_rows) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -1560,7 +1564,7 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
                 LOG_INF("%s: %s model (%s) is unsupported, skipping\n", __func__, llama_arch_name(arch), moe ? "MoE" : "dense");
                 continue;
             }
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, s1_skipped_rows ? 7 : 0);
             if (s1_engram) {
                 GGML_ASSERT(arch == LLM_ARCH_DEEPSEEK41 && moe);
                 set_s1_engram_fixture(gguf_ctx.get());
@@ -2341,6 +2345,7 @@ int main(int argc, char ** argv) {
     float stdev = 0.1f;
     std::string out;
     bool s1_engram = false;
+    bool s1_skipped_rows = false;
     const char * target_backend = nullptr;
     bool kv_shift = false;
 
@@ -2422,6 +2427,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--s1-engram") == 0) {
             s1_engram = true;
+        } else if (strcmp(argv[i], "--s1-skipped-rows") == 0) {
+            s1_skipped_rows = true;
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
         } else {
@@ -2443,8 +2450,12 @@ int main(int argc, char ** argv) {
             LOG_ERR("--s1-engram requires -a deepseek41 -o <directory>\n");
             return 1;
         }
+        if (s1_skipped_rows && (arch_filter != "^deepseek41$" || out.empty() || s1_engram || kv_shift)) {
+            LOG_ERR("--s1-skipped-rows requires -a deepseek41 -o <directory> without --s1-engram or --kv-shift\n");
+            return 1;
+        }
         if (!out.empty()) {
-            return save_models(arch_filter, seed, stdev, verbosity, out, s1_engram);
+            return save_models(arch_filter, seed, stdev, verbosity, out, s1_engram, s1_skipped_rows);
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);

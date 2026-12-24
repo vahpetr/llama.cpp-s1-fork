@@ -3,7 +3,7 @@
 Upstream [a08d6ab72](https://github.com/ggml-org/llama.cpp/commit/a08d6ab729313aececdd998b2c803edce9600b87) supplies the model implementation.
 These changes are isolated from the v80 release line. See [settings](KNOBS.md).
 DIAG covers tests. Runtime changes carry the conservative LOSSY review gate until model replay can establish their class.
-Each source check compares against the original patch series applied to this base, ignoring only the tag comments and these two documents.
+The source checks for 0565 through 0569 compare each import against the original patch series on this base, ignoring only the tag comments and these two documents.
 
 | Patch | Class | Change | Evidence at import |
 | --- | --- | --- | --- |
@@ -11,3 +11,9 @@ Each source check compares against the original patch series applied to this bas
 | 0566 `[TAG_MOE_BANK_PLACEMENT]` | LOSSY | Split fixed banks using the Vulkan tensor limit and cache budget. | Source matches. `test-moe-banks` and Vulkan checks pending. |
 | 0567 `[TAG_MOE_CACHE_COST]` | LOSSY | Compare one eviction candidate with a nearby alternative. | Source matches. `test-moe-cost` and direct I/O replay pending. |
 | 0569 `[TAG_MOE_MULTI_VICTIM]` | LOSSY | Plan one to eight misses in a full bank for a single token. | Source matches. Multi-victim `test-moe-cost` and replay pending. |
+| [#34914](https://github.com/ggml-org/llama.cpp/pull/34914) `[TAG_UP34914]` | DIAG | Add the `skipped_rows` case and opt in to a seven-layer fixture. Both existing six-layer fixtures skip this case. | Synthetic CPU comparison pending. |
+| #34914 `[TAG_UP34914]` | LOSSY | In a separate commit, discard cached attention masks whenever the window mask changes. | Logits can change on affected prompts. Real-model replay pending. |
+
+Both commits derive from [HamsterPark's change](https://github.com/ggml-org/llama.cpp/commit/70fc483d422355e875e0b4e44609d9768eb9c83d).
+The first commit keeps the original runtime for comparison. The second changes only `src/models/deepseek41.cpp`.
+Run the [same test](KNOBS.md#skipped-rows) on both commits with one generated GGUF.
