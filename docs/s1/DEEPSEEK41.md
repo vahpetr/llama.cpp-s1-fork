@@ -98,6 +98,19 @@ cmake --build build-vulkan -j1 --target llama-server
 build-vulkan/bin/llama-server --list-devices
 ```
 
+## Linux Vulkan direct reads
+
+On one Linux RADV system, four synthetic `O_DIRECT` reads into `Vulkan_Host` returned `EFAULT`.
+The same file descriptor and ranges worked with aligned CPU memory. Buffered reads into the Vulkan allocation also matched the reference bytes.
+
+For fixed Vulkan banks, request direct reads with `LLAMA_MOE_CACHE_DIRECT_IO=1` and set `LLAMA_MOE_CACHE_DIRECT_HOST=1` to stage them in CPU memory.
+Leave the second setting unset for the original backend buffer. Compare the same synthetic inputs with both settings.
+Require the `cpu=` stage marker, a positive final direct I/O total and no read failure or mmap fallback for the CPU staging run.
+Successful generation alone can hide a fallback. Check `pread` errors for the recorded errno.
+
+The CPU ring uses 32 slots of 2 MiB each plus alignment padding. Vulkan may copy each piece into another staging buffer and synchronize the upload.
+The eviction timer covers direct reads only. Measure total elapsed time separately before drawing any performance conclusion.
+
 ## Before using real weights
 
 - Verify the GGUF revision, checksums of every shard and the `deepseek41` architecture. Check the Vulkan device and driver. Synthetic checks cannot establish full-model correctness, memory fit or device performance.

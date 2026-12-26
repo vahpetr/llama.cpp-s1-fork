@@ -273,6 +273,7 @@ struct moe_cache_reader {
         size_t          n;      // bytes uploaded
         int32_t         sample = -1;
         uint32_t        us = 0;
+        int             read_errno = 0;
     };
 
     struct slot {
@@ -345,9 +346,18 @@ struct moe_cache_reader {
             LLAMA_LOG_WARN("%s: the experts are not mmap'd from the model files, direct I/O is not used\n", __func__);
             return;
         }
+        const char * host_stage = getenv("LLAMA_MOE_CACHE_DIRECT_HOST");
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+            // [TAG_MOE_DIRECT_HOST] Only the read destination changes. Keep the device events and bank uploads.
+            const auto reg = host_stage ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            const bool cpu_stage = llama_moe_direct::use_cpu_stage(host_stage, fixed_banks, reg ? ggml_backend_reg_name(reg) : nullptr);
+            if (cpu_stage) {
+                buft = ggml_backend_cpu_buffer_type();
+            } else if (host_stage && *host_stage && strcmp(host_stage, "0")) {
+                LLAMA_LOG_WARN("%s: ignoring LLAMA_MOE_CACHE_DIRECT_HOST, expected 1 with Linux Vulkan fixed banks\n", __func__);
+            }
             // A 2 MiB step preserves every valid alignment. Reserve less
             // than one extra step, including with the st_blksize fallback.
             size_t pad = fixed_banks ? align_max - 1 : 0;
@@ -366,14 +376,18 @@ struct moe_cache_reader {
             size_t shift = 0;
             if (!llama_moe_direct::region((uintptr_t) base, actual, align_max, bytes, shift) || shift > pad ||
                 (fixed_banks && ggml_backend_buffer_get_type(buf.get()) != buft)) {
-                LLAMA_LOG_WARN("%s: no pinned buffer for %s, its experts are read through mmap\n", __func__, ggml_backend_name(backend));
+                LLAMA_LOG_WARN("%s: no %s buffer for %s, its experts are read through mmap\n", __func__, cpu_stage ? "CPU staging" : "pinned", ggml_backend_name(backend));
                 continue;
             }
             base += shift;
             stage & st = stages[backend];
             st.buf = std::move(buf); // free the original base, account the entire allocation
             st.slots.reserve(n_slots);
-            LLAMA_LOG_INFO("%s: direct I/O stage ready: alignment=%zu bytes, pinned=%zu bytes\n", __func__, align_max, actual);
+            if (cpu_stage) {
+                LLAMA_LOG_INFO("%s: direct I/O stage ready: alignment=%zu bytes, cpu=%zu bytes (LLAMA_MOE_CACHE_DIRECT_HOST=1)\n", __func__, align_max, actual);
+            } else {
+                LLAMA_LOG_INFO("%s: direct I/O stage ready: alignment=%zu bytes, pinned=%zu bytes\n", __func__, align_max, actual);
+            }
             for (int32_t i = 0; i < n_slots; ++i) {
                 st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
             }
@@ -439,7 +453,7 @@ struct moe_cache_reader {
     }
 
     // a short read continues at an aligned offset
-    static bool read_piece(const piece & p) {
+    static bool read_piece(piece & p) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         if (!llama_moe_direct::piece((uintptr_t) p.buf, p.offs, p.size, p.n_need, p.align, p.skew, p.n)) return false;
 #ifndef _WIN32
@@ -465,10 +479,15 @@ struct moe_cache_reader {
             }
 #else
             const ssize_t n = pread(p.fd, p.buf + done, p.size - done, (off_t) (p.offs + done));
-            if (n < 0 && errno == EINTR) {
-                continue;
+            if (n < 0) {
+                const int error = errno;
+                if (error == EINTR) {
+                    continue;
+                }
+                p.read_errno = error;
+                return false;
             }
-            if (n <= 0) {
+            if (n == 0) {
                 return false;
             }
 #endif
@@ -496,13 +515,14 @@ struct moe_cache_reader {
                 return;
             }
             const size_t i = n_taken++;
-            const piece p = pieces[i];
+            piece p = pieces[i];
             lock.unlock();
             uint32_t us = 0;
             const bool res = p.sample < 0 ? read_piece(p) :
                 llama_moe_cost::timed(ggml_time_us, [&] { return read_piece(p); }, us);
             lock.lock();
             if (p.sample >= 0) pieces[i].us = us;
+            if (!res) pieces[i].read_errno = p.read_errno;
             state[i] = res ? 1 : 2;
             cv_done.notify_all();
         }
@@ -570,6 +590,9 @@ struct moe_cache_reader {
                 std::unique_lock<std::mutex> lock(mutex);
                 cv_done.wait(lock, [&] { return state[i] != 0; });
                 if (state[i] == 2 && ok) {
+                    if (p.read_errno) {
+                        LLAMA_LOG_WARN("%s: direct I/O pread failed, errno=%d\n", __func__, p.read_errno);
+                    }
                     LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
                     ok = false;
                 }
@@ -2902,6 +2925,8 @@ struct llama_moe_cache::impl {
         }
         if (reader && reader->bytes > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+        } else if (reader && !reader->ok) {
+            LLAMA_LOG_WARN("llama_moe_cache: direct I/O disabled after a failed read, 0 bytes read\n");
         }
         for (const device & d : devices) {
             if (d.borrow.ig >= 0) {

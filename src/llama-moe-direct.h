@@ -3,10 +3,23 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace llama_moe_direct {
 
 constexpr size_t chunk = 2ull*1024*1024;
+
+// [TAG_MOE_DIRECT_HOST] Some Linux Vulkan mappings reject O_DIRECT reads with EFAULT.
+inline bool use_cpu_stage(const char * value, bool fixed_banks, const char * backend) {
+#if defined(__linux__)
+    return fixed_banks && value && !std::strcmp(value, "1") && backend && !std::strcmp(backend, "Vulkan");
+#else
+    (void) value;
+    (void) fixed_banks;
+    (void) backend;
+    return false;
+#endif
+}
 
 inline bool valid(size_t align) {
     return align && align <= chunk && !(align & (align - 1));

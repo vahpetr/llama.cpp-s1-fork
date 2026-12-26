@@ -10,6 +10,7 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 | 0569 | `LLAMA_MOE_CACHE_COST` | `off` | Extends 0567 without a new switch. Larger miss sets and multi-token lookups retain ClassLRU. Synthetic `.cost` files now use `MCOST2`. |
 | #34914 | `--s1-skipped-rows` | off | Export a seven-layer fixture with `test-llama-archs -a deepseek41 -o <dir>`. Incompatible with `--s1-engram` and `--kv-shift`. The runtime fix has no switch. |
 | 0567 / 0569 | `test-moe-cost --synthetic-trace`, `--multi-trace` | off | [Check synthetic cache decisions](#synthetic-traces) with Python 3.10+ on Linux. |
+| 0577 | `LLAMA_MOE_CACHE_DIRECT_HOST` | unset | Only `1` selects an aligned CPU read buffer for an eligible Linux Vulkan direct reader with fixed banks. The option leaves direct I/O selection unchanged. See [validation and cost](DEEPSEEK41.md#linux-vulkan-direct-reads). |
 
 ## Skipped rows
 

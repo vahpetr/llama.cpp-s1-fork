@@ -11,6 +11,21 @@ static void test_direct() {
     using namespace llama_moe_direct;
     constexpr size_t block = 1u << 20;
     constexpr size_t ring = 32*chunk;
+    // [TAG_MOE_DIRECT_HOST] The staging override is specific to Linux Vulkan fixed banks.
+#if defined(__linux__)
+    check(use_cpu_stage("1", true, "Vulkan"));
+#else
+    check(!use_cpu_stage("1", true, "Vulkan"));
+#endif
+    check(!use_cpu_stage(nullptr, true, "Vulkan"));
+    check(!use_cpu_stage("1", false, "Vulkan"));
+    check(!use_cpu_stage("1", true, nullptr));
+    for (const char * name : {"CPU", "CUDA", "Vulkan0", "vulkan"}) {
+        check(!use_cpu_stage("1", true, name));
+    }
+    for (const char * value : {"", "0", "01", " 1", "1x", "true"}) {
+        check(!use_cpu_stage(value, true, "Vulkan"));
+    }
     check(alignment(block, true, 512, 512) == 512);
     check(alignment(block, true, 4096, 512) == 4096);
     check(alignment(block, true, 512, 4096) == 4096);
@@ -18,6 +33,12 @@ static void test_direct() {
     check(!alignment(block, true, 0, 0) && !alignment(block, true, 512, 768));
     check(!alignment(chunk + 1, false, 0, 0) && !alignment(block, true, 4*block, 512));
     size_t shift;
+    // Synthetic Q3_K and MXFP4 ranges after coalescing six cold misses.
+    check(region(block + 64, ring + 511, 512, ring, shift) && shift == 448);
+    check(piece(block + 64 + shift, 2406912, 338432, 338432, 512, 160, 6*56320));
+    check(piece(block + 64 + shift + chunk, 3414528, 338432, 338432, 512, 160, 6*56320));
+    check(piece(block + 64 + shift + 2*chunk, 2884096, 418304, 418304, 512, 160, 6*69632));
+    check(!piece(block + 64, 2406912, 338432, 338432, 512, 160, 6*56320));
     for (size_t a : { size_t(512), block, chunk }) {
         const uintptr_t base = 4*block + 1;
         check(!region(base, ring + a - 2, a, ring, shift));
