@@ -8,7 +8,7 @@
 	} from '$lib/components/app';
 	import SettingsGroup from '$lib/components/app/settings/SettingsGroup.svelte';
 	import { ConversationSelectionMode, FileExtensionText, HtmlInputType } from '$lib/enums';
-	import { ConversationTransferService } from '$lib/services';
+	import { ConversationTransferService, DatabaseService } from '$lib/services';
 	import { conversationsStore, modelsStore, serverStore, settingsStore } from '$lib/stores';
 	import { createMessageCountMap, exportWithBackendSamplingLock } from '$lib/utils';
 	import { fade } from 'svelte/transition';
@@ -149,13 +149,12 @@
 
 	async function handleExportConfirm(selectedConversations: DatabaseConversation[]) {
 		try {
-			const allData: ExportedConversation[] = await Promise.all(
-				selectedConversations.map(async (conv) => {
-					const messages = await conversationsStore.getConversationMessages(conv.id);
-
-					return { conv: $state.snapshot(conv), messages: $state.snapshot(messages) };
-				})
+			const snapshot = await DatabaseService.getConversationsWithMessages(
+				selectedConversations.map((conv) => conv.id)
 			);
+			const allData = [...snapshot.values()];
+
+			if (allData.length === 0) throw new Error('No conversations to export');
 
 			if (allData.length === 1) {
 				ConversationTransferService.downloadConversationFile(allData[0]);
@@ -163,7 +162,7 @@
 				ConversationTransferService.downloadConversationsArchive(allData);
 			}
 
-			exportedConversations = selectedConversations;
+			exportedConversations = allData.map(({ conv }) => conv);
 			showExportSummary = true;
 			showImportSummary = false;
 			showExportDialog = false;

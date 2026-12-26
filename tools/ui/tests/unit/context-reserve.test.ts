@@ -24,10 +24,15 @@ beforeAll(() => {
 });
 
 import { CONTEXT_RESERVE } from '$lib/constants';
-import { MessageRole } from '$lib/enums';
+import { MessageRole, ToolSource } from '$lib/enums';
+import { serverStore } from '$lib/stores/server.svelte';
+import { permissionsStore } from '$lib/stores/permissions.svelte';
+import { toolsStore } from '$lib/stores/tools.svelte';
+import { ToolsService } from '$lib/services/tools.service';
 import { ChatService } from '$lib/services/chat.service';
 import { DatabaseService } from '$lib/services/database.service';
 import { clearImEndCacheForTest } from '$lib/services/im-end-token';
+import { AgenticGates } from '$lib/stores/agentic/gates.svelte';
 import { agenticStore } from '$lib/stores/agentic/index.svelte';
 import { draftMessagesStore } from '$lib/stores/chat/drafts.svelte';
 import { chatStore } from '$lib/stores/chat/index.svelte';
@@ -41,6 +46,7 @@ import {
 	cappedThinkingBudget,
 	compactedConversationName,
 	contextBudget,
+	estimateApiMessageTokens,
 	estimateMessageTokens,
 	joinContinuation,
 	joinContinuationChecked,
@@ -117,7 +123,7 @@ function sse(
 
 // ── a fake database + the conversation store over it ───────────────────────────────────────────
 
-type Respond = (body: Record<string, unknown>, n: number, url: string) => Response;
+type Respond = (body: Record<string, unknown>, n: number, url: string) => Response | Promise<Response>;
 
 function harness(
 	nCtx: number,
@@ -1871,4 +1877,265 @@ describe('astra v55: whitespace-normalised echo detection', () => {
 		);
 		expect(warn).toHaveBeenCalled();
 	}, 60000);
+});
+
+describe('agentic stream failure and recovery', () => {
+	afterEach(() => {
+		chatStore.showErrorDialog(null);
+		cleanup();
+	});
+	const failure = {
+		code: 503,
+		type: 'unavailable_error',
+		message: 'Compute device lost. Server restart required.',
+		reason: 'device_lost',
+		retryable: false
+	};
+	const packet = (event: unknown) => 'data: ' + JSON.stringify(event) + '\n\n';
+
+	it.each(['', 'partial', 'no timings', 'stop', 'switch'])(
+		'never copies a previous step over "%s" after 16 tools',
+		async (scenario) => {
+			const stopped = scenario === 'stop';
+			const switched = scenario === 'switch';
+			const partial = switched || scenario === 'partial' ? 'partial' : '';
+			const beforeHeaders = scenario === 'no timings';
+			const user = msg(MessageRole.USER, 'synthetic', { parent: 'root' });
+			const first = msg(MessageRole.ASSISTANT, '', { parent: user.id });
+			const conv = {
+				id: 'c1',
+				currNode: first.id,
+				name: 'synthetic',
+				lastModified: 1,
+				toolsSnapshot: JSON.stringify([{ type: 'function', function: { name: 'fixture' } }])
+			};
+			const cancel = vi.spyOn(ChatService, 'cancelServerStream').mockResolvedValue();
+			const { db, bodies, pathOf } = harness(50000, [user, first], conv, async (_body, i) => {
+				if (i > 17) throw Error('unexpected replay');
+				if (i <= 16) {
+					const call = {
+						function: { arguments: '{}', name: 'fixture' },
+						id: 'tc-' + i,
+						index: 0,
+						type: 'function'
+					};
+					return new Response(
+						packet({ choices: [{ delta: { content: 'step ' + i } }] }) +
+							packet({ choices: [{ delta: { tool_calls: [call] } }] }) +
+							packet({
+								choices: [{ delta: {}, finish_reason: 'tool_calls' }],
+								timings: t(100, i * 1000, 60)
+							}) +
+							'data: [DONE]\n\n'
+					);
+				}
+				if (beforeHeaders) return Response.json({ error: failure }, { status: 503 });
+
+				if (stopped) {
+					await chatStore.stopGenerationForChat(conv.id);
+					throw new DOMException('Stopped', 'AbortError');
+				}
+
+				if (switched) {
+					const foreign = msg(MessageRole.ASSISTANT, 'other chat', { convId: 'foreign' });
+
+					conversationsStore.activeConversation = { ...conv, id: 'foreign', currNode: foreign.id };
+					conversationsStore.activeMessages = [foreign];
+					chatStore.setChatStreaming('foreign', foreign.content, foreign.id);
+				}
+
+				return new Response(
+					packet({ choices: [{ delta: { role: 'assistant' } }], timings: t(0, 17111, 0) }) +
+						(partial ? packet({ choices: [{ delta: { content: partial } }] }) : '') +
+						packet({ error: failure })
+				);
+			});
+			setConfig({ preEncodeConversation: true });
+			vi.mocked(agenticStore.runAgenticFlow).mockRestore();
+			vi.mocked(agenticStore.getConfig).mockReturnValue({
+				enabled: true,
+				maxTurns: beforeHeaders ? 16 : 20
+			} as never);
+			const extend = vi.spyOn(AgenticGates.prototype, 'requestContinue').mockResolvedValue(true);
+			vi.spyOn(serverStore, 'isRouterMode', 'get').mockReturnValue(false);
+			vi.spyOn(serverStore, 'contextSize', 'get').mockReturnValue(50000);
+			vi.mocked(modelsStore.props.getModelContextSize).mockReturnValue(null);
+			vi.spyOn(toolsStore, 'fetchServerTools').mockResolvedValue();
+			vi.spyOn(toolsStore, 'getToolSource').mockReturnValue(ToolSource.SERVER);
+			vi.spyOn(toolsStore, 'getToolServerLabel').mockReturnValue('fixture');
+			vi.spyOn(toolsStore, 'getPermissionKey').mockReturnValue('server:fixture');
+			vi.spyOn(permissionsStore, 'hasTool').mockReturnValue(true);
+			vi.spyOn(conversationsStore.preferences, 'policyEnabledServerIds').mockReturnValue([]);
+			const execute = vi
+				.spyOn(ToolsService, 'executeTool')
+				.mockResolvedValue({ content: 'result', isError: false });
+			const resume = vi.spyOn(ChatService, 'resumeStream').mockResolvedValue(null);
+			const warm = vi.spyOn(ChatService, 'areAllSlotsIdle').mockResolvedValue(false);
+			const complete = vi.fn();
+			const onError = vi.fn();
+			await chatStore.streamChatCompletion([user], first, complete, onError);
+
+			const last = pathOf(conv.id).at(-1)!;
+			expect(db.get(last.id)?.content).toBe(partial);
+			expect(last.timings?.cache_n).toBe(beforeHeaders || stopped ? undefined : 17111);
+			expect(extend).toHaveBeenCalledTimes(beforeHeaders ? 1 : 0);
+			expect(cancel).toHaveBeenCalledTimes(stopped ? 1 : 0);
+			expect(last.toolCalls).toBe('');
+			expect(pathOf(conv.id).at(-3)?.content).toBe('step 16');
+			expect(execute).toHaveBeenCalledTimes(16);
+			expect(bodies).toHaveLength(17);
+			const used = 16160 + estimateApiMessageTokens({ content: 'result', role: MessageRole.TOOL });
+			const cfg = conversationsStore.getContextConfig(conv.id);
+			const { reserve } = contextBudget({ ...cfg, nCtx: 50000, used });
+			expect(bodies[16].max_tokens).toBe(50000 - used - reserve);
+			expect(bodies[16].max_tokens as number).toBeLessThan(bodies[0].max_tokens as number);
+			expect(resume).not.toHaveBeenCalled();
+			expect(warm).not.toHaveBeenCalled();
+			expect(complete).not.toHaveBeenCalled();
+			if (stopped) {
+				expect(onError).not.toHaveBeenCalled();
+			} else {
+				expect(onError).toHaveBeenCalledExactlyOnceWith(
+					expect.objectContaining(failureFields(failure))
+				);
+			}
+			if (switched) {
+				const foreign = conversationsStore.activeMessages[0];
+
+				expect(foreign.content).toBe('other chat');
+				expect(conversationsStore.activeConversation?.currNode).toBe(foreign.id);
+				expect(chatStore.chatStreamingStates.get('foreign')?.response).toBe('other chat');
+				expect(chatStore.currentResponse).toBe('other chat');
+				chatStore.clearChatStreaming('foreign');
+			}
+			expect(chatStore.chatStreamingStates.has(conv.id)).toBe(false);
+			expect(ChatService.getStreamState(conv.id)).toBeNull();
+		}
+	);
+
+	function failureFields(e: typeof failure) {
+		return { message: e.message, reason: e.reason, retryable: e.retryable };
+	}
+
+	it('treats a structured error before DONE as terminal, even alongside a tool delta', async () => {
+		const complete = vi.fn(),
+			error = vi.fn();
+		const call = {
+			function: { arguments: '{}', name: 'fixture' },
+			id: 'tc',
+			index: 0,
+			type: 'function'
+		};
+		const response = new Response(
+			packet({ choices: [{ delta: { tool_calls: [call] } }] }) +
+				packet({ error: failure }) +
+				'data: [DONE]\n\n'
+		);
+		await expect(
+			ChatService.handleStreamResponse(response, undefined, complete, error)
+		).rejects.toMatchObject(failureFields(failure));
+		expect(complete).not.toHaveBeenCalled();
+		expect(error).toHaveBeenCalledTimes(1);
+	});
+
+	it('preserves the server reason on a plain 503 and reports it once', async () => {
+		const detail = { ...failure, reason: 'memory_unavailable', retryable: true };
+		const error = vi.fn();
+		const fetch = vi.fn(async () => Response.json({ error: detail }, { status: 503 }));
+		vi.stubGlobal('fetch', fetch);
+		await expect(
+			ChatService.sendMessage(
+				[{ content: 'x', role: 'user' }],
+				{ stream: true, onError: error } as never,
+				'c1'
+			)
+		).rejects.toMatchObject(failureFields(detail));
+		expect(error).toHaveBeenCalledTimes(1);
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(ChatService.getStreamState('c1')).toBeNull();
+	});
+
+	it('resumes transport EOF from a complete SSE line exactly once', async () => {
+		const delta = (content: string) => packet({ choices: [{ delta: { content } }] });
+		const one = delta('one');
+		const complete = vi.fn();
+		const resume = vi.spyOn(ChatService, 'resumeStream').mockImplementation(async () => {
+			expect(ChatService.getStreamState('c1')?.bytesReceived).toBe(
+				new TextEncoder().encode(one).length
+			);
+			return new Response(delta('two') + 'data: [DONE]\n\n');
+		});
+		await ChatService.handleStreamResponse(
+			new Response(one + 'data: {"'),
+			undefined,
+			complete,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			'c1'
+		);
+		expect(complete.mock.calls[0][0]).toBe('onetwo');
+		expect(complete).toHaveBeenCalledTimes(1);
+		expect(resume).toHaveBeenCalledTimes(1);
+		expect(ChatService.getStreamState('c1')).toBeNull();
+	});
+
+	it('surfaces an error received on the resumed connection without another resume', async () => {
+		const error = vi.fn(),
+			complete = vi.fn();
+		const resume = vi
+			.spyOn(ChatService, 'resumeStream')
+			.mockResolvedValue(new Response(packet({ error: failure })));
+		await expect(
+			ChatService.handleStreamResponse(
+				new Response(packet({})),
+				undefined,
+				complete,
+				error,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+				'c1'
+			)
+		).rejects.toMatchObject(failureFields(failure));
+		expect(error).toHaveBeenCalledTimes(1);
+		expect(resume).toHaveBeenCalledTimes(1);
+		expect(complete).not.toHaveBeenCalled();
+		expect(ChatService.getStreamState('c1')).toBeNull();
+	});
+
+	it('ignores a stale partial on a different assistant branch', async () => {
+		const leaf = msg(MessageRole.ASSISTANT, 'selected', { parent: 'root' });
+		const conv = { id: 'c1', currNode: leaf.id, name: 'synthetic', lastModified: 1 };
+		const { db } = harness(50000, [leaf], conv, () => {
+			throw Error('unexpected request');
+		});
+		chatStore.setChatStreaming(conv.id, 'stale', 'other');
+		await (
+			chatStore as unknown as { savePartialResponseIfNeeded: (id: string) => Promise<void> }
+		).savePartialResponseIfNeeded(conv.id);
+		expect(db.get(leaf.id)?.content).toBe('selected');
+		expect(DatabaseService.updateMessage).not.toHaveBeenCalled();
+	});
+
+	it('keeps router fallback separate and respects an explicit reply limit', () => {
+		setConfig({ max_tokens: 4096 });
+		vi.spyOn(modelsStore.props, 'getModelContextSize').mockReturnValue(null);
+		vi.spyOn(serverStore, 'contextSize', 'get').mockReturnValue(20000);
+		const router = vi.spyOn(serverStore, 'isRouterMode', 'get').mockReturnValue(false);
+		const cap = (
+			agenticStore as unknown as {
+				laterTurnMaxTokens: (t: object, m: object[], model: string) => number | undefined;
+			}
+		).laterTurnMaxTokens.bind(agenticStore);
+		expect(cap(t(1, 1000, 1), [], '')).toBe(4096);
+		expect(cap(t(1, 18000, 1), [], '')).toBe(0);
+		router.mockReturnValue(true);
+		expect(cap(t(1, 18000, 1), [], 'pending')).toBe(4096);
+	});
 });

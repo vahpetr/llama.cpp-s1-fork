@@ -41,6 +41,12 @@ struct llama_memory_buffer {
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
 struct llama_context {
+    // No external buffer or pointer lives across an async decode.
+    struct {
+        bool armed = false;
+        int calls = 0, start = -1, rows = 0;
+    } prefix_observation;
+
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
             const llama_model & model,

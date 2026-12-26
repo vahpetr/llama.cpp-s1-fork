@@ -26,6 +26,9 @@ static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 
 static inline void signal_handler(int signal) {
+    // Let the non-returning backend callback finish its bounded exit. In
+    // particular, a second SIGTERM must not invoke atexit GPU destructors.
+    if (server_device_lost()) { return; }
     if (is_terminating.test_and_set()) {
         // in case it hangs, we can force terminate the server by hitting Ctrl+C twice
         // this is for better developer experience, we can remove when the server is stable enough
@@ -38,6 +41,7 @@ static inline void signal_handler(int signal) {
 
 // satisfies -Wmissing-declarations (used by llama command)
 int llama_server(int argc, char ** argv);
+int llama_server_standalone(int argc, char ** argv);
 
 // to be used via CLI (argc / argv are used by router mode only)
 int llama_server(common_params & params, int argc, char ** argv);
@@ -85,7 +89,7 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t 
     };
 }
 
-int llama_server(int argc, char ** argv) {
+static int llama_server_entry(int argc, char ** argv, bool standalone) {
     std::setlocale(LC_NUMERIC, "C");
 
 #ifndef _WIN32
@@ -107,9 +111,28 @@ int llama_server(int argc, char ** argv) {
     }
 
     llama_backend_init();
+    if (standalone) {
+        // [TAG_DEVICE_LOST] No process-exit callback for CLI or library users.
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto reg = ggml_backend_reg_get(i);
+            auto install = reinterpret_cast<ggml_backend_set_device_lost_callback_t>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_device_lost_callback"));
+            if (install) {
+                install(server_report_device_lost);
+            }
+        }
+    }
     llama_numa_init(params.numa);
 
     return llama_server(params, argc, argv);
+}
+
+int llama_server(int argc, char ** argv) {
+    return llama_server_entry(argc, argv, false);
+}
+
+int llama_server_standalone(int argc, char ** argv) {
+    return llama_server_entry(argc, argv, true);
 }
 
 int llama_server(common_params & params, int argc, char ** argv) {
@@ -560,8 +583,10 @@ int llama_server(common_params & params, int argc, char ** argv) {
         // this call blocks the main thread until queue_tasks.terminate() is called
         ctx_server.start_loop();
 
+        if (server_device_lost()) { server_report_device_lost(); }
         ctx_server.save_on_exit();
 
+        if (server_device_lost()) { server_report_device_lost(); }
         clean_up();
         if (ctx_http.thread.joinable()) {
             ctx_http.thread.join();

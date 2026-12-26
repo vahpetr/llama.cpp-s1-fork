@@ -705,75 +705,80 @@ export class ChatService {
 								continue;
 							}
 
+							let parsed: ApiChatCompletionStreamChunk & Partial<ApiErrorResponse>;
+
 							try {
-								const parsed: ApiChatCompletionStreamChunk = JSON.parse(data);
-								// a structured error event inside the stream (the server rejected the
-								// request after the headers went out)
-								const streamError = (parsed as { error?: { message?: unknown } }).error;
-
-								if (streamError) {
-									onStreamError?.(
-										typeof streamError.message === 'string'
-											? streamError.message
-											: JSON.stringify(streamError)
-									);
-								}
-
-								const choice = parsed.choices?.[0];
-								const content = choice?.delta?.content;
-								const reasoningContent = choice?.delta?.reasoning_content;
-								const toolCalls = choice?.delta?.tool_calls;
-								const timings = parsed.timings;
-
-								if (choice?.finish_reason) finishReason = choice.finish_reason;
-
-								// fork extension next to finish_reason (drift guard: "think_reenter")
-								if (choice?.stop_type) stopType = choice.stop_type;
-
-								const promptProgress = parsed.prompt_progress;
-								const chunkModel = ChatService.extractModelName(parsed);
-
-								if (chunkModel && !modelEmitted) {
-									modelEmitted = true;
-									onModel?.(chunkModel);
-								}
-
-								if (parsed.id && !idEmitted) {
-									idEmitted = true;
-									onCompletionId?.(parsed.id);
-								}
-
-								if (promptProgress) {
-									ChatService.notifyTimings(undefined, promptProgress, onTimings);
-								}
-
-								if (timings) {
-									ChatService.notifyTimings(timings, promptProgress, onTimings);
-									lastTimings = timings;
-								}
-
-								if (content) {
-									finalizeOpenToolCallBatch();
-									aggregatedContent += content;
-
-									if (!abortSignal?.aborted) {
-										onChunk?.(content);
-									}
-								}
-
-								if (reasoningContent) {
-									finalizeOpenToolCallBatch();
-									fullReasoningContent += reasoningContent;
-
-									if (!abortSignal?.aborted) {
-										onReasoningChunk?.(reasoningContent);
-									}
-								}
-
-								processToolCallDelta(toolCalls);
-							} catch (e) {
-								console.error('Error parsing JSON chunk:', e);
+								parsed = JSON.parse(data);
+							} catch {
+								console.warn('Skipping malformed SSE data line');
+								continue;
 							}
+
+							if (!parsed || typeof parsed !== 'object') continue;
+
+							// A terminal server event is not a transport EOF. Never replay a
+							// rejected turn or complete a pending tool batch, even if DONE follows.
+							if (parsed.error != null) {
+								const err = ChatService.serverError(parsed.error);
+
+								if (conversationId) ChatService.clearStreamState(conversationId);
+								void reader.cancel().catch(() => {});
+								onStreamError?.(err.message);
+								throw err;
+							}
+
+							const choice = parsed.choices?.[0];
+							const content = choice?.delta?.content;
+							const reasoningContent = choice?.delta?.reasoning_content;
+							const toolCalls = choice?.delta?.tool_calls;
+							const timings = parsed.timings;
+
+							if (choice?.finish_reason) finishReason = choice.finish_reason;
+
+							// fork extension next to finish_reason (drift guard: "think_reenter")
+							if (choice?.stop_type) stopType = choice.stop_type;
+
+							const promptProgress = parsed.prompt_progress;
+							const chunkModel = ChatService.extractModelName(parsed);
+
+							if (chunkModel && !modelEmitted) {
+								modelEmitted = true;
+								onModel?.(chunkModel);
+							}
+
+							if (parsed.id && !idEmitted) {
+								idEmitted = true;
+								onCompletionId?.(parsed.id);
+							}
+
+							if (promptProgress) {
+								ChatService.notifyTimings(undefined, promptProgress, onTimings);
+							}
+
+							if (timings) {
+								ChatService.notifyTimings(timings, promptProgress, onTimings);
+								lastTimings = timings;
+							}
+
+							if (content) {
+								finalizeOpenToolCallBatch();
+								aggregatedContent += content;
+
+								if (!abortSignal?.aborted) {
+									onChunk?.(content);
+								}
+							}
+
+							if (reasoningContent) {
+								finalizeOpenToolCallBatch();
+								fullReasoningContent += reasoningContent;
+
+								if (!abortSignal?.aborted) {
+									onReasoningChunk?.(reasoningContent);
+								}
+							}
+
+							processToolCallDelta(toolCalls);
 						}
 					}
 
@@ -791,9 +796,7 @@ export class ChatService {
 
 				if (!madeProgress) {
 					onConnectionState?.(StreamConnectionState.LOST);
-					onError?.(new Error('Stream resume produced no new bytes, giving up'));
-
-					break;
+					throw new Error('Stream resume produced no new bytes, giving up');
 				}
 
 				onConnectionState?.(StreamConnectionState.RESUMING);
@@ -816,14 +819,17 @@ export class ChatService {
 
 				if (!resumeResp || resumeResp.status !== 200) {
 					onConnectionState?.(StreamConnectionState.LOST);
-					onError?.(new Error('Stream connection lost and could not be resumed'));
+					if (resumeResp?.status === 503) {
+						ChatService.clearStreamState(conversationId);
+						throw await ChatService.parseErrorResponse(resumeResp);
+					}
 
-					break;
+					throw new Error('Stream connection lost and could not be resumed');
 				}
 
 				const newReader = resumeResp.body?.getReader();
 
-				if (!newReader) break;
+				if (!newReader) throw new Error('Stream resume returned an empty body');
 
 				try {
 					reader.releaseLock();
@@ -1492,10 +1498,6 @@ export class ChatService {
 					ChatService.clearStreamState(conversationId);
 				}
 
-				if (onError) {
-					onError(error);
-				}
-
 				throw error;
 			}
 
@@ -1504,7 +1506,7 @@ export class ChatService {
 					response,
 					cOnChunk,
 					cOnComplete,
-					onError,
+					undefined, // report once from the outer catch
 					cOnReasoningChunk,
 					cOnToolCallChunk,
 					onModel,
@@ -1558,7 +1560,7 @@ export class ChatService {
 			console.error('Error in sendMessage:', error);
 
 			if (onError) {
-				onError(userFriendlyError);
+				await onError(userFriendlyError);
 			}
 
 			throw userFriendlyError;
@@ -1840,32 +1842,39 @@ export class ChatService {
 		onTimingsCallback(timings, promptProgress);
 	}
 
-	/**
-	 * Parses error response and creates appropriate error with context information
-	 * @param response - HTTP response object
-	 * @returns Promise<Error> - Parsed error with context info if available
-	 */
+	/** Use the same typed failure for a rejected POST and an error inside a 200 SSE response. */
+	private static serverError(detail: ApiErrorResponse['error'], status?: number) {
+		const message = typeof detail?.message === 'string' ? detail.message : 'Unknown server error';
+		const error = new Error(message) as Error & {
+			contextInfo?: { n_prompt_tokens: number; n_ctx: number };
+			reason?: string;
+			retryable?: boolean;
+		};
+
+		error.name = !status || status === 400 ? 'ServerError' : 'HttpError';
+
+		if (detail && typeof detail === 'object') {
+			if ('n_prompt_tokens' in detail && 'n_ctx' in detail) {
+				error.contextInfo = { n_ctx: detail.n_ctx, n_prompt_tokens: detail.n_prompt_tokens };
+			}
+
+			if ('reason' in detail && typeof detail.reason === 'string') error.reason = detail.reason;
+			if ('retryable' in detail && typeof detail.retryable === 'boolean') {
+				error.retryable = detail.retryable;
+			}
+		}
+
+		return error;
+	}
+
 	private static async parseErrorResponse(
 		response: Response
 	): Promise<Error & { contextInfo?: { n_prompt_tokens: number; n_ctx: number } }> {
 		try {
 			const errorText = await response.text();
 			const errorData: ApiErrorResponse = JSON.parse(errorText);
-			const message = errorData.error?.message || 'Unknown server error';
-			const error = new Error(message) as Error & {
-				contextInfo?: { n_prompt_tokens: number; n_ctx: number };
-			};
 
-			error.name = response.status === 400 ? 'ServerError' : 'HttpError';
-
-			if (errorData.error && 'n_prompt_tokens' in errorData.error && 'n_ctx' in errorData.error) {
-				error.contextInfo = {
-					n_ctx: errorData.error.n_ctx,
-					n_prompt_tokens: errorData.error.n_prompt_tokens
-				};
-			}
-
-			return error;
+			return ChatService.serverError(errorData.error, response.status);
 		} catch {
 			const fallback = new Error(
 				`Server error (${response.status}): ${response.statusText}`

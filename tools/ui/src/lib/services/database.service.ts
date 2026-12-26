@@ -492,10 +492,15 @@ export class DatabaseService {
 
 		if (cleanIds.length === 0) return result;
 
-		const [convs, allMessages] = await Promise.all([
-			db[IDXDB_TABLES.conversations].bulkGet(cleanIds),
-			db[IDXDB_TABLES.messages].where('convId').anyOf(cleanIds).toArray()
-		]);
+		// Take the selected branch and the tree from one committed snapshot.
+		const [convs, allMessages] = await db.transaction(
+			'r',
+			[db[IDXDB_TABLES.conversations], db[IDXDB_TABLES.messages]],
+			() => Promise.all([
+				db[IDXDB_TABLES.conversations].bulkGet(cleanIds),
+				db[IDXDB_TABLES.messages].where('convId').anyOf(cleanIds).toArray()
+			])
+		);
 		const messagesByConv = new Map<string, DatabaseMessage[]>();
 
 		for (const msg of allMessages) {
@@ -554,7 +559,8 @@ export class DatabaseService {
 
 					await db[IDXDB_TABLES.conversations].add(conv);
 					for (const msg of messages) {
-						await db[IDXDB_TABLES.messages].put(msg);
+						// A message id collision must roll back the import, not overwrite a branch.
+						await db[IDXDB_TABLES.messages].add(msg);
 					}
 
 					imported.push(conv);

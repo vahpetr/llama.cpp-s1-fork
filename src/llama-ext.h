@@ -12,6 +12,12 @@
 #include <memory>
 #include <string>
 
+// [TAG_COMPATIBLE_PREFIX] Private, no public ABI. Observe one successful
+// decode on a single stream. The caller also checks speculative catch-up.
+LLAMA_API void llama_prefix_begin(llama_context * ctx);
+LLAMA_API bool llama_prefix_end(llama_context * ctx, int pos, int rows, bool draft);
+LLAMA_API bool llama_prefix_live(llama_context * ctx, int rows);
+
 // Muse subset of upstream PR 35154. Keep the public llama_context_params layout unchanged.
 LLAMA_API llama_context * llama_init_from_model_swa(
         llama_model * model, llama_context_params params, ggml_type type_k_swa, ggml_type type_v_swa);
@@ -23,6 +29,8 @@ LLAMA_API bool llama_q38_stage_empty(llama_context * ctx, uint32_t cells, uint64
 
 // Private server admission. No public C struct changes or new slot format.
 LLAMA_API bool llama_sparse_kv_admit(llama_context * ctx, uint64_t cells);
+LLAMA_API bool llama_sparse_kv_active(llama_context * ctx);
+LLAMA_API bool llama_sparse_kv_growth_failed(llama_context * ctx);
 LLAMA_API bool llama_sparse_kv_stage_slot(llama_context * ctx, const char * path, size_t metadata_offset, bool * allocation = nullptr);
 
 // Private: require a supported backend, no output consumers, caller-owned undo.

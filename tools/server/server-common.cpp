@@ -8,14 +8,34 @@
 #include "base64.hpp"
 
 #include "server-common.h"
+#include "server-chat-bpe.h"
+#include "../../src/llama-vocab.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <random>
 #include <sstream>
 #include <fstream>
 #include <limits>
 #include <cstring>
 #include <type_traits>
+#include <thread>
+
+// [TAG_DEVICE_LOST] The failing queue may hold device, scheduler or server
+// locks. Never unwind it into an attempted rollback, state write or cleanup.
+// HTTP readers use the atomic state independently. No wait on clients, async
+// saves, a logging lock, or a GPU fence can extend the delivery window.
+static std::atomic<bool> device_lost{false};
+
+bool server_device_lost() noexcept {
+    return device_lost.load(std::memory_order_acquire);
+}
+
+[[noreturn]] void server_report_device_lost() noexcept {
+    device_lost.store(true, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    std::_Exit(70);
+}
 
 json format_error_response(const std::string & message, const enum error_type type) {
     std::string type_str;
@@ -49,6 +69,18 @@ json format_error_response(const std::string & message, const enum error_type ty
             type_str = "unavailable_error";
             code = 503;
             break;
+        case ERROR_TYPE_DEVICE_LOST:
+            return json {
+                {"code", 503}, {"type", "unavailable_error"},
+                {"reason", "device_lost"}, {"retryable", false},
+                {"message", "Compute device lost. Server restart required."},
+            };
+        case ERROR_TYPE_MEMORY_UNAVAILABLE:
+            return json {
+                {"code", 503}, {"type", "unavailable_error"},
+                {"reason", "memory_unavailable"}, {"retryable", true},
+                {"message", "Insufficient memory headroom. Retry when memory is available."},
+            };
         case ERROR_TYPE_EXCEED_CONTEXT_SIZE:
             type_str = "exceed_context_size_error";
             code = 400;
@@ -1083,13 +1115,13 @@ server_tokens tokenize_chat_prompt(
         throw std::invalid_argument("invalid split chat prompt or missing projector");
     }
 
-    if (mctx == nullptr) {
+    auto tokenize_text = [&](const auto & parts) {
         // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
         llama_tokens tokens;
         if (llama_vocab_get_add_bos(vocab)) {
             tokens.push_back(llama_vocab_bos(vocab));
         }
-        for (const auto & part : prompt.rendered.parts) {
+        for (const auto & part : parts) {
             auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input);
             tokens.insert(tokens.end(), tmp.begin(), tmp.end());
         }
@@ -1097,14 +1129,16 @@ server_tokens tokenize_chat_prompt(
             tokens.push_back(llama_vocab_eos(vocab));
         }
         return server_tokens(tokens, false);
+    };
+
+    const char * flag = prompt.mark_input ? std::getenv("LLAMA_CHAT_INPUT_BPE") : nullptr;
+    const auto * specials = flag && std::strcmp(flag, "1") == 0 ? vocab->protected_bpe_tokens() : nullptr;
+    if (!mctx && !specials) {
+        return tokenize_text(prompt.rendered.parts);
     }
 
     // Split only at this request's private marker, even after Jinja replace() or join().
-    struct segment {
-        std::string text;
-        bool        is_input;
-        bool        is_media;
-    };
+    using server_chat_bpe::segment;
     std::vector<segment> segs;
     const std::string & marker = prompt.media_marker;
     for (const auto & part : prompt.rendered.parts) {
@@ -1127,6 +1161,17 @@ server_tokens tokenize_chat_prompt(
     const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
     if (n_media != files.size()) {
         throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+
+    if (specials) {
+        std::vector<std::string> controls;
+        for (auto id : *specials) {
+            controls.emplace_back(llama_vocab_get_text(vocab, id));
+        }
+        server_chat_bpe::coalesce(controls, segs);
+    }
+    if (!mctx) {
+        return tokenize_text(segs);
     }
 
     // these will be freed upon going out of scope

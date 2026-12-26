@@ -1828,6 +1828,7 @@ struct llama_vocab::impl {
     std::vector<token_data>                      id_to_token;
 
     std::vector<llama_token> cache_special_tokens;
+    bool complete_bpe_types = false;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
     struct pair_hash {
         size_t operator()(const std::pair<std::string, std::string> & p) const {
@@ -2471,6 +2472,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
             throw std::runtime_error("Index out of array bounds for toktypes (" + std::to_string(n_toktypes) + " < " + std::to_string(n_tokens) + ")\n");
         }
         toktypes = (const int * ) gguf_get_arr_data(ctx, toktype_idx);
+        complete_bpe_types = n_toktypes == n_tokens && pre_type == LLAMA_VOCAB_PRE_TYPE_QWEN35;
     }
 
     id_to_token.resize(n_tokens);
@@ -2478,6 +2480,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
     for (uint32_t i = 0; i < n_tokens; i++) {
         std::string word = gguf_get_arr_str(ctx, token_idx, i);
         if (word.empty()) {
+            complete_bpe_types = false;
             LLAMA_LOG_WARN("%s: empty token at index %u\n", __func__, i);
             word = "[EMPTY_" + std::to_string(i) + "]";
         }
@@ -2497,6 +2500,9 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
         token_data.attr  = LLAMA_TOKEN_ATTR_NORMAL;
 
         if (toktypes) {  //TODO: remove, required until per token attributes are available from GGUF file
+            if (complete_bpe_types && !llama_vocab::protected_bpe_type(toktypes[i], token_data.text)) {
+                complete_bpe_types = false;
+            }
             switch(toktypes[i]) {
                 case LLAMA_TOKEN_TYPE_UNKNOWN:      token_data.attr = LLAMA_TOKEN_ATTR_UNKNOWN;      break;
                 case LLAMA_TOKEN_TYPE_UNUSED:       token_data.attr = LLAMA_TOKEN_ATTR_UNUSED;       break;
@@ -3875,6 +3881,26 @@ enum llama_vocab_type llama_vocab::get_type() const {
 
 enum llama_vocab_pre_type llama_vocab::get_pre_type() const {
     return pimpl->pre_type;
+}
+
+const std::vector<llama_token> * llama_vocab::protected_bpe_tokens() const {
+    // Restrict this to the byte-preserving regex family covered by the guard
+    // in server-chat-bpe.h. No whitespace normalization or stripped tokens.
+    const auto & v = *pimpl;
+    if (!v.complete_bpe_types || v.type != LLAMA_VOCAB_TYPE_BPE || v.tokenizer_model != "gpt2" ||
+            v.pre_type != LLAMA_VOCAB_PRE_TYPE_QWEN35 || v.escape_whitespaces || v.clean_spaces ||
+            v.add_space_prefix || v.remove_extra_whitespaces || v.treat_whitespace_as_suffix ||
+            v.cache_special_tokens.empty()) {
+        return nullptr;
+    }
+    for (auto id : v.cache_special_tokens) {
+        const auto & t = v.id_to_token[id];
+        if (t.attr != LLAMA_TOKEN_ATTR_CONTROL || t.text.find('\0') != std::string::npos ||
+                text_to_token(t.text) != id) {
+            return nullptr;
+        }
+    }
+    return &v.cache_special_tokens;
 }
 
 uint32_t llama_vocab::n_tokens() const {

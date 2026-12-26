@@ -3365,7 +3365,46 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// [TAG_COMPATIBLE_PREFIX] A saved partial checkpoint depends on the
+// original live attention cells. Check physical positions as well as IDs.
+static const llama_kv_cache * prefix_cache(llama_context * ctx) {
+    auto * memory = ctx->get_memory();
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory);
+    return hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache *>(memory);
+}
+
+bool llama_prefix_live(llama_context * ctx, int rows) {
+    auto * kv = prefix_cache(ctx);
+    if (!kv || kv->get_n_stream() != 1 || rows <= 0 || uint32_t(rows) > kv->get_size()) { return false; }
+    const auto & cells = kv->get_cells(0);
+    if (cells.get_has_shift() || cells.get_used() < uint32_t(rows)) { return false; }
+    for (int i = 0; i < rows; ++i) {
+        if (cells.is_empty(i) || cells.pos_get(i) != i || cells.seq_count(i) != 1 || !cells.seq_has(i, 0)) { return false; }
+    }
+    return true;
+}
+
+void llama_prefix_begin(llama_context * ctx) {
+    ctx->prefix_observation = {};
+    ctx->prefix_observation.armed = true;
+}
+
+bool llama_prefix_end(llama_context * ctx, int pos, int rows, bool draft) {
+    auto & o = ctx->prefix_observation;
+    const bool ok = o.armed && o.calls == 1 && o.start == pos && o.rows == rows &&
+            ctx->get_cparams().ctx_type == (draft ? LLAMA_CONTEXT_TYPE_MTP : LLAMA_CONTEXT_TYPE_DEFAULT);
+    o = {};
+    return ok;
+}
+
+static llama_kv_cache * llama_sparse_target(llama_context * ctx);
+
 int llama_context::decode(const llama_batch & batch_inp, int32_t dflash_first) {
+    auto * sparse_kv = llama_sparse_target(this);
+    if (sparse_kv) { sparse_kv->sparse_begin_decode(); }
+    const bool observed = prefix_observation.armed && prefix_observation.calls == 0;
+    if (prefix_observation.armed) { prefix_observation.calls = observed ? 1 : 2; }
+    int prefix_start = -1;
     dflash_valid = 0;
     mtp_rows_count = 0;
     mtp_host_valid = false;
@@ -3533,6 +3572,9 @@ int llama_context::decode(const llama_batch & batch_inp, int32_t dflash_first) {
                 }
             case LLAMA_MEMORY_STATUS_FAILED_PREPARE:
                 {
+                    // This is a physical allocation refusal, not logical KV
+                    // fragmentation. Preserve the public decode return code.
+                    if (sparse_kv && sparse_kv->sparse_growth_failed()) { return 1; }
                     if (!did_optimize) {
                         did_optimize = true;
 
@@ -3649,6 +3691,29 @@ int llama_context::decode(const llama_batch & batch_inp, int32_t dflash_first) {
                 case GGML_STATUS_ALLOC_FAILED: return -2;
                 case GGML_STATUS_FAILED:       return -3;
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+            }
+        }
+
+        if (observed && rs_rollback_depth_cur == 0 && !wrote_mtp && !mtp_reading &&
+                ubatch.n_tokens == uint32_t(batch_inp.n_tokens) && ubatch.token && batch_inp.token &&
+                ubatch.pos && batch_inp.pos && ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == 0 &&
+                (batch_inp.embd == nullptr || mtp_embd) && (n_outputs == 0 || n_outputs == n_tokens_all)) {
+            // The actual ubatch must be the entire ordered input, with no holes
+            // or old tail cells that could change the padded attention shape.
+            auto * kv = prefix_cache(this);
+            const int64_t end = int64_t(ubatch.pos[0]) + ubatch.n_tokens;
+            if (kv && ubatch.pos[0] >= 0 && end <= INT32_MAX &&
+                    kv->get_cells(0).get_used() == end && kv->get_cells(0).used_max_p1() == end &&
+                    sched_prof_n_kv(mctx.get()) >= end && llama_prefix_live(this, int(end))) {
+                prefix_start = ubatch.pos[0];
+                for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                    if (ubatch.pos[i] != prefix_start + int(i) || batch_inp.pos[i] != ubatch.pos[i] ||
+                            batch_inp.token[i] != ubatch.token[i] || ubatch.n_seq_id[i] != 1 ||
+                            ubatch.seq_id[i][0] != 0) {
+                        prefix_start = -1;
+                        break;
+                    }
+                }
             }
         }
 
@@ -3850,6 +3915,11 @@ int llama_context::decode(const llama_batch & batch_inp, int32_t dflash_first) {
 
     if (dflash_rows) {
         dflash_valid = n_tokens_all;
+    }
+
+    if (observed && prefix_start >= 0) {
+        prefix_observation.start = prefix_start;
+        prefix_observation.rows = batch_inp.n_tokens;
     }
 
     return 0;
@@ -5573,6 +5643,16 @@ bool llama_q38_stage_empty(llama_context * ctx, uint32_t cells, uint64_t bytes, 
 bool llama_sparse_kv_admit(llama_context * ctx, uint64_t cells) {
     auto * kv = llama_sparse_target(ctx);
     return !kv || !kv->sparse_enabled() || kv->sparse_admit(std::min<uint64_t>(cells, kv->get_size()));
+}
+
+bool llama_sparse_kv_active(llama_context * ctx) {
+    auto * kv = llama_sparse_target(ctx);
+    return kv && kv->sparse_enabled();
+}
+
+bool llama_sparse_kv_growth_failed(llama_context * ctx) {
+    auto * kv = llama_sparse_target(ctx);
+    return kv && kv->sparse_growth_failed();
 }
 
 bool llama_sparse_kv_stage_slot(llama_context * ctx, const char * path, size_t metadata_offset, bool * allocation) try {

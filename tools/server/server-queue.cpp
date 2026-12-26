@@ -457,9 +457,19 @@ server_task_result_ptr server_response::recv(const std::unordered_set<int> & id_
 server_task_result_ptr server_response::recv_with_timeout(const std::unordered_set<int> & id_tasks, int timeout, int poll_ms) {
     // Unrelated responses must not extend a short disconnect polling interval.
     using clock = std::chrono::steady_clock;
-    const auto until = poll_ms ? clock::now() + std::chrono::milliseconds(poll_ms) : clock::time_point{};
+    const auto until = clock::now() + (poll_ms ? std::chrono::milliseconds(poll_ms) : std::chrono::seconds(timeout));
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_results);
+
+        // [TAG_DEVICE_LOST] The compute thread may be blocked inside the
+        // backend with locks held. Prioritize a terminal response even over
+        // previously queued tokens or a final success. No cancel RPC needed.
+        if (server_device_lost()) {
+            auto err = std::make_unique<server_task_result_error>();
+            err->id = id_tasks.empty() ? -1 : *id_tasks.begin();
+            err->err_type = ERROR_TYPE_DEVICE_LOST;
+            return err;
+        }
 
         for (int i = 0; i < (int) queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
@@ -469,13 +479,18 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
             }
         }
 
-        std::cv_status cr_res = poll_ms ? condition_results.wait_until(lock, until)
-                                     : condition_results.wait_for(lock, std::chrono::seconds(timeout));
+        // No polling when idle. Bound the reader's wait independently of
+        // the HTTP disconnect timeout, without delaying a shorter poll.
+        const auto wake = std::min(until, clock::now() + std::chrono::milliseconds(100));
+        const auto cr_res = condition_results.wait_until(lock, wake);
+        if (server_device_lost()) {
+            continue;
+        }
         if (!running) {
             RES_DBG("%s : queue result stop\n", __func__);
             std::terminate(); // we cannot return here since the caller is HTTP code
         }
-        if (cr_res == std::cv_status::timeout) {
+        if (cr_res == std::cv_status::timeout && wake == until) {
             return nullptr;
         }
     }
@@ -612,6 +627,10 @@ server_response_reader::batch_response server_response_reader::wait_for_all(cons
 
 void server_response_reader::stop() {
     queue_results.remove_waiting_task_ids(id_tasks);
+    if (server_device_lost()) {
+        cancelled = true;
+        return;
+    }
     if (has_next() && !cancelled) {
         // if tasks is not finished yet, cancel them
         cancelled = true;
