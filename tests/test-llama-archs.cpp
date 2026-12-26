@@ -188,6 +188,7 @@ static void usage(char ** argv) {
     LOG("  -s, --seed <seed>        Set the random seed for tensor initialization and token generation\n");
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
+    LOG("  --s1-engram              -a deepseek41 -o only: 4-grams, 8 heads/order, top 6 of 8 experts\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
@@ -1491,7 +1492,31 @@ static bool arch_supported(const llm_arch arch) {
     return true;
 }
 
-static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const std::string & dir) {
+// [TAG_DSV41_ENGRAM_FIXTURE] Limit the fixture to synthetic GGUF export.
+// Exercise the number of hash columns and the routing width without a full model.
+// The six-layer test topology, vocabulary and all parameters remain synthetic.
+static void set_s1_engram_fixture(gguf_context * ctx) {
+    kv_writer ms(LLM_ARCH_DEEPSEEK41, ctx);
+    ms.add_kv(LLM_KV_EXPERT_COUNT, uint32_t(8));
+    ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(6));
+    ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, uint32_t(256));
+    ms.add_kv(LLM_KV_PLE_NGRAM_SIZE, uint32_t(4));
+    ms.add_kv(LLM_KV_PLE_HEADS_PER_NGRAM, uint32_t(8));
+    ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER, uint32_t(256));
+    ms.add_kv(LLM_KV_PLE_LAYER_MULTIPLIERS, std::vector<uint64_t>{13, 61, 43, 89, 11, 59, 73, 37});
+    std::vector<uint64_t> offsets, sizes;
+    uint64_t row = 0;
+    for (int i = 0; i < 2 * 3 * 8; ++i) {
+        offsets.push_back(row);
+        sizes.push_back(i % 2 == 0 ? 103 : 107);
+        row += sizes.back();
+    }
+    ms.add_kv(LLM_KV_PLE_HEAD_OFFSETS, offsets);
+    ms.add_kv(LLM_KV_PLE_HEAD_VOCAB_SIZES, sizes);
+}
+
+static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity,
+                       const std::string & dir, const bool s1_engram) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -1536,6 +1561,10 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
                 continue;
             }
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+            if (s1_engram) {
+                GGML_ASSERT(arch == LLM_ARCH_DEEPSEEK41 && moe);
+                set_s1_engram_fixture(gguf_ctx.get());
+            }
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
             const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? "-moe.gguf" : "-dense.gguf");
             LOG_INF("%s: '%s %s' -> %s ...", __func__, llama_arch_name(arch), moe ? "MoE" : "dense", path.c_str());
@@ -2311,6 +2340,7 @@ int main(int argc, char ** argv) {
     size_t seed = rd();
     float stdev = 0.1f;
     std::string out;
+    bool s1_engram = false;
     const char * target_backend = nullptr;
     bool kv_shift = false;
 
@@ -2390,6 +2420,8 @@ int main(int argc, char ** argv) {
                 usage(argv);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--s1-engram") == 0) {
+            s1_engram = true;
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
         } else {
@@ -2407,8 +2439,12 @@ int main(int argc, char ** argv) {
     init_normal_pool(seed, stdev);
 
     try {
+        if (s1_engram && (arch_filter != "^deepseek41$" || out.empty())) {
+            LOG_ERR("--s1-engram requires -a deepseek41 -o <directory>\n");
+            return 1;
+        }
         if (!out.empty()) {
-            return save_models(arch_filter, seed, stdev, verbosity, out);
+            return save_models(arch_filter, seed, stdev, verbosity, out, s1_engram);
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);

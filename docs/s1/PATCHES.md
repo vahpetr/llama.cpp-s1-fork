@@ -1,0 +1,10 @@
+# S1 experiments for DeepSeek 4.1
+
+Upstream [a08d6ab72](https://github.com/ggml-org/llama.cpp/commit/a08d6ab729313aececdd998b2c803edce9600b87) supplies the model implementation.
+These changes are isolated from the v80 release line. See [settings](KNOBS.md).
+DIAG covers tests. Runtime changes carry the conservative LOSSY review gate until model replay can establish their class.
+Each source check compares against the original patch series applied to this base, ignoring only the tag comments and these two documents.
+
+| Patch | Class | Change | Evidence at import |
+| --- | --- | --- | --- |
+| 0565 `[TAG_DSV41_ENGRAM_FIXTURE]` | DIAG | Export a synthetic six-layer Engram GGUF. | Source matches. Fixture export pending. |
