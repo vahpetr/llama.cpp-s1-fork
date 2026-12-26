@@ -2,16 +2,12 @@ name: "Pull Request Labeler"
 on:
 - pull_request_target
 
-cache-mode: none
-permissions:
-  contents: read
-
 jobs:
   labeler:
     permissions:
       contents: read
       pull-requests: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
     - uses: actions/checkout@v6
       with:
