@@ -392,6 +392,9 @@ llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-moe-banks.cpp LINK ggml)
 llama_build_and_test(test-moe-cost.cpp LINK ggml)
 
+# [TAG_VK_S1_FA_SCALAR] Manual, with an explicit backend.
+llama_build(test-s1-fa-mask.cpp LINK ggml)
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

@@ -11538,8 +11538,26 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
     const ggml_type v_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : v->type;
 
+    // [TAG_VK_S1_FA_SCALAR] Masked V can affect the CM1 result on Strix Halo. Select before GQA retunes N.
+    static const bool s1_fa_scalar = [] {
+        const char * value = getenv("GGML_VK_S1_FA_SCALAR");
+        return value && strcmp(value, "1") == 0;
+    }();
+    const bool use_s1_scalar = s1_fa_scalar &&
+        ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->properties.deviceID == 0x1586 &&
+        ctx->device->driver_id == vk::DriverId::eMesaRadv && ctx->device->coopmat1_fa_support && !ctx->device->coopmat2 &&
+        HSK == 512 && HSV == 512 && neq1 == 1 && neq2 == 64 && nek2 == 1 && nev2 == 1 &&
+        q->type == GGML_TYPE_F32 && f32acc && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+        mask && mask->type == GGML_TYPE_F16 && !kv_rows && !bias_indexed;
+    const auto tune = [&](uint32_t rows, bool allow_flip = true) {
+        if (use_s1_scalar) {
+            return get_fa_tuning_params_scalar(ctx->device, HSK, HSV, rows, KV, k_type_eff, v_type_eff, f32acc, use_kv_rows);
+        }
+        return get_fa_tuning_params(ctx->device, HSK, HSV, rows, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, allow_flip);
+    };
+
     // N=32 avoids the cm1 prefill block_rows doubling
-    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+    vk_fa_tuning_params tuning_params = tune(32);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
     const bool is_intel = ctx->device->vendor_id == VK_VENDOR_ID_INTEL;
 
@@ -11554,7 +11572,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     if (N <= 8 && gqa_group > 1 &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
-        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_group, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+        tuning_params = tune(gqa_group);
         // Retuning can shrink the tile to fit in shared memory.
         if (gqa_group <= tuning_params.block_rows) {
             gqa_ratio = gqa_group;
@@ -11564,7 +11582,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     if (gqa_ratio == 1) {
-        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+        tuning_params = tune(N);
     }
 
     float scale         = 1.0f;
@@ -11613,7 +11631,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         bool fold_pays = true;
         if (tuning_params.path == FA_SCALAR) {
             // the scalar tile size depends on the row count, so size it for all folded rows
-            fold_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_ratio * neq1, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+            fold_params = tune(gqa_ratio * neq1);
             // scalar: fold if the unfolded dispatch gets no split_k (more tokens than rows), or if the fold adds no padded rows and each KV split keeps at least 16 blocks
             const uint32_t fold_tok = std::max(1u, fold_params.block_rows / gqa_ratio);
             const uint32_t fold_wgs = CEIL_DIV(neq1, fold_tok) * workgroups_y * workgroups_z;
@@ -11625,7 +11643,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         } else if (tuning_params.path == FA_COOPMAT2) {
             // A taller tile holds more tokens, so fewer workgroups read each K/V block.
             // Only take it if it keeps the K/V block width, because wider blocks are slower with few rows.
-            const vk_fa_tuning_params tall_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_ratio * neq1, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+            const vk_fa_tuning_params tall_params = tune(gqa_ratio * neq1);
             if (tall_params.block_cols == tuning_params.block_cols) {
                 fold_params = tall_params;
             }
@@ -11714,7 +11732,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     if (tuning_params.flip && !flip_ok(tuning_params)) {
-        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, false);
+        tuning_params = tune(N, false);
         alignment = tuning_params.block_cols;
         aligned = fa_aligned(tuning_params);
     }

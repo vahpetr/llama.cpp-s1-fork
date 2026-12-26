@@ -98,6 +98,33 @@ cmake --build build-vulkan -j1 --target llama-server
 build-vulkan/bin/llama-server --list-devices
 ```
 
+## Masked Vulkan attention
+
+On `1f207dd81`, a synthetic test on Radeon 8060S with RADV used one query and nine visible rows out of 256.
+Changing only masked V values from +0 to -0 changed 477 of 32768 outputs (maximum absolute difference `3.34353e-4`).
+The eight-query control, CPU and Vulkan with `GGML_VK_DISABLE_COOPMAT=1` remained invariant under the same change.
+These measurements predate 0578. The targeted path still needs device and model validation.
+
+`GGML_VK_S1_FA_SCALAR=1` selects scalar Flash Attention on RADV device `1002:1586` with cooperative matrix version 1.
+It requires one query per stream, 64 query heads sharing one KV head, native F16 keys and values of width 512,
+F32 queries and accumulation, an F16 mask, and no KV row list or indexed bias.
+KV lengths, stream count, sinks and shared K/V storage are unrestricted. A direct eight-query operation keeps its original path.
+A gathered batch can still match if it presents one query per stream. Other matrix operations keep their usual settings.
+
+Use the Vulkan build above and confirm the intended device is `Vulkan0`. The manual test needs no model.
+
+```bash
+cmake -S . -B build-vulkan -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TESTS=ON
+cmake --build build-vulkan -j1 --target test-s1-fa-mask
+unset GGML_VK_DISABLE_COOPMAT GGML_VK_S1_FA_SCALAR
+build-vulkan/bin/test-s1-fa-mask CPU
+GGML_VK_S1_FA_SCALAR=1 build-vulkan/bin/test-s1-fa-mask Vulkan0
+```
+
+For the default comparison run `build-vulkan/bin/test-s1-fa-mask Vulkan0` with both variables unset.
+Require `PASS` with `cases=4 checks=20` for the CPU and targeted runs. Each run checks one and eight queries with shared and separate K/V.
+All masked changes must preserve output bits. A visible change must affect the result in each case.
+
 ## Linux Vulkan direct reads
 
 On one Linux RADV system, four synthetic `O_DIRECT` reads into `Vulkan_Host` returned `EFAULT`.
