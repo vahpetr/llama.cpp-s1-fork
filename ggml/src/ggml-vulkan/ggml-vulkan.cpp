@@ -5795,6 +5795,13 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->max_buffer_size = device->max_memory_allocation_size;
         }
 
+        // Preserve the hardware bounds even when a test override is larger.
+        // Some MoE shaders use 32-bit byte offsets before the final access.
+        if (maintenance4_support) {
+            device->tensor_limit = std::min<uint64_t>({ props3.maxMemoryAllocationSize, props4.maxBufferSize,
+                device->max_memory_allocation_size, device->max_buffer_size, device->properties.limits.maxStorageBufferRange });
+        }
+
         const char* GGML_VK_SUBALLOCATION_BLOCK_SIZE = getenv("GGML_VK_SUBALLOCATION_BLOCK_SIZE");
 
         if (GGML_VK_SUBALLOCATION_BLOCK_SIZE != nullptr) {
@@ -21174,8 +21181,16 @@ static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t re
     return features + 1;
 }
 
+static uint64_t ggml_backend_vk_device_get_tensor_limit(ggml_backend_dev_t dev) {
+    auto * ctx = (ggml_backend_vk_device_context *) dev->context;
+    return ggml_vk_get_device(ctx->device)->tensor_limit;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_get_tensor_limit") == 0) {
+        return (void *) ggml_backend_vk_device_get_tensor_limit;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *) ggml_backend_vk_get_features;
     }

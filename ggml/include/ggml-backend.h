@@ -230,6 +230,8 @@ extern "C" {
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
+    // Conservative byte limit of one device tensor, including padding. Zero if unknown.
+    typedef uint64_t (*ggml_backend_dev_get_tensor_limit_t)(ggml_backend_dev_t device);
     // Set the number of threads for the backend
     typedef void                         (*ggml_backend_set_n_threads_t)(ggml_backend_t backend, int n_threads);
     // Get additional buffer types provided by the device (returns a NULL-terminated array)

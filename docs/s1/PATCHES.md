@@ -8,3 +8,4 @@ Each source check compares against the original patch series applied to this bas
 | Patch | Class | Change | Evidence at import |
 | --- | --- | --- | --- |
 | 0565 `[TAG_DSV41_ENGRAM_FIXTURE]` | DIAG | Export a synthetic six-layer Engram GGUF. | Source matches. Fixture export pending. |
+| 0566 `[TAG_MOE_BANK_PLACEMENT]` | LOSSY | Split fixed banks using the Vulkan tensor limit and cache budget. | Source matches. `test-moe-banks` and Vulkan checks pending. |

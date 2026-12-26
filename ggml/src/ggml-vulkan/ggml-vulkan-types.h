@@ -836,6 +836,7 @@ struct vk_device_struct {
     std::string name;
     uint64_t max_memory_allocation_size;
     uint64_t max_buffer_size;
+    uint64_t tensor_limit = 0;
     uint64_t suballocation_block_size;
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
