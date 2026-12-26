@@ -87,8 +87,11 @@ struct controller {
     std::vector<history> costs;
     uint64_t bytes = 0;
     int64_t start = 0;
-    int32_t baseline = -1;
-    int32_t alternate = -1;
+    // [TAG_MOE_MULTI_VICTIM] Plan bounded sets of misses before replacing any slot.
+    static constexpr size_t limit = 8;
+    size_t count = 0;
+    std::array<int32_t, limit> baseline = {};
+    std::array<int32_t, limit> proposed = {};
 
     void init(mode m, size_t keys, uint64_t size) {
         if (!keys || keys > max_keys || !size) throw std::invalid_argument("invalid MoE cost geometry");
@@ -99,29 +102,56 @@ struct controller {
 
     void begin(int64_t now) {
         start = now;
-        baseline = alternate = -1;
+        count = 0;
     }
 
-    // One adjustment, one miss, one frequency class. Stay near the original
-    // recency boundary. Never touch the current selection or an unused slot.
+    int32_t slot(size_t i) const {
+        return policy == mode::active ? proposed[i] : baseline[i];
+    }
+
+    // Only the chosen heads advance. The ordinary inserts would also be
+    // selected, so they cannot affect the order of the remaining candidates.
     template<class Lru>
-    int32_t choose(const Lru & lru, int32_t il, int32_t slot) {
-        if (policy == mode::off || lru.n_filled != lru.n_slots || lru.misses.size() != 1) return slot;
-        const int32_t a = lru.key_of[slot];
-        if (a < 0 || !costs[a].fresh(start)) return slot;
-        const int64_t age = lru.clock[lru.key_layer(a)] - lru.last_use[a];
-        if (age < 2 || age > 256) return slot;
-        int budget = 8;
-        for (int32_t s = lru.next[slot]; s >= 0 && budget-- > 0; s = lru.next[s]) {
-            const int32_t b = lru.key_of[s];
-            if (b < 0 || lru.is_selected(il, b)) continue;
-            const int64_t other = lru.clock[lru.key_layer(b)] - lru.last_use[b];
-            if (other < 2 || other < age - age/4 || other > age || !costs[a].dearer(costs[b], start)) continue;
-            baseline = slot;
-            alternate = s;
-            return policy == mode::active ? s : slot;
+    bool plan(const Lru & lru, int32_t il) {
+        const size_t n = lru.misses.size();
+        if (policy == mode::off || lru.n_filled != lru.n_slots || !n || n > limit) return false;
+        int32_t cursor[Lru::n_class];
+        std::copy_n(lru.head, Lru::n_class, cursor);
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t s = lru.victim(il, cursor);
+            if (lru.key_of[s] < 0) return false;
+            baseline[i] = proposed[i] = s;
+            cursor[lru.list_of[s]] = lru.next[s];
         }
-        return slot;
+        count = n;
+        auto age = [&](int32_t k) { return lru.clock[lru.key_layer(k)] - lru.last_use[k]; };
+        auto joined = [&](size_t i, int32_t a, int32_t b) {
+            return lru.misses[i+1] - lru.misses[i] == 1 && b - a == 1;
+        };
+        // Reserve every ordinary destination, all hits and each earlier
+        // alternative. Preserve the exact boundaries of all upload runs.
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t s = baseline[i];
+            const int32_t a = lru.key_of[s];
+            const int64_t d = age(a);
+            if (d < 2 || d > 256 || !costs[a].fresh(start)) continue;
+            if ((i && joined(i-1, baseline[i-1], s)) ||
+                    (i+1 < n && joined(i, s, baseline[i+1]))) continue;
+            int budget = 8;
+            for (int32_t t = lru.next[s]; t >= 0 && budget-- > 0; t = lru.next[t]) {
+                const int32_t b = lru.key_of[t];
+                if (b < 0 || lru.is_selected(il, b) ||
+                        std::find(baseline.begin(), baseline.begin()+n, t) != baseline.begin()+n ||
+                        std::find(proposed.begin(), proposed.begin()+i, t) != proposed.begin()+i) continue;
+                if ((i && joined(i-1, proposed[i-1], t)) ||
+                        (i+1 < n && joined(i, t, baseline[i+1]))) continue;
+                const int64_t other = age(b);
+                if (other < 2 || other < d - d/4 || other > d || !costs[a].dearer(costs[b], start)) continue;
+                proposed[i] = t;
+                break;
+            }
+        }
+        return true;
     }
 };
 
@@ -142,7 +172,7 @@ struct journal {
     void open(const char * path, mode policy, size_t groups) {
         file = fopen(path, "wbx");
         if (!file) throw std::runtime_error("cannot create new synthetic MoE cost trace");
-        fprintf(file, "MCOST1 %d %zu\n", int(policy), groups);
+        fprintf(file, "MCOST2 %d %zu\n", int(policy), groups);
     }
 
     void group(size_t ig, int32_t slots, uint64_t bytes) {
@@ -153,15 +183,24 @@ struct journal {
     void finish(controller & ctl, const Lru & lru, int32_t il, int32_t ig, int64_t n_tokens, size_t hits,
                 const Fills & fills, const std::vector<charge> & work, int64_t now) {
         if (file) {
-            fprintf(file, "R %llu %d %d %lld %zu %zu %lld %lld %d %d\n",
+            fprintf(file, "R %llu %d %d %lld %zu %zu %lld %lld\n",
                     (unsigned long long) count++, il, ig, (long long) n_tokens, hits, fills.size(),
-                    (long long) ctl.start, (long long) now, ctl.baseline, ctl.alternate);
+                    (long long) ctl.start, (long long) now);
         }
         for (size_t i = 0; i < fills.size(); ++i) {
             const auto & f = fills[i];
-            const uint32_t us = n_tokens == 1 && i < work.size() && now >= ctl.start ? work[i].complete(ctl.bytes) : 0;
-            ctl.costs[lru.make_key(il, f.expert)].record(now, us);
-            if (file) fprintf(file, "F %d %d %u\n", f.expert, f.slot, us);
+            // Charge a run to its first row. Never train per-key costs with
+            // a merged read or a multi-token sample.
+            auto joined = [&](size_t j) {
+                return fills[j+1].expert - fills[j].expert == 1 && fills[j+1].slot - fills[j].slot == 1;
+            };
+            size_t rows = i && joined(i-1) ? 0 : 1;
+            if (rows) while (i+rows < fills.size() && joined(i+rows-1)) ++rows;
+            const uint32_t us = rows && ctl.bytes <= UINT64_MAX/rows && i < work.size() && now >= ctl.start
+                              ? work[i].complete(ctl.bytes*rows) : 0;
+            ctl.costs[lru.make_key(il, f.expert)].record(now, rows == 1 && n_tokens == 1 ? us : 0);
+            if (file) fprintf(file, "F %d %d %d %d %u\n", f.expert, f.slot,
+                              i < ctl.count ? ctl.baseline[i] : f.slot, i < ctl.count ? ctl.proposed[i] : f.slot, us);
         }
     }
 };

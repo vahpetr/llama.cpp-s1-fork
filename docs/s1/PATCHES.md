@@ -10,3 +10,4 @@ Each source check compares against the original patch series applied to this bas
 | 0565 `[TAG_DSV41_ENGRAM_FIXTURE]` | DIAG | Export a synthetic six-layer Engram GGUF. | Source matches. Fixture export pending. |
 | 0566 `[TAG_MOE_BANK_PLACEMENT]` | LOSSY | Split fixed banks using the Vulkan tensor limit and cache budget. | Source matches. `test-moe-banks` and Vulkan checks pending. |
 | 0567 `[TAG_MOE_CACHE_COST]` | LOSSY | Compare one eviction candidate with a nearby alternative. | Source matches. `test-moe-cost` and direct I/O replay pending. |
+| 0569 `[TAG_MOE_MULTI_VICTIM]` | LOSSY | Plan one to eight misses in a full bank for a single token. | Source matches. Multi-victim `test-moe-cost` and replay pending. |

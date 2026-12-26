@@ -2433,7 +2433,7 @@ struct llama_moe_cache::impl {
         }
 
         // Combined ranges do not yield individual prices. Never split the uploads to obtain samples.
-        const bool sample = cost && n_tokens == 1;
+        const bool sample = cost && (n_tokens == 1 || (cost_log.file && fills.size() <= llama_moe_cost::controller::limit));
         if (cost) cost_work.assign(sample ? fills.size() : 0, {});
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
@@ -2452,7 +2452,7 @@ struct llama_moe_cache::impl {
                 } else {
                     const uint8_t * src = (const uint8_t *) w->data + fills[i].expert*expert_size;
                     if (use_reader) {
-                        uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size, sample && n == 1 ? (int32_t) i : -1 });
+                        uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size, sample && (n == 1 || cost_log.file) ? (int32_t) i : -1 });
                     } else {
                         llama_moe_banks::upload(backend, bank, w, fills[i].expert, fills[i].slot, n);
                     }

@@ -166,8 +166,8 @@ struct moe_cache_lru {
     }
 
     // the least recently used slot of list c that this plan() does not select, -1 if none
-    int32_t candidate(int c, int32_t il) const {
-        for (int32_t s = head[c]; s >= 0; s = next[s]) {
+    int32_t candidate(int32_t first, int32_t il) const {
+        for (int32_t s = first; s >= 0; s = next[s]) {
             if (!is_selected(il, key_of[s])) {
                 return s;
             }
@@ -175,11 +175,12 @@ struct moe_cache_lru {
         return -1;
     }
 
-    int32_t victim(int32_t il) const {
+    int32_t victim(int32_t il, int32_t * cursor = nullptr) const {
         int32_t res = -1;
         double res_score = -1.0;
         for (int c = 0; c < n_class; ++c) {
-            const int32_t s = candidate(c, il);
+            const int32_t s = candidate(cursor ? cursor[c] : head[c], il);
+            if (cursor) cursor[c] = s;
             if (s < 0) {
                 continue;
             }
@@ -294,9 +295,9 @@ struct moe_cache_lru {
         // fill the misses in expert order: victim() takes unused slots, and slots filled by one plan(), in list order,
         // so consecutive experts often get consecutive slots and one upload
         std::sort(misses.begin(), misses.end());
+        const bool planned = cost && n_tokens == 1 && n_zero == 0 && cost->plan(*this, il);
         for (int32_t e : misses) {
-            const int32_t ordinary = victim(il);
-            const int32_t s = cost && n_tokens == 1 && n_zero == 0 ? cost->choose(*this, il, ordinary) : ordinary;
+            const int32_t s = planned ? cost->slot(fills.size()) : victim(il);
             if (key_of[s] >= 0) {
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
             } else {

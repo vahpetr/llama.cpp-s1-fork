@@ -147,11 +147,11 @@ struct fixture {
             for (auto id : ids) emit(id);
         }
         protected_key = -1;
-        if (ctl.baseline >= 0) {
-            check(fills.size() == 1 && n_tokens == 1);
+        for (size_t i = 0; i < ctl.count; ++i) {
             const bool apply = ctl.policy == mode::active;
-            check(fills[0].slot == (apply ? ctl.alternate : ctl.baseline));
-            protected_key = keys[ctl.baseline];
+            check(fills[i].slot == (apply ? ctl.proposed[i] : ctl.baseline[i]));
+            if (ctl.baseline[i] == ctl.proposed[i]) continue;
+            protected_key = keys[ctl.baseline[i]];
             changed++;
         }
         std::vector<charge> work(fills.size());
@@ -225,11 +225,18 @@ static void test_work(const char * path) {
     }
 }
 
+#include "test-moe-multi.h"
+
 int main(int argc, char ** argv) {
+    if (argc == 3 && !strcmp(argv[1], "--multi-trace") && *argv[2]) {
+        test_multi(argv[2]);
+        return 0;
+    }
     if (argc != 1 && (argc != 3 || strcmp(argv[1], "--synthetic-trace") || !*argv[2])) return 2;
     test_direct();
     test_bounds();
     test_work(argc == 3 ? argv[2] : nullptr);
+    test_multi(nullptr);
     puts("MoE cost checks passed");
     return 0;
 }
