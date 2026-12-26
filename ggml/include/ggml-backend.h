@@ -217,6 +217,12 @@ extern "C" {
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
     // Set the abort callback for the backend
     typedef void                         (*ggml_backend_set_abort_callback_t)(ggml_backend_t backend, ggml_abort_callback abort_callback, void * abort_callback_data);
+
+    // Optional registry hook for an executable with a process-wide fatal-error policy.
+    // Register once before compute. The handler must not return or call the backend.
+    // An unregistered backend retains its normal exception/error behavior.
+    typedef void (*ggml_backend_device_lost_callback_t)(void);
+    typedef void (*ggml_backend_set_device_lost_callback_t)(ggml_backend_device_lost_callback_t);
     // Optional, caller-owned guard for a bounded synchronous walk of asynchronous
     // submissions. Install/remove on the owning backend thread. No implicit preemption
     // or rewind: the caller must discard partial results on GGML_STATUS_ABORTED.

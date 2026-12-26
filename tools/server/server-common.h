@@ -66,6 +66,8 @@ enum error_type {
     ERROR_TYPE_UNAVAILABLE, // custom error
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
+    ERROR_TYPE_DEVICE_LOST,
+    ERROR_TYPE_MEMORY_UNAVAILABLE,
 };
 
 // thin wrapper around common_grammar_trigger with (de)serialization functions
@@ -95,6 +97,11 @@ struct server_grammar_trigger {
 };
 
 json format_error_response(const std::string & message, const enum error_type type);
+
+// [TAG_DEVICE_LOST] A monotonic process state. Only the standalone executable
+// installs the non-returning backend callback.
+bool server_device_lost() noexcept;
+[[noreturn]] void server_report_device_lost() noexcept;
 
 //
 // random string / id

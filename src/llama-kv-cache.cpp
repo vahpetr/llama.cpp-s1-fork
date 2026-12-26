@@ -920,7 +920,7 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
 }
 
 bool llama_kv_cache::sparse_stage_restore(uint32_t cells, size_t remaining, bool * allocation) {
-    if (!sparse.resize || cells <= sparse.committed) {
+    if (!sparse.resize) {
         return true;
     }
     // Never commit against a count alone if even the K/V payload cannot fit.
@@ -928,6 +928,7 @@ bool llama_kv_cache::sparse_stage_restore(uint32_t cells, size_t remaining, bool
         return false;
     }
     if (allocation) { *allocation = true; }
+    if (cells <= sparse.committed) { return sparse_admit(cells); }
     return sparse.ensure(cells, get_size(), n_pad);
 }
 

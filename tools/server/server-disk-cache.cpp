@@ -2865,6 +2865,7 @@ std::vector<server_disk_lost> server_disk_cache::await_pending(const server_toke
 // [TAG_DISK_ASYNC_SAVE] (review r11 6) every change of the entries or of the jobs in flight goes through these: the
 //   derived pin set (pinned_set()) is cached per generation
 void server_disk_cache::push_entry(server_disk_cache_entry && e) {
+    e.revision = ++cost_revision;
     entries.push_back(std::move(e));
     ++gen;
 }
@@ -3501,6 +3502,36 @@ int server_disk_cache::find(const server_tokens & tokens, size_t lcp_min, size_t
     return best;
 }
 
+// [TAG_CACHE_COST] Read-only estimate at the second find. No additional disk
+// IO, no access to an adopted store and no reliance on a prefix hash alone.
+server_cost::source server_disk_cache::cost_source(int idx, const server_tokens & tokens, size_t matched, bool draft) const {
+    const auto & e = entries.at(idx);
+    if (!e.src.empty() || !e.adopted_from.empty() || e.version != DISK_CACHE_VERSION ||
+        e.desc_full != desc_key || e.has_dft != draft || e.draft_cover != (int64_t) e.tokens.size() ||
+        e.tokens.has_media() || matched >= tokens.size() || matched >= e.tokens.size() ||
+        e.tokens.get_common_prefix(tokens) != matched) { return {}; }
+
+    server_cost::source result{e.revision, 0, 0};
+    int64_t previous = 0;
+    for (const auto & key : e.ckpt_keys) {
+        const auto it = ckpts.find(key);
+        if (it == ckpts.end()) { return {}; }
+        const auto & c = it->second;
+        if (!c.src_dir.empty() || c.n_tokens <= previous || c.n_tokens > (int64_t) e.tokens.size() ||
+            c.pos_min != c.n_tokens - 1 || c.pos_max != c.pos_min) { return {}; }
+        // Only a rewind to the first checkpoint can leave the same RAM
+        // list on both paths. Later checkpoints still get a forecast.
+        if (c.n_tokens <= (int64_t) matched) {
+            result.depth = (int) c.n_tokens;
+            result.checkpoint = previous == 0 ? c.revision : 0;
+        }
+        previous = c.n_tokens;
+    }
+    // The deep selector may add a better point; don't guess what it will load.
+    if ((int64_t) matched - (result.depth ? result.depth : -1) > ckpt_min_step) { return {}; }
+    return result;
+}
+
 int server_disk_cache::find_id(const std::string & id) const {
     for (size_t i = 0; i < entries.size(); i++) {
         if (entries[i].id == id) {
@@ -4107,6 +4138,7 @@ bool server_disk_cache::ckpt_store(const std::string & key, const common_prompt_
     m.bytes    = file_size_or_0(fin);
     m.t_used   = t_now;
     m.ixy_marked = c_marked;
+    m.revision = ++cost_revision;
     if (replacing_unmarked) {
         n_ckpt_unmarked_replaced++; // counted once the replacement is committed
         DSK_INF("checkpoint %s: stored before the indexer x/y fix, replaced\n", key.c_str());

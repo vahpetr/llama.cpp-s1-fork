@@ -177,13 +177,6 @@ class ConversationsStore implements ConversationsPreferencesHost {
 
 		try {
 			const fetched = await DatabaseService.getConversationsWithMessages(convIds);
-			const activeId = this.activeConversation?.id;
-			const overridden = fetched.get(activeId ?? '');
-
-			if (overridden && activeId) {
-				overridden.conv = { ...this.activeConversation! };
-			}
-
 			const exported = [...fetched.values()];
 
 			if (exported.length === 0) {
@@ -373,16 +366,9 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	 * @param convId - The conversation ID to download
 	 */
 	async downloadConversation(convId: string): Promise<void> {
-		const conversation =
-			this.activeConversation?.id === convId
-				? this.activeConversation
-				: await DatabaseService.getConversation(convId);
+		const snapshot = (await DatabaseService.getConversationsWithMessages([convId])).get(convId);
 
-		if (!conversation) return;
-
-		const messages = await DatabaseService.getConversationMessages(convId);
-
-		ConversationTransferService.downloadConversationFile({ conv: conversation, messages });
+		if (snapshot) ConversationTransferService.downloadConversationFile(snapshot);
 	}
 
 	/**

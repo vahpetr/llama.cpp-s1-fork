@@ -1252,6 +1252,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		// Mutable state for the current message being streamed
 		let currentMessageId = assistantMessage.id;
+		let persistedId: string | undefined;
 		let streamedContent = '';
 		let streamedReasoningContent = '';
 		let resolvedModel: string | null = null;
@@ -1317,6 +1318,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			conversationsStore.updateMessageAtIndex(idx, { content });
 		};
 		const cleanupStreamingState = () => {
+			const owner = this.getChatStreamingState(convId);
+
+			if (owner && owner.messageId !== currentMessageId) return;
 			this.setChatLoading(convId, false);
 			this.clearChatStreaming(convId, currentMessageId);
 			this.processing.setState(convId, null);
@@ -1350,6 +1354,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 				currentMessageId = msg.id;
 				lastCreatedInFlow = msg.id;
+				completionIdRecorded = false;
+				// Own the new turn before the first byte. Failure can precede every delta.
+				this.setChatStreaming(convId, '', currentMessageId, effectiveModel);
+				this.processing.setState(convId, null);
 
 				return msg;
 			},
@@ -1415,6 +1423,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				if (echoMismatch !== undefined) updateData.echoMismatch = echoMismatch || undefined;
 
 				await DatabaseService.updateMessage(currentMessageId, updateData);
+				persistedId = currentMessageId;
 				const idx = conversationsStore.findMessageIndex(currentMessageId);
 				const uiUpdate: Partial<DatabaseMessage> = {
 					content,
@@ -1459,8 +1468,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				}
 
 				console.error('Streaming error:', error);
-				// keep whatever was streamed so far, the message stays in memory and in DB
-				await this.savePartialResponseIfNeeded(convId);
+				// The agentic error path already persisted the exact partial for this turn.
+				if (persistedId !== currentMessageId) {
+					await this.savePartialResponseIfNeeded(convId, currentMessageId);
+				}
 				cleanupStreamingState();
 				this.clearPendingMessage(convId);
 
@@ -1487,6 +1498,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				}
 
 				cleanupStreamingState();
+				// Stop preserves the partial but must not launch pre-encode or a fresh request.
+				if (abortController.signal.aborted) return;
 
 				if (onComplete) onComplete(streamedContent);
 
@@ -1592,6 +1605,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			if (agenticResult.handled) {
 				// W1.2 rules 2 / 3 on the flow's final reply
 				const lastTurn = agenticStore.takeLastTurn(convId);
+
+				if (agenticResult.error || abortController.signal.aborted) {
+					// No retry, title request or queued tool-producing request after failure.
+					const pending = agenticStore.consumePendingSteeringMessage(convId);
+
+					if (pending) this.keepAsDraft(convId, pending.content, pending.extras);
+					return;
+				}
 
 				// a manual Continue (resume) keeps the plain Continue's semantics: no auto-continuation
 				if (lastTurn && !resume) {
@@ -2559,14 +2580,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return { convId: newConv.id, partialId };
 	}
 
-	private async savePartialResponseIfNeeded(convId?: string): Promise<void> {
+	private async savePartialResponseIfNeeded(convId?: string, expectedId?: string): Promise<void> {
 		const conversationId = convId || conversationsStore.activeConversation?.id;
 
 		if (!conversationId) return;
 
 		const streamingState = this.getChatStreamingState(conversationId);
 
-		if (!streamingState) return;
+		if (!streamingState || (expectedId && streamingState.messageId !== expectedId)) return;
 
 		const messages =
 			conversationId === conversationsStore.activeConversation?.id
@@ -2577,7 +2598,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		const lastMessage = messages[messages.length - 1];
 
-		if (lastMessage?.role !== MessageRole.ASSISTANT) return;
+		if (lastMessage?.role !== MessageRole.ASSISTANT || lastMessage.id !== streamingState.messageId) {
+			return;
+		}
 
 		const partialContent = streamingState.response;
 		const partialReasoning = lastMessage.reasoningContent || '';

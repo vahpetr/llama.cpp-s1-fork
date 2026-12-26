@@ -478,7 +478,7 @@ static void test_muse_sparse_kv(llama_model * model) {
         }
         GGML_ASSERT(p.ensure(32768, cap, 256) && backend.bytes == 32768*544);
         backend.fail = true;
-        GGML_ASSERT(p.admit(32768, cap, 256) && !p.admit(32769, cap, 256));
+        GGML_ASSERT(!p.admit(32768, cap, 256) && !p.admit(32769, cap, 256));
         GGML_ASSERT(!p.ensure(cap, cap, 256) && backend.bytes == 32768*544 && p.committed == 32768);
         backend.fail = false;
         GGML_ASSERT(p.ensure(cap, cap, 256) && backend.bytes == size_t(cap)*544);

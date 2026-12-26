@@ -1,6 +1,7 @@
 #pragma once
 
 #include "server-common.h"
+#include "server-cache-cost.h"
 #include "server-task.h"
 
 #include "common.h"
@@ -60,6 +61,7 @@ struct server_disk_cache_entry {
     //   kept C1), except an own entry with adopted_from (v50rc4 published adopted target-only states): 0
     int64_t     draft_cover = 0;
     std::string desc_full;    // [TAG_CACHE_COMPAT2] the writer's full-coverage descriptor hash (format >= 8; "" before)
+    uint64_t revision = 0;    // [TAG_CACHE_COST] process-local, never serialized
 };
 
 // [TAG_DISK_LOAD_RESULT] why a load failed decides what happens to the entry: only an invalid entry (seal / hash /
@@ -90,6 +92,7 @@ struct server_deep_ckpt_meta {
                          //   sources share <root>/ckpt, so src_dir does not identify one)
     bool        ixy_marked = false; // [TAG_CELL_EXT_PROVENANCE] its target stream carries LLAMA_STATE_IXY_MARK (written
                                     //   by a build with the indexer x/y fix); an unmarked one is replaced, not reused
+    uint64_t revision = 0; // [TAG_CACHE_COST] assigned only to fresh local writes
 };
 
 // the structural identity of a disk-cache fingerprint (named, length-delimited fields; shard identity arrays) for
@@ -242,6 +245,7 @@ struct server_disk_cache {
     //   damaged, the entry is dropped (as by load()); OTHER = inconclusive (I/O), kept. Gates a capacity-driven purge.
     server_disk_load_result verify(int idx);
     const std::string & entry_id(int idx) const { return entries[idx].id; }
+    server_cost::source cost_source(int idx, const server_tokens & tokens, size_t matched, bool draft) const;
     uint64_t bytes_written  = 0;
     uint64_t bytes_loaded   = 0;
     uint64_t save_us        = 0; // the server loop's part of the saves (all of a synchronous save)
@@ -407,6 +411,7 @@ struct server_disk_cache {
     int32_t     ckpt_max;
 
     std::vector<server_disk_cache_entry> entries;
+    uint64_t cost_revision = 0;
 
     std::map<std::string, server_deep_ckpt_meta> ckpts;
 

@@ -466,7 +466,7 @@ class AgenticStore {
 			const normalizedError = error instanceof Error ? error : new Error(String(error));
 
 			this.updateSession(conversationId, { lastError: normalizedError });
-			callbacks.onError?.(normalizedError);
+			await callbacks.onError?.(normalizedError);
 
 			return { error: normalizedError, handled: true };
 		} finally {
@@ -588,6 +588,7 @@ class AgenticStore {
 		const effectiveModel = options.model || modelsStore.models[0]?.model || '';
 
 		let turn = 0;
+		let firstTurn = true;
 
 		while (true) {
 			if (turn >= maxTurns) {
@@ -650,10 +651,12 @@ class AgenticStore {
 				}
 			}
 
-			// For turns > 0, create a new assistant message via callback
-			if (turn > 0 && createAssistantMessage) {
+			// Extending the turn limit resets "turn", but still needs a fresh assistant.
+			if (!firstTurn && createAssistantMessage) {
 				await createAssistantMessage();
 			}
+
+			firstTurn = false;
 
 			let turnContent = '';
 			let turnReasoningContent = '';
@@ -818,11 +821,11 @@ class AgenticStore {
 					await onAssistantTurnComplete?.(
 						turnParts(false).content,
 						turnParts(false).reasoning,
-						this.buildFinalTimings(capturedTimings, agenticTimings),
+						this.buildFinalTimings(turnTimings, agenticTimings),
 						undefined,
 						turnParts(false).mismatch
 					);
-					onFlowComplete?.(this.buildFinalTimings(capturedTimings, agenticTimings));
+					onFlowComplete?.(this.buildFinalTimings(turnTimings, agenticTimings));
 
 					return;
 				}
@@ -833,12 +836,11 @@ class AgenticStore {
 				await onAssistantTurnComplete?.(
 					turnParts(false).content,
 					turnParts(false).reasoning,
-					this.buildFinalTimings(capturedTimings, agenticTimings),
+					this.buildFinalTimings(turnTimings, agenticTimings),
 					undefined,
 					turnParts(false).mismatch
 				);
-				onFlowComplete?.(this.buildFinalTimings(capturedTimings, agenticTimings));
-
+				// Only the error callback may clean up here. Completion starts pre-encoding.
 				throw normalizedError;
 			}
 
@@ -850,11 +852,11 @@ class AgenticStore {
 				await onAssistantTurnComplete?.(
 					turnParts(false).content,
 					turnParts(false).reasoning,
-					this.buildFinalTimings(capturedTimings, agenticTimings),
+					this.buildFinalTimings(turnTimings, agenticTimings),
 					undefined,
 					turnParts(false).mismatch
 				);
-				onFlowComplete?.(this.buildFinalTimings(capturedTimings, agenticTimings));
+				onFlowComplete?.(this.buildFinalTimings(turnTimings, agenticTimings));
 
 				return;
 			}
@@ -1380,7 +1382,11 @@ class AgenticStore {
 		conversationId?: string
 	): number | undefined {
 		const cfg = conversationsStore.getContextConfig(conversationId);
-		const nCtx = model ? modelsStore.props.getModelContextSize(model) : null;
+		// In single-model mode /props supplies the context even with no router entry.
+		// This is the remaining context budget, not an arbitrary generation hard cap.
+		const nCtx =
+			(model ? modelsStore.props.getModelContextSize(model) : null) ??
+			(serverStore.isRouterMode ? null : serverStore.contextSize);
 		const max = Number(settingsStore.config.max_tokens);
 		// 0 / -1 / unset = no limit
 		const configured = max > 0 ? max : undefined;

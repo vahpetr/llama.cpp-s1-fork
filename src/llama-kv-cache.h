@@ -23,6 +23,7 @@ struct llama_sparse_kv {
     resize_fn check = nullptr;
     ggml_backend_buffer_t first = nullptr;
     uint32_t committed = 0;
+    bool growth_failed = false; // per decode, reset before memory preparation
 
     // [TAG_Q38_TOOL_DELTA] Reverse exactly one tentative growth. ensure()
     // deliberately retains the most recent page on normal speculation trims.
@@ -44,7 +45,8 @@ struct llama_sparse_kv {
         if (cells > capacity || capacity % step != 0 || !pad || step % pad != 0) {
             return false;
         }
-        return cells <= committed || (check && check(first, size_t((cells - 1)/step + 1)*step*row_bytes));
+        const uint32_t want = cells ? ((cells - 1)/step + 1)*step : 0;
+        return check && check(first, size_t(want)*row_bytes);
     }
 
     bool ensure(uint32_t cells, uint32_t capacity, uint32_t pad) {
@@ -60,6 +62,7 @@ struct llama_sparse_kv {
             return true;
         }
         if (!resize(first, size_t(want)*row_bytes)) {
+            if (want > committed) { growth_failed = true; }
             return false;
         }
         committed = want;
@@ -309,6 +312,8 @@ public:
     bool sparse_prepare(const slot_info * sinfos, size_t count);
     uint32_t sparse_resident() const { return sparse.committed; }
     bool sparse_enabled() const { return sparse.resize != nullptr; }
+    bool sparse_growth_failed() const { return sparse.growth_failed; }
+    void sparse_begin_decode() { sparse.growth_failed = false; }
     bool sparse_admit(uint32_t cells) const { return sparse.admit(cells, get_size(), n_pad); }
     bool sparse_stage_restore(uint32_t cells, size_t remaining, bool * allocation = nullptr);
 

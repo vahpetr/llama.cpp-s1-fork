@@ -94,6 +94,33 @@ struct llama_vocab {
     enum llama_vocab_type     get_type()     const;
     enum llama_vocab_pre_type get_pre_type() const;
 
+    // Internal, immutable view of the actual pre-tokenization table, or null
+    // if the vocabulary does not support protected byte-BPE concatenation.
+    LLAMA_API const std::vector<llama_token> * protected_bpe_tokens() const;
+
+    // Only used with the QWEN35 byte pre-tokenizer. A number always forms a
+    // one-codepoint word, so a longer printable UNUSED spelling containing
+    // a digit cannot be returned by direct lookup or by merging symbols.
+    static bool protected_bpe_type(int type, const std::string & text) {
+        if (text.empty()) {
+            return false;
+        }
+        if (type == LLAMA_TOKEN_TYPE_NORMAL || type == LLAMA_TOKEN_TYPE_CONTROL) {
+            return true;
+        }
+        if (type != LLAMA_TOKEN_TYPE_UNUSED || text.size() < 2) {
+            return false;
+        }
+        bool digit = false;
+        for (char c : text) {
+            if (c < '!' || c > '~') {
+                return false;
+            }
+            digit |= c >= '0' && c <= '9';
+        }
+        return digit;
+    }
+
     uint32_t n_tokens() const;
     uint32_t n_token_types() const;
 

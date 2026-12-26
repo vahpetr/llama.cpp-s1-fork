@@ -1,6 +1,7 @@
 #include "ggml-vulkan.h"
 #include "sparse-kv-guard.hpp"
 #include "submit-guard.hpp"
+#include "device-lost.hpp"
 #include <fstream>
 #include <vulkan/vulkan_core.h>
 #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
@@ -199,18 +200,30 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_DEVICE_DESCRIPTOR_POOL_SIZE 256
 
+static ggml_vk_device_loss ggml_vk_loss;
+
+static void ggml_vk_install_loss_handler(ggml_backend_device_lost_callback_t cb) {
+    ggml_vk_loss.callback.store(cb, std::memory_order_release);
+}
+
+static void ggml_vk_check_loss(const vk::SystemError & e) {
+    if (e.code() == vk::make_error_code(vk::Result::eErrorDeviceLost)) { ggml_vk_loss.report(); }
+}
+
 #define VK_CHECK(err, msg, dev)                                     \
     do {                                                            \
         vk::Result err_;                                            \
         try {                                                       \
             err_ = (err);                                           \
         } catch (vk::DeviceLostError &) {                           \
+            ggml_vk_loss.report();                                  \
             ggml_vk_print_device_lost_info(dev);                    \
             GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",            \
                 #err, __FILE__, __LINE__);                          \
             throw;                                                  \
         }                                                           \
         if (err_ != vk::Result::eSuccess) {                         \
+            ggml_vk_loss.check(static_cast<VkResult>(err_));         \
             GGML_LOG_ERROR("ggml_vulkan: %s error %s at %s:%d\n",   \
                 #err, to_string(err_).c_str(), __FILE__, __LINE__); \
             throw vk::SystemError(vk::make_error_code(err_),        \
@@ -343,9 +356,11 @@ struct vk_queue_handle_synchronized : vk_queue_handle {
     std::mutex mutex;
     void submit(vk::ArrayProxy<const vk::SubmitInfo> submits, vk::Fence fence) override {
         std::lock_guard<std::mutex> guard(mutex);
+        ggml_vk_loss.before_submit();
         try {
             queue.submit(submits, fence);
         } catch (vk::DeviceLostError &) {
+            ggml_vk_loss.report();
             if (auto dev = device.lock()) {
                 ggml_vk_print_device_lost_info(dev);
             }
@@ -359,9 +374,11 @@ struct vk_queue_handle_synchronized : vk_queue_handle {
 struct vk_queue_handle_unsynchronized : vk_queue_handle {
     void submit(vk::ArrayProxy<const vk::SubmitInfo> submits, vk::Fence fence) override {
         // Driver guarantees internal synchronization via VK_KHR_internally_synchronized_queues
+        ggml_vk_loss.before_submit();
         try {
             queue.submit(submits, fence);
         } catch (vk::DeviceLostError &) {
+            ggml_vk_loss.report();
             if (auto dev = device.lock()) {
                 ggml_vk_print_device_lost_info(dev);
             }
@@ -4079,6 +4096,7 @@ static void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
         try {
             result = ctx->device->device.getFenceStatus(ctx->fence);
         } catch (vk::DeviceLostError &) {
+            ggml_vk_loss.report();
             ggml_vk_print_device_lost_info(ctx->device);
             GGML_LOG_ERROR("ggml_vulkan: getFenceStatus at %s:%d\n", __FILE__, __LINE__);
             throw;
@@ -4087,6 +4105,7 @@ static void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
             break;
         }
         if (result != vk::Result::eNotReady) {
+            ggml_vk_loss.check(static_cast<VkResult>(result));
             GGML_LOG_ERROR("ggml_vulkan: error %s at %s:%d\n", to_string(result).c_str(), __FILE__, __LINE__);
             throw vk::SystemError(vk::make_error_code(result), "ggml_vulkan: getFenceStatus");
         }
@@ -4507,6 +4526,7 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     try {
         pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;
     } catch (const vk::SystemError& e) {
+        ggml_vk_check_loss(e);
         std::cerr << "ggml_vulkan: Compute pipeline creation failed for " << pipeline->name << std::endl;
         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
         throw e;
@@ -4944,6 +4964,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         try {
             host_pointer_props = device->device.getMemoryHostPointerPropertiesEXT(vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, import_ptr);
         } catch (vk::SystemError& e) {
+            ggml_vk_check_loss(e);
             GGML_LOG_WARN("ggml_vulkan: Failed getMemoryHostPointerPropertiesEXT (%s)\n", e.what());
             device->device.destroyBuffer(buf->buffer);
             return {};
@@ -4982,6 +5003,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
             import_info.setPNext(&mem_flags_info);
             buf->device_memory = device->device.allocateMemory({ size, memory_type_idx, &import_info });
         } catch (const vk::SystemError& e) {
+            ggml_vk_check_loss(e);
         }
     } else {
         for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
@@ -5003,6 +5025,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
                     done = true;
                     break;
                 } catch (const vk::SystemError& e) {
+                    ggml_vk_check_loss(e);
                     // loop and retry
                     // during last attempt throw the exception
                     if (it + 1 == req_flags_list.end() && mtype_it + 1 == memory_type_indices.end()) {
@@ -5069,6 +5092,7 @@ static vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk:
     try {
         return ggml_vk_create_buffer(device, size, {req_flags, fallback_flags});
     } catch (const vk::SystemError& e) {
+        ggml_vk_check_loss(e);
         std::cerr << "ggml_vulkan: Memory allocation of size " << size << " failed." << std::endl;
         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
         throw e;
@@ -5107,6 +5131,7 @@ static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
             }
         }
     } catch (const vk::SystemError& e) {
+        ggml_vk_check_loss(e);
         std::cerr << "ggml_vulkan: Device memory allocation of size " << size << " failed." << std::endl;
         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
         throw e;
@@ -5135,7 +5160,12 @@ static void ggml_vk_destroy_buffer(vk_buffer& buf) {
                         continue;
                     }
                     std::lock_guard<vk_queue_handle> guard(*q->handle); // released on an exception (DeviceLost) too
-                    q->handle->queue.waitIdle();
+                    try {
+                        q->handle->queue.waitIdle();
+                    } catch (vk::DeviceLostError &) {
+                        ggml_vk_loss.report();
+                        throw;
+                    }
                 }
                 VK_LOG_MEMORY("[vk-free] GGML_VK_FREE_WAIT_IDLE: queues idle before destroying " << buf->size
                         << " B, waited " << (ggml_vk_now_us() - t0_us) << " us");
@@ -22108,6 +22138,7 @@ static void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, g
 }
 
 static void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_vk_loss.before_submit();
     VK_LOG_DEBUG("ggml_backend_vk_buffer_set_tensor(" << buffer << ", " << tensor << ", " << data << ", " << offset << ", " << size << ")");
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)buffer->context;
     vk_buffer buf = buf_ctx->dev_buffer;
@@ -22122,6 +22153,7 @@ static void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml
 
 static void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset,
                                                  size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_vk_loss.before_submit();
     VK_LOG_DEBUG("ggml_backend_vk_buffer_set_tensor_2d(" << buffer << ", " << tensor << ", " << data << ", " << offset << ", " << size << ", " <<
                  n_copies << ", " << stride_tensor << ", " << stride_data << ")");
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)buffer->context;
@@ -22136,6 +22168,7 @@ static void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, g
 }
 
 static void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    ggml_vk_loss.before_submit();
     VK_LOG_DEBUG("ggml_backend_vk_buffer_get_tensor(" << buffer << ", " << tensor << ", " << data << ", " << offset << ", " << size << ")");
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)buffer->context;
 
@@ -22150,6 +22183,7 @@ static void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, cons
 
 static void ggml_backend_vk_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset,
                                                  size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_vk_loss.before_submit();
     VK_LOG_DEBUG("ggml_backend_vk_buffer_get_tensor_2d(" << buffer << ", " << tensor << ", " << data << ", " << offset << ", " << size << ", " <<
                  n_copies << ", " << stride_tensor << ", " << stride_data << ")");
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)buffer->context;
@@ -22225,6 +22259,7 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
     try {
         dev_buffer = ggml_vk_create_buffer_device(ctx->device, size);
     } catch (const vk::SystemError& e) {
+        ggml_vk_check_loss(e);
         return nullptr;
     }
 
@@ -22348,6 +22383,10 @@ static ggml_backend_buffer_t ggml_vk_sparse_kv_alloc(ggml_backend_buffer_type_t 
         }
     }
     return multi;
+} catch (const vk::SystemError & e) {
+    ggml_vk_check_loss(e);
+    GGML_LOG_ERROR("kv_sparse: reserve failed: %s\n", e.what());
+    return nullptr;
 } catch (const std::exception & e) {
     GGML_LOG_ERROR("kv_sparse: reserve failed: %s\n", e.what());
     return nullptr;
@@ -22358,7 +22397,8 @@ static ggml_backend_buffer_t ggml_vk_sparse_kv_alloc(ggml_backend_buffer_type_t 
 static bool ggml_vk_sparse_kv_headroom(uint64_t bytes, uint64_t step) noexcept try {
     const auto * path = getenv("LLAMA_GTT_USED_PATH");
     std::ifstream mem("/proc/meminfo"), psi("/proc/pressure/memory"), gtt(path ? path : "");
-    const char * reason = ggml_vk_sparse_kv_admission(mem, psi, gtt, getenv("LLAMA_GTT_ADMISSION_MIB"), bytes, step);
+    const char * reason = ggml_vk_sparse_kv_admission(mem, psi, gtt, getenv("LLAMA_GTT_ADMISSION_MIB"), bytes, step,
+            getenv("LLAMA_SPARSE_KV_RESERVE_MIB"));
     if (reason) {
         GGML_LOG_ERROR("kv_sparse: admission refused growth of %llu MiB (%s)\n", (unsigned long long) (bytes >> 20), reason);
         return false;
@@ -22372,13 +22412,17 @@ static bool ggml_vk_sparse_kv_check(ggml_backend_buffer_t first, size_t bytes) t
     auto & pool = *static_cast<ggml_backend_vk_buffer_context *>(first->context)->dev_buffer->sparse_kv;
     std::lock_guard<std::recursive_mutex> lock(pool.device->mutex);
     const size_t n = pool.tensors.size();
-    return bytes <= first->size && bytes % pool.step == 0 && (bytes <= pool.resident ||
-            ggml_vk_sparse_kv_headroom(n*(bytes - pool.resident), n*pool.step));
+    // [TAG_LIVE_ADMISSION] Existing bindings are not evidence of present
+    // system headroom. Charge only actual growth, including zero.
+    const size_t growth = bytes > pool.resident ? bytes - pool.resident : 0;
+    return bytes <= first->size && bytes % pool.step == 0 &&
+            ggml_vk_sparse_kv_headroom(n*growth, n*pool.step);
 } catch (...) {
     return false;
 }
 
 static bool ggml_vk_sparse_kv_resize(ggml_backend_buffer_t first, size_t bytes) try {
+    ggml_vk_loss.before_submit();
     auto & pool = *static_cast<ggml_backend_vk_buffer_context *>(first->context)->dev_buffer->sparse_kv;
     auto & dev = pool.device;
     std::lock_guard<std::recursive_mutex> lock(dev->mutex);
@@ -22439,6 +22483,7 @@ static bool ggml_vk_sparse_kv_resize(ggml_backend_buffer_t first, size_t bytes) 
                 rc = vkMapMemory(dev->device, mem, 0, ai.allocationSize, 0, &zero);
             }
             if (rc != VK_SUCCESS) {
+                ggml_vk_loss.check(rc);
                 release();
                 GGML_LOG_ERROR("kv_sparse: allocation failed, old bindings preserved (VkResult %d)\n", int(rc));
                 return false;
@@ -22461,9 +22506,15 @@ static bool ggml_vk_sparse_kv_resize(ggml_backend_buffer_t first, size_t bytes) 
         info.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
         info.bufferBindCount = uint32_t(binds.size());
         info.pBufferBinds = binds.data();
+        ggml_vk_loss.before_submit();
         const VkResult result = vkQueueBindSparse(dev->sparse_kv_queue, 1, &info, VK_NULL_HANDLE);
-        if (result == VK_SUCCESS && vkQueueWaitIdle(dev->sparse_kv_queue) != VK_SUCCESS) {
-            GGML_ABORT("kv_sparse: unknown residency after sparse queue failure");
+        ggml_vk_loss.check(result);
+        if (result == VK_SUCCESS) {
+            const VkResult waited = vkQueueWaitIdle(dev->sparse_kv_queue);
+            ggml_vk_loss.check(waited);
+            if (waited != VK_SUCCESS) {
+                GGML_ABORT("kv_sparse: unknown residency after sparse queue failure");
+            }
         }
         return result;
     };
@@ -22486,6 +22537,10 @@ static bool ggml_vk_sparse_kv_resize(ggml_backend_buffer_t first, size_t bytes) 
             n*pool.resident >> 20, n*bytes >> 20, bytes/pool.row_bytes, (long long) (ggml_vk_now_us() - start));
     pool.resident = bytes;
     return true;
+} catch (const vk::SystemError & e) {
+    ggml_vk_check_loss(e);
+    GGML_LOG_ERROR("kv_sparse: resize failed: %s\n", e.what());
+    return false;
 } catch (const std::exception & e) {
     GGML_LOG_ERROR("kv_sparse: resize failed: %s\n", e.what());
     return false;
@@ -22541,6 +22596,7 @@ static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_
     try {
         ptr = ggml_vk_host_malloc(vk_instance.devices[0], size);
     } catch (vk::SystemError& e) {
+        ggml_vk_check_loss(e);
         GGML_LOG_WARN("ggml_vulkan: Failed to allocate pinned memory (%s)\n", e.what());
         // fallback to cpu buffer
         return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
@@ -23048,6 +23104,7 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
 }
 
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
+    ggml_vk_loss.before_submit();
     VK_LOG_DEBUG("ggml_backend_vk_synchronize()");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
@@ -24824,6 +24881,7 @@ static bool ggml_vk_set_submit_guard(ggml_backend_t backend, ggml_backend_submit
 }
 
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_vk_loss.before_submit();
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
@@ -25020,10 +25078,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             try {
                 auto res = ctx->device->device.waitForFences({ ctx->fence }, true, UINT64_MAX);
                 if (res != vk::Result::eSuccess) {
+                    ggml_vk_loss.check(static_cast<VkResult>(res));
                     GGML_LOG_ERROR("ggml_vulkan: waitForFences error during serialized submission\n");
                     throw vk::SystemError(vk::make_error_code(res), "ggml_vulkan: waitForFences during serialized submission");
                 }
             } catch (vk::DeviceLostError &) {
+                ggml_vk_loss.report();
                 ggml_vk_print_device_fault_info(ctx->device);
                 GGML_LOG_ERROR("ggml_vulkan: device lost on %s waiting for submission (nodes %d to %d):\n",
                         ctx->device->name.c_str(), start, end);
@@ -27642,6 +27702,7 @@ static vk_buffer ggml_vk_buffer_from_host_ptr(vk_device & device, void * ptr, si
     try {
         buf = ggml_vk_create_buffer(device, size, { property_flags }, ptr);
     } catch (vk::SystemError& e) {
+        ggml_vk_check_loss(e);
         GGML_LOG_WARN("ggml_vulkan: Failed ggml_vk_create_buffer (%s)\n", e.what());
     }
 
@@ -27887,6 +27948,9 @@ static int64_t ggml_backend_vk_fusion_count_total(ggml_backend_t backend, const 
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_set_device_lost_callback") == 0) {
+        return (void *) ggml_vk_install_loss_handler;
+    }
     if (strcmp(name, "ggml_backend_set_submit_guard") == 0) {
         return (void *) ggml_vk_set_submit_guard;
     }
@@ -27937,6 +28001,7 @@ ggml_backend_reg_t ggml_backend_vk_reg() {
         ggml_vk_instance_init();
         return &reg;
     } catch (const vk::SystemError& e) {
+        ggml_vk_check_loss(e);
         VK_LOG_DEBUG("ggml_backend_vk_reg() -> Error: System error: " << e.what());
         return nullptr;
     } catch (const std::exception &e) {

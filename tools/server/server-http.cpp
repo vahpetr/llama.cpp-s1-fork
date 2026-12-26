@@ -251,6 +251,13 @@ bool server_http_context::init(const common_params & params) {
     };
 
     auto middleware_server_state = [this](const httplib::Request & req, httplib::Response & res) {
+        if (server_device_lost()) {
+            res.status = 503;
+            res.set_content(safe_json_to_str(json {
+                {"error", format_error_response("", ERROR_TYPE_DEVICE_LOST)},
+            }), "application/json; charset=utf-8");
+            return false;
+        }
         if (!is_ready.load()) {
             if (frontend_paths.count(req.path)) {
                 return true; // frontend asset, allow it to load and show "loading"
