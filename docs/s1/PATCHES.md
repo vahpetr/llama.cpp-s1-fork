@@ -13,7 +13,8 @@ The source checks for 0565 through 0569 compare each import against the original
 | 0569 `[TAG_MOE_MULTI_VICTIM]` | LOSSY | Plan one to eight misses in a full bank for a single token. | Source matches. Multi-victim `test-moe-cost` and replay pending. |
 | [#34914](https://github.com/ggml-org/llama.cpp/pull/34914) `[TAG_UP34914]` | DIAG | Add the `skipped_rows` case and opt in to a seven-layer fixture. Both existing six-layer fixtures skip this case. | Synthetic CPU comparison pending. |
 | #34914 `[TAG_UP34914]` | LOSSY | In a separate commit, discard cached attention masks whenever the window mask changes. | Logits can change on affected prompts. Real-model replay pending. |
+| 0567 / 0569 `[TAG_MOE_TRACE_CHECK]` | DIAG | [Replay synthetic traces](KNOBS.md#synthetic-traces) and check recorded decisions against prior observations. | 13 Python tests passed on synthetic inputs. |
 
-Both commits derive from [HamsterPark's change](https://github.com/ggml-org/llama.cpp/commit/70fc483d422355e875e0b4e44609d9768eb9c83d).
+Both #34914 commits derive from [HamsterPark's change](https://github.com/ggml-org/llama.cpp/commit/70fc483d422355e875e0b4e44609d9768eb9c83d).
 The first commit keeps the original runtime for comparison. The second changes only `src/models/deepseek41.cpp`.
 Run the [same test](KNOBS.md#skipped-rows) on both commits with one generated GGUF.
