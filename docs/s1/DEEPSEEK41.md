@@ -1,0 +1,92 @@
+# DeepSeek V4.1 Flash on the S1 fork
+
+The experimental `s1-deepseek41` branch starts from [upstream a08d6ab72](https://github.com/ggml-org/llama.cpp/commit/a08d6ab729313aececdd998b2c803edce9600b87), which supplies the [DeepSeek V4.1 model](../../src/models/deepseek41.cpp).
+Use [`s1-public`](https://github.com/vahpetr/llama.cpp-s1-fork/tree/s1-public) for v80.
+This guide covers synthetic checks and the prerequisites for a separate full-model evaluation.
+
+## Linux CPU checks
+
+Use a fresh checkout, Bash, Git, CMake 3.22.1 or newer, Make, a C compiler, a C++17 compiler and Python 3.10 or newer.
+The four targets below use synthetic data and require no downloaded weights.
+
+```bash
+git clone --branch s1-deepseek41 --single-branch https://github.com/vahpetr/llama.cpp-s1-fork.git
+cd llama.cpp-s1-fork
+cmake -S . -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_FLAGS_RELEASE='-O1 -DNDEBUG' -DCMAKE_CXX_FLAGS_RELEASE='-O1 -DNDEBUG' \
+    -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_BACKEND_DL=OFF -DGGML_CCACHE=OFF \
+    -DGGML_VULKAN=OFF -DGGML_CUDA=OFF -DGGML_HIP=OFF -DGGML_SYCL=OFF -DGGML_OPENCL=OFF \
+    -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TESTS=ON -DBUILD_SHARED_LIBS=ON \
+    -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_MTMD=OFF \
+    -DLLAMA_SUBPROCESS=OFF -DLLAMA_OPENSSL=OFF
+cmake --build build -j1 --target test-moe-cost test-moe-banks test-llama-archs test-llama-context
+```
+
+Run the next block from the repository root. The temporary directory separates three exports that share the same filename.
+The default fixture and the wider Engram fixture from 0565 both have six layers.
+Only the seven-layer export exercises top-k reuse after the last KV source.
+
+```bash
+(
+    set -euo pipefail
+    umask 077
+    unset LLAMA_MOE_CACHE_TRACE LLAMA_MOE_CACHE_COST_TRACE
+    export OMP_NUM_THREADS=1 TEST_ARG_HARDWARE_CONCURRENCY=1
+    export LLAMA_DSV41_SPARSE=1 GGML_SCHED_DEBUG_REALLOC=1
+    python3 -IB -m unittest discover -s tests/s1 -p 'test_moe_*trace.py'
+    bin="$PWD/build/bin"
+    work=$(mktemp -d)
+    printf 'Synthetic fixtures and logs in %s\n' "$work"
+    cd "$work"
+    "$bin/test-moe-banks"
+    "$bin/test-moe-cost"
+    "$bin/test-llama-archs" -a deepseek41 -b CPU -s 1
+    mkdir native six seven
+    "$bin/test-llama-archs" -a deepseek41 -s 1 -o native
+    "$bin/test-llama-archs" -a deepseek41 -s 1 -o six --s1-engram
+    "$bin/test-llama-archs" -a deepseek41 -s 1 -o seven --s1-skipped-rows
+    check_context_case() {
+        "$bin/test-llama-context" -m "$1/deepseek41-moe.gguf" --test "^$2$" \
+            -ngl 0 -fa on -t 1 -tb 1 -s 1 --logs "$1-$2.detail" 2>&1 | tee "$1-$2.log"
+        grep -Fxq 'cases    : 1' "$1-$2.log"
+        grep -Fxq "passed   : $3" "$1-$2.log"
+        grep -Fxq "skipped  : $4" "$1-$2.log"
+        grep -Fxq 'failed   : 0' "$1-$2.log"
+    }
+    check_context_case native baseline 1 0
+    check_context_case six baseline 1 0
+    check_context_case six skipped_rows 0 1
+    check_context_case seven skipped_rows 1 0
+)
+```
+
+**Require one pass and zero skips on seven layers.** A skipped test also exits successfully. The `seven-skipped_rows.detail` directory contains the NMSE measurements.
+The six-layer skip is the negative control. For independent replay of both synthetic eviction tests, follow [Synthetic traces](KNOBS.md#synthetic-traces).
+
+HamsterPark's [#34914](https://github.com/ggml-org/llama.cpp/pull/34914) rebuilds the attention mask when the window changes, even if the row count stays the same.
+To reproduce the regression, compare the test commit `ec94d87bf` and fix `1fb0d9cb1` in separate builds using the [same seven-layer GGUF](KNOBS.md#skipped-rows).
+Expect an NMSE failure before the fix. After it, the last logits must agree within NMSE `5e-5` for 64 tokens followed by 2, 16 or 32 more, comparing microbatch sizes 128 and 64.
+
+## Vulkan server build
+
+Use a separate build directory. Install the [Vulkan headers and loader](../build.md#vulkan).
+CMake fetches the pinned Shaderc sources and dependencies unless you supply a populated checkout as described in the build guide.
+
+```bash
+cmake -S . -B build-vulkan -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON \
+    -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF \
+    -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
+cmake --build build-vulkan -j1 --target llama-server
+build-vulkan/bin/llama-server --list-devices
+```
+
+## Before using real weights
+
+- Verify the GGUF revision, checksums of every shard and the `deepseek41` architecture. Check the Vulkan device and driver. Synthetic checks cannot establish full-model correctness, memory fit or device performance.
+- Budget host and device memory for weights, KV cache, compute buffers, staging and the operating system. On shared-memory systems, count shared capacity once. Set a memory ceiling and stop on pressure, device errors or a stall. Start with one slot, a short context and a small batch.
+- Keep both tracing variables unset for real requests. Run `unset LLAMA_MOE_CACHE_TRACE LLAMA_MOE_CACHE_COST_TRACE` before starting the [server](../../tools/server/README.md). Keep synthetic traces in fresh private paths with file mode 0600.
+- Start with `--moe-cache-mib 0`, `LLAMA_MOE_CACHE_BANK_BYTES=0` and `LLAMA_MOE_CACHE_COST=off`. For 0566, reserve a positive cache budget in MiB for CPU-resident experts (`--cpu-moe`) and cap each bank tensor in decimal bytes. The device must report a tensor limit.
+- Compare `off` and `shadow` on identical inputs with fixed banks, `--moe-cache-cpu-share 0`, `LLAMA_MOE_CACHE_IN_GRAPH=0` and a single eligible direct reader. Check the logs for actual direct reads and policy fallback. 0567 evaluates one eviction and 0569 extends the choice to eight misses on a single token. Only `active` changes the eviction choice.
+- Compare token IDs and logits against a trusted reference before increasing context or trying `active`. See the [patch list](PATCHES.md) and [settings](KNOBS.md) for scope and controls.

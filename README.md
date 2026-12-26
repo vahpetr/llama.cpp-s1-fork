@@ -1,5 +1,9 @@
 # llama.cpp
 
+> **S1 experimental branch for DeepSeek V4.1 Flash.** Follow the [Linux build and validation guide](docs/s1/DEEPSEEK41.md) to build `s1-deepseek41` from source.
+> For the v80 release and its deployment instructions, use [`s1-public`](https://github.com/vahpetr/llama.cpp-s1-fork/tree/s1-public).
+> The upstream downloads and badges below refer to ggml-org/llama.cpp.
+
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
 <div align="center">
