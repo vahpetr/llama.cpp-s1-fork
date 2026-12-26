@@ -3,7 +3,7 @@
 # verifies the weights, pulls the image, starts the compose file and smoke-tests it. Idempotent: re-run it any time, finished
 # steps are skipped (a downloaded file is re-hashed only if its size or mtime changed).
 #
-#   deploy/s1/setup-brain.sh                    # 1M context (default; needs GTT 108 GiB)
+#   deploy/s1/setup-brain.sh                    # 1M context (108 GiB host setting, see docs/s1/DEPLOY.md)
 #   BRAIN_CTX=524k deploy/s1/setup-brain.sh     # 524k context (fits GTT 104 GiB)
 #   BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh  # native Qwen4-35B-A3B, vision on, optional QWEN4_MTP=1
 #   deploy/s1/setup-brain.sh --dry-run          # print every step and size, change nothing
@@ -31,8 +31,17 @@ case "$BRAIN_CTX" in
           EXPECT="the 524k profile has no v73 measurements" ;;
     *) die "BRAIN_CTX must be 1m or 524k" ;;
 esac
+sparse_profile=0
 case "$BRAIN_MODEL" in
-    qwen38) ;;
+    qwen38)
+        if [ "$BRAIN_CTX" = 1m ]; then
+            sparse_profile=1
+            sparse_bar_mib=109216
+            sparse_margin_mib=1024
+            # Compare the driver's measured total with the bar plus its margin.
+            NEED_GTT_MIB=$(( sparse_bar_mib + sparse_margin_mib ))
+        fi
+        ;;
     qwen4)
         COMPOSE="$HERE/docker-compose.brain-qwen4-1m.yml"
         CONTAINER=llama-s1-brain-qwen4
@@ -56,7 +65,7 @@ if [ "${BUILD:-0}" = 1 ]; then
     # Keep local builds separate from the published image tag.
     LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-llama-s1:local}"
 fi
-export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v79}"
+export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v80}"
 
 # ---- weights, sha256 as published on Hugging Face (LFS oid) and checked against my local files, as of 2026-10-10 ----------
 # Target: mradermacher's imatrix Q4_K_M of orcarouter/Qwen3.8-Flash-Next-Uncensored, published as 3 parts to concatenate.
@@ -82,7 +91,7 @@ log "prerequisites ($BRAIN_MODEL $BRAIN_CTX profile, models in $MODELS_DIR)"
 check_docker
 want download && find_hf
 command -v curl >/dev/null || die "curl is missing"
-if [ "$BRAIN_MODEL" = qwen38 ] && [ "$BRAIN_CTX" = 1m ] && want up && [ -z "${LLAMA_GTT_USED_PATH:-}" ]; then
+if (( sparse_profile )) && want up && [ -z "${LLAMA_GTT_USED_PATH:-}" ]; then
     # The same counter can appear under both PCI and DRM. Count each GPU once.
     counter=
     for path in /sys/bus/pci/drivers/amdgpu/*/mem_info_gtt_used /sys/class/drm/card*/device/mem_info_gtt_used; do
@@ -96,13 +105,19 @@ if [ "$BRAIN_MODEL" = qwen38 ] && [ "$BRAIN_CTX" = 1m ] && want up && [ -z "${LL
 fi
 check_gtt "$NEED_GTT_MIB" "${LLAMA_GTT_USED_PATH:-}"
 if [ "$GTT_TOTAL_MIB" -gt 0 ]; then
-    # The bar is GTT - 3 424: 107 168 MiB on the current 108 GiB s1 cap. s1's committed compose still pins 109 216 (from the
-    # 110 GiB era, 2026-10-03); this script's value is for hosts that follow the formula. No behaviour change.
-    export LLAMA_GTT_ADMISSION_MIB=$(( GTT_TOTAL_MIB - 3424 ))
-    info "GTT admission bar for this host: $LLAMA_GTT_ADMISSION_MIB MiB (GTT - 3 424; = 107 168 on a 108 GiB cap, while s1's compose pins 109 216 from the 110 GiB era)"
+    if (( sparse_profile )); then
+        # Sparse KV also checks the physical host reserve before committing a step.
+        bar=$(( GTT_TOTAL_MIB - sparse_margin_mib ))
+        if [ "$bar" -gt "$sparse_bar_mib" ]; then bar=$sparse_bar_mib; fi
+    else
+        bar=$(( GTT_TOTAL_MIB - 3424 ))
+    fi
+    [ "$bar" -gt 0 ] || die "GTT is below the admission margin for this profile"
+    export LLAMA_GTT_ADMISSION_MIB="$bar"
+    info "GTT admission bar for this host: $LLAMA_GTT_ADMISSION_MIB MiB"
 fi
 export LLAMA_GTT_USED_PATH="${LLAMA_GTT_USED_PATH:-${GTT_USED_PATH:-}}"
-if [ "$BRAIN_MODEL" = qwen38 ] && [ "$BRAIN_CTX" = 1m ] && want up; then
+if (( sparse_profile )) && want up; then
     # The Vulkan sparse allocator reads this environment variable independently of server admission.
     if [[ ! "$LLAMA_GTT_USED_PATH" =~ ^/sys/.*/mem_info_gtt_used$ || ! -r "$LLAMA_GTT_USED_PATH" ]] ||
        ! grep -qxE '[0-9]+' "$LLAMA_GTT_USED_PATH"; then
@@ -193,7 +208,7 @@ fi
 if want up; then
     log "image $LLAMA_S1_IMAGE"
     if [ "${BUILD:-0}" = 1 ]; then
-        info "building the standalone server target from this tree (.devops/vulkan.Dockerfile)"
+        info "building the standalone s1-server target from this tree (.devops/vulkan.Dockerfile)"
         run docker compose -f "$COMPOSE" build
     elif ! docker image inspect "$LLAMA_S1_IMAGE" >/dev/null 2>&1; then
         run docker pull "$LLAMA_S1_IMAGE" || die "pull failed; build it instead: BUILD=1 $0"
@@ -209,7 +224,7 @@ if want up; then
     if [ "$BRAIN_MODEL" = qwen4 ]; then
         slot_profile="qwen4-$QWEN4_CTX-v$QWEN4_VISION-mtp$QWEN4_MTP"
     fi
-    (umask 077; run mkdir -p "$SLOTS_DIR/v79/$slot_profile")
+    (umask 077; run mkdir -p "$SLOTS_DIR/v80/$slot_profile")
     if [ "$DRY_RUN" = 0 ] && docker ps --format '{{.Names}}' | grep -qE '^llama-s1-(brain|hands)' \
         && ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
         warn "another llama-s1 container is running; two model loads on one GPU run the box out of memory"

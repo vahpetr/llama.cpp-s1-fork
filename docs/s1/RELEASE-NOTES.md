@@ -1,5 +1,110 @@
 # Release notes
 
+## v80
+
+**Vulkan memory checks, structured Qwen4 chat and WebUI recovery**
+
+The brain and hands profiles use `vahpetr/llama-cpp-s1-fork:v80` and `:v80k`
+respectively. Both target Linux amd64. Use fresh [private directories](../../deploy/README.md#storage)
+for slots and disk cache. Keep v79 data and the earlier checkout for [rollback](DEPLOY.md#5-rollback).
+Start one profile at a time and keep the HTTP API on a trusted network.
+
+### Runtime and packaging
+
+Pin the shared Linux amd64 manifest to fetch exactly the published platform image.
+Use the full reference as `LLAMA_S1_IMAGE` in the matching Compose profile.
+
+```sh
+docker pull vahpetr/llama-cpp-s1-fork@sha256:b8731bf0157d091360be960160c9cf0cb6755575ff76beb43cd06b90aa0f5753
+```
+
+The manifest points to image config
+`sha256:b171c0897795e8be3b341c8ae9d29afc9989ecc01486d247125411e4262de0d4`.
+The config and all 15 uncompressed layer identities match the tested amd64 build.
+Registry compression and local provenance can produce different manifest and index digests.
+
+- The [engine commit](https://github.com/vahpetr/llama.cpp-s1-fork/commit/9ee5586717d7d7e971a58291ebb73b4a75faaccf)
+  has tree `8971bcb424fc86ef92d717f71b2ee0df51d0530c`. This extends v79 on
+  the same `ffb9df672` base. Public packaging and deployment files are separate.
+  The distribution's Git history length is independent of the embedded
+  `/props` build identifier `b11402-ffb9df672-s1-v80`.
+- The release UI was built from `tools/ui` using Node 24.23.0,
+  `LLAMA_BUILD_NUMBER=b11402-0564` and `Q38_UI_VERSION=q38-0564-v1`.
+  The original 70-file tree before gzip has checksum
+  `9b0ed2a2c04ec0ad8884365f18a95af2257d41cd9babe6a32e84034cf048dbf6`
+  using `find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum`
+  inside `dist`.
+- The server, tokenizer, four runtime libraries and Vulkan plugin are packaged together.
+  The Vulkan plugin has SHA-256 `9536d5df7d08011378b61c62a7dcc00da84766f9b74e60428f6abcc198fdfd62`.
+  The [standalone Dockerfile target](../../deploy/README.md#the-image) builds its own CPU
+  backends and UI from source and may have different revision metadata and dependencies.
+
+### Memory and device errors
+
+For 1M Flash-Next, sparse KV admission checks the actual prompt and an initial
+continuation row when generation is requested. The maximum reply length remains a limit
+on generation. It does not allocate the entire potential reply up front. The server
+rechecks memory during processing, before physical growth and on restore.
+The [example](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile) reserves
+8192 MiB of host headroom. It requires a working GPU counter, host memory, swap and PSI
+readings. An optional checkpoint can be skipped under pressure. No check can guarantee a
+later allocation or detect every driver failure.
+
+The server can return HTTP 503 with a JSON `error` object of type `unavailable_error`.
+After streaming starts, inspect each SSE data frame for `error`, even after HTTP 200.
+An error ends the request. An interrupted connection may prevent the last frame from arriving.
+
+| `error.reason` | `retryable` | Operator action |
+|---|---|---|
+| `memory_unavailable` | `true` | Check GPU use, host pressure and the prompt size. Retry only after resolving pressure and checking earlier tool effects. |
+| `device_lost` | `false` | Stop sending traffic. A detected Vulkan loss in the standalone server marks it unavailable and triggers exit 70 after a one-second notification window. Confirm a restart, test health and run a short completion. |
+
+Automatic restart depends on the supervisor, Docker restart policy and device availability.
+The server skips normal shutdown saves on device loss. Neither the last checkpoint nor a
+tool's external side effects are guaranteed to be recoverable. Inspect the last completed
+operation before continuing. A real request that exceeds the context still needs a shorter
+input. A successful health probe does not establish that a particular long prompt will fit.
+
+### Chat and tools
+
+- WebUI treats server errors as terminal for the current turn. A recoverable transport
+  interruption can still use the existing stream resume path. After an error inspect any
+  partial output and completed actions before continuing. Automatic retries can repeat
+  tools with external effects.
+- Agentic replies keep partial text associated with the assistant message that produced it.
+  Later turns account for tool results and the remaining context budget.
+  Archive export reads conversation metadata and messages in one database transaction.
+  Import skips conversations that already exist. A message ID collision during insertion
+  rolls back the transaction and leaves the original conversation intact.
+  Keep an independent backup before importing an archive.
+- Native Qwen4 now uses `--no-chat-input-special` and `LLAMA_CHAT_INPUT_BPE=1`.
+  On supported vocabularies, ordinary byte-BPE spans can join between verified template
+  controls. Ambiguous boundaries keep the existing protected segmentation. The default
+  example uses 1048576 tokens, vision enabled and MTP off. Manually changed context,
+  projector and MTP settings need separate testing. Raw completions bypass structured chat.
+  Text can still influence a model. Check tool permissions and validate arguments separately.
+- [Experimental prefix and cache policies](KNOBS.md#v80) remain off in all shipped
+  profiles. Device diagnostics used during development are excluded.
+
+### Validation scope
+
+The 1M label describes configured capacity. The v80 acceptance run used **short synthetic
+inputs** on the Radeon 8060S, one model at a time. Each local configuration passed five
+OpenAI-compatible streaming checks, including a prefix change, plus an image test and a
+conditional slot restore. The native Qwen4 run matched 13 tokenization references.
+
+Each slot test started with 2048 prompt tokens and generated 32 tokens, leaving 2079
+evaluated positions. With an occupied slot the restore returned 409 and left its state
+intact. With an empty slot it read the complete snapshot. After another 512 prompt
+positions, all 64 generated token IDs matched the live continuation on each model
+(192 of 192 total). The saved and re-saved files also matched on all three.
+
+The test host used a 65536-entry MTP draft vocabulary for Flash-Next. Public setup
+downloads a full-vocabulary draft. The local run does not measure that draft, the 780M,
+full-context recall or uninterrupted operation at 1M tokens. Device loss and memory
+refusal were exercised separately with simulated faults. The WebUI checks used
+synthetic streams and a disposable browser database.
+
 ## v79
 
 The Docker Hub images `vahpetr/llama-cpp-s1-fork:v79` (brain) and

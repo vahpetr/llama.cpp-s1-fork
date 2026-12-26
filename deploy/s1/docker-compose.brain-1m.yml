@@ -1,14 +1,14 @@
-# Brain, 1M context, one slot - AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S / gfx1151), 128 GB, Vulkan. Engine v79.
+# Brain, 1M context, one slot - AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S / gfx1151), 128 GB, Vulkan. Engine v80.
 #
 # Model: Qwen3.8-Flash-Next-Uncensored i1-Q4_K_M (mradermacher) + the MTP draft head + the vision projector.
 # Context: 1 048 576 tokens in one slot = static YaRN x4 over the native 262 144 + QSA sparse attention from 64k.
 # Measured on v73 (docs/s1/BENCHMARKS.md): GTT 104 538 MiB after load, 105 364 MiB peak over a full 1M fill.
-# Needs the 108 GiB GTT host setting (docs/s1/HOST-TUNING.md); with less GTT use the 524k file.
+# 108 GiB GTT host setting. Check the measured counter and admission margin in docs/s1/DEPLOY.md.
 #
 #   deploy/s1/setup-brain.sh        # downloads + checks the weights, pulls the image, starts this file, smoke-tests it
 #   direct Compose: create the private slot directory and export LLAMA_GTT_USED_PATH (deploy/README.md)
 #
-# Volumes: ./models holds the GGUFs (see deploy/README.md for the download commands), ./slots/v79 holds saved slots and the disk
+# Volumes: ./models holds the GGUFs (see deploy/README.md for the download commands), ./slots/v80 holds saved slots and the disk
 # prompt cache. Run only ONE server on the GPU at a time: a second model load next to this one runs the box out of memory.
 name: llama-s1-brain-1m
 services:
@@ -16,8 +16,8 @@ services:
     build:
       context: ../..
       dockerfile: .devops/vulkan.Dockerfile
-      target: server
-    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v79}
+      target: s1-server
+    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v80}
     container_name: llama-s1-brain-1m
     restart: unless-stopped
     stop_grace_period: 90s            # on SIGTERM the server writes its slot to the disk prompt cache (a few seconds at 1M)
@@ -49,6 +49,7 @@ services:
     environment:
       # Single-slot Q8_0 target, one Vulkan device, 8192-token capacity granularity.
       - LLAMA_KV_SPARSE=1
+      - LLAMA_SPARSE_KV_RESERVE_MIB=8192
       - LLAMA_DISK_CACHE_DIRECT_BLOCK=1
       - LLAMA_Q38_CKPT_RECYCLE=1
       - LLAMA_Q38_CKPT_OVERLAP=1
@@ -85,7 +86,7 @@ services:
       # --- graph + allocation-plan cache ---
       - LLAMA_GRAPH_CACHE=8             # keep up to 8 built graphs and their allocation plans, reuse on an exact shape match
       # --- GTT admission: a prefill chunk waits instead of pushing GTT over the bar (scheduling only, never changes outputs) ---
-      - LLAMA_GTT_ADMISSION_MIB=${LLAMA_GTT_ADMISSION_MIB:-109216}  # my host's bar (GTT 110 592 MiB); setup-brain.sh sets GTT size - 3 424 MiB for yours
+      - LLAMA_GTT_ADMISSION_MIB=${LLAMA_GTT_ADMISSION_MIB:-109216}  # setup caps this at GPU total minus 1024 MiB
       - LLAMA_GTT_SLOPE_B_PER_CELL=256  # expected GTT growth per new KV cell (planeless layout)
       - LLAMA_GTT_STAGING_B_PER_CELL=0  # no geometric staging step (the presize covers every graph)
       - LLAMA_GTT_ONCE_MIB=1200         # one-time first-use growth allowed before the slope applies
@@ -95,7 +96,7 @@ services:
     volumes:
       - ${MODELS_DIR:-./models}:/models:ro
       - type: bind
-        source: ${SLOTS_DIR:-./slots}/v79/brain-1m
+        source: ${SLOTS_DIR:-./slots}/v80/brain-1m
         target: /slots
         bind: { create_host_path: false }
       - ../../models/templates:/app/models/templates:ro   # chat template files of this tree (the image ships no models/)

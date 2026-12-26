@@ -1,19 +1,19 @@
-# Brain, 524k context, one slot - AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S / gfx1151), 128 GB, Vulkan. Engine v79.
+# Brain, 524k context, one slot - AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S / gfx1151), 128 GB, Vulkan. Engine v80.
 # Same YaRN and QSA as the 1M profile, with dense KV allocation and the standard disk reader.
 # The capacity of 525312 tokens is not divisible by 8192. Do not set LLAMA_KV_SPARSE here.
 #
 #   BRAIN_CTX=524k deploy/s1/setup-brain.sh        # downloads + checks the weights, pulls the image, starts this file, smoke-tests it
 #   after creating the private slot directory (deploy/README.md): docker compose -f docker-compose.brain-524k.yml up -d   (MODELS_DIR / SLOTS_DIR / LLAMA_S1_IMAGE override the defaults)
 #
-# Volumes: ./models holds the GGUFs (deploy/README.md), ./slots/v79 holds saved slots and the disk prompt cache. One GPU server at a time.
+# Volumes: ./models holds the GGUFs (deploy/README.md), ./slots/v80 holds saved slots and the disk prompt cache. One GPU server at a time.
 name: llama-s1-brain-524k
 services:
   llama:
     build:
       context: ../..
       dockerfile: .devops/vulkan.Dockerfile
-      target: server
-    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v79}
+      target: s1-server
+    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v80}
     container_name: llama-s1-brain-524k
     restart: unless-stopped
     stop_grace_period: 90s            # on SIGTERM the server writes its slot to the disk prompt cache (a few seconds)
@@ -75,7 +75,7 @@ services:
       # --- graph + allocation-plan cache ---
       - LLAMA_GRAPH_CACHE=8             # keep up to 8 built graphs and their allocation plans, reuse on an exact shape match
       # --- GTT admission: a prefill chunk waits instead of pushing GTT over the bar (scheduling only, never changes outputs) ---
-      - LLAMA_GTT_ADMISSION_MIB=${LLAMA_GTT_ADMISSION_MIB:-109216}  # my host's bar (GTT 110 592 MiB); setup-brain.sh sets GTT size - 3 424 MiB for yours
+      - LLAMA_GTT_ADMISSION_MIB=${LLAMA_GTT_ADMISSION_MIB:-109216}  # setup-brain.sh overrides this with measured GTT minus 3424 MiB
       - LLAMA_GTT_SLOPE_B_PER_CELL=256  # expected GTT growth per new KV cell (planeless layout)
       - LLAMA_GTT_STAGING_B_PER_CELL=0  # no geometric staging step (the presize covers every graph)
       - LLAMA_GTT_ONCE_MIB=1200         # one-time first-use growth allowed before the slope applies
@@ -85,7 +85,7 @@ services:
     volumes:
       - ${MODELS_DIR:-./models}:/models:ro
       - type: bind
-        source: ${SLOTS_DIR:-./slots}/v79/brain-524k
+        source: ${SLOTS_DIR:-./slots}/v80/brain-524k
         target: /slots
         bind: { create_host_path: false }
       - ../../models/templates:/app/models/templates:ro   # chat template files of this tree (the image ships no models/)

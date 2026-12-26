@@ -7,8 +7,8 @@ services:
     build:
       context: ../..
       dockerfile: .devops/vulkan.Dockerfile
-      target: server
-    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v79}
+      target: s1-server
+    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v80}
     container_name: llama-s1-brain-qwen4
     restart: unless-stopped
     stop_grace_period: 90s
@@ -59,6 +59,7 @@ services:
       LLAMA_MTP_QSA: "1"
       LLAMA_MTP_CATCHUP_ATTN: "${QWEN4_MTP_CATCHUP_ATTN:-0}"
       LLAMA_MTP_DEVICE_ROWS: "${QWEN4_MTP_DEVICE_ROWS:-0}"
+      LLAMA_CHAT_INPUT_BPE: "1"
       LLAMA_GTT_ADMISSION_MIB: "${LLAMA_GTT_ADMISSION_MIB:-109216}"
       LLAMA_GTT_ADMISSION_MAX_WAIT_S: "300"
       LLAMA_GTT_USED_PATH: "${LLAMA_GTT_USED_PATH:-}"
@@ -69,7 +70,7 @@ services:
     volumes:
       - ${MODELS_DIR:-./models}/qwen4-35b-a3b:/models/qwen4-35b-a3b:ro
       - type: bind
-        source: ${SLOTS_DIR:-./slots}/v79/qwen4-${QWEN4_CTX:-1048576}-v${QWEN4_VISION:-1}-mtp${QWEN4_MTP:-0}
+        source: ${SLOTS_DIR:-./slots}/v80/qwen4-${QWEN4_CTX:-1048576}-v${QWEN4_VISION:-1}-mtp${QWEN4_MTP:-0}
         target: /slots
         bind: { create_host_path: false }
     entrypoint:
@@ -151,6 +152,7 @@ services:
       - "0.5"
       - --no-context-shift
       - --jinja
+      - --no-chat-input-special
       - --reasoning
       - auto
       - --reasoning-format

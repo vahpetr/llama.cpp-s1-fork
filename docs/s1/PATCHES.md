@@ -504,6 +504,23 @@ tier of the oracle (its release gate record, not in this tree; the deep tripwire
 kernel's byte classifier against the v63 build and its op tests; 0252's probabilistic mode is on in the v64 composes but was
 not part of the gated (greedy) configuration.
 
+## v80 integrated source
+
+The [runtime snapshot](https://github.com/vahpetr/llama.cpp-s1-fork/commit/9ee5586717d7d7e971a58291ebb73b4a75faaccf)
+extends v79. See [settings](KNOBS.md#v80) and [release notes](RELEASE-NOTES.md#v80).
+
+| # | Change | Status |
+|---|---|---|
+| 0557 | One-slot checkpoint retention policy | Experimental, off |
+| 0558 | Measured cost policy for eligible disk-cache reads | Experimental, off |
+| 0559 | Protected byte-BPE chat tokenization with trusted control boundaries | Native Qwen4 profile |
+| 0560 | Compatible prefix checkpoint with a bounded host copy | Experimental, off |
+| 0562 | Vulkan device-loss notification, terminal error and process exit | Server |
+| 0563 | Sparse KV growth and live host-memory checks | Sparse 1M Flash-Next |
+| 0564 | WebUI stream errors, per-turn limits, partial replies and transactional archives | Embedded UI |
+
+The 0561 diagnostic variants are excluded from the runtime.
+
 ## v79 integrated source
 
 The [runtime snapshot](https://github.com/vahpetr/llama.cpp-s1-fork/commit/a9384e453ea00bed1b35497f241acd645ccbacc4)

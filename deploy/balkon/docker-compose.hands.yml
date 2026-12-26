@@ -7,20 +7,20 @@
 #     (P(EOS) at a mid-code stop 0.021 on IQ3_S-hc8, 0.001 on IQ3_S-hc8-o8).
 # Context: one pool of 917 504 cells shared by 5 slots (--kv-unified), any single slot can grow to the whole pool;
 # YaRN x4 over 262 144 + QSA above 64k. Needs a 78 GiB GTT limit.
-# Image: v79k uses the v79 runtime. The historical 780M smoke ran on v77k.
+# Image: v80k uses the v80 runtime. The historical 780M smoke ran on v77k.
 #
 #   deploy/balkon/setup-hands.sh        # downloads + checks the weights, pulls the image, starts this file, smoke-tests it
 #   after creating the private slot directory (deploy/README.md): docker compose -f docker-compose.hands.yml up -d   (MODELS_DIR / SLOTS_DIR / LLAMA_S1_IMAGE override the defaults)
 #
-# Volumes: ./models holds the GGUFs, ./slots/v79 holds saved slots and the disk prompt cache.
+# Volumes: ./models holds the GGUFs, ./slots/v80 holds saved slots and the disk prompt cache.
 name: llama-s1-hands
 services:
   llama:
     build:
       context: ../..
       dockerfile: .devops/vulkan.Dockerfile
-      target: server
-    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v79k}
+      target: s1-server
+    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v80k}
     container_name: llama-s1-hands
     restart: unless-stopped
     stop_grace_period: 90s            # on SIGTERM the server writes its slots to the disk prompt cache
@@ -63,7 +63,7 @@ services:
     volumes:
       - ${MODELS_DIR:-./models}:/models:ro
       - type: bind
-        source: ${SLOTS_DIR:-./slots}/v79/hands
+        source: ${SLOTS_DIR:-./slots}/v80/hands
         target: /slots
         bind: { create_host_path: false }
       - ../../models/templates:/app/models/templates:ro   # chat template files of this tree (the image ships no models/)

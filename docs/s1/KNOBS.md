@@ -11,9 +11,26 @@ The historical tables describe v77 (fork revision `ba604efa9`, `p16f-tool-limits
 (`deploy/s1/`, v77); "-" = unset (the default). Rows marked (?) I have not re-checked
 against the code for this table.
 
+## v80
+
+| Setting | Enabled in v80 examples | Scope |
+|---|---|---|
+| `LLAMA_SPARSE_KV_RESERVE_MIB=8192` | 1M Flash-Next | Keep at least this much host memory available after a projected allocation. The independent GTT, PSI, swap and file-cache checks still apply. |
+| `--no-chat-input-special` and `LLAMA_CHAT_INPUT_BPE=1` | Native Qwen4 | Protect structured input and allow conservative byte-BPE joins between trusted control tokens. Keep explicit authorization for tools. |
+| `LLAMA_PREFIX_CHECKPOINT` | Off | Experimental retention of selected earlier boundaries. A different prefill split can change later token IDs. |
+| `LLAMA_CACHE_COST` | Off | Experimental cost comparison for eligible disk reads with a resident alternative. |
+| `LLAMA_PREFIX_COMPATIBLE`, `LLAMA_PREFIX_RAM_MIB` | Off | Experimental single compatible prefix, subject to a host budget, layout and checkpoint checks. |
+
+Use `shadow` to observe a policy and `active` to request it only after comparing real
+requests, token IDs and resource cost. The server may reject unsupported layouts.
+Set a positive `LLAMA_PREFIX_RAM_MIB` for the compatible-prefix policy.
+Leave `LLAMA_PREFIX_COMPATIBLE` unset to try the older checkpoint policy.
+For routine operation leave the experimental variables unset. See the
+[deployment](DEPLOY.md) and [failure handling](RELEASE-NOTES.md#v80) guides.
+
 ## v79
 
-The following settings describe the [public deployment profiles](DEPLOY.md).
+The following settings describe the v79 deployment profiles and carry forward where unchanged.
 For the original defaults of earlier releases see the tables below.
 
 | Setting | Enabled in v79 examples | Scope |

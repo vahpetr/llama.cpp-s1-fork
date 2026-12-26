@@ -5,8 +5,8 @@ contributor rules for llama.cpp itself are in
 [upstream AGENTS.md](https://github.com/ggml-org/llama.cpp/blob/master/AGENTS.md); they apply to anything sent upstream from here.
 Read README.md first, then docs/s1/KNOBS.md (every flag and env knob) and docs/s1/PATCHES.md (every change, numbered).
 
-The v79 runtime commit `a9384e453` is based on `ffb9df672`. Docker Hub `vahpetr/llama-cpp-s1-fork:v79`
-serves the single-slot brain profiles and `:v79k` serves the hands profile. Use the public branch for
+The v80 runtime commit `9ee558671` is based on `ffb9df672`. Docker Hub `vahpetr/llama-cpp-s1-fork:v80`
+serves the single-slot brain profiles and `:v80k` serves the hands profile. Use the public branch for
 the Compose files and setup scripts. Keep slot files private and separate by profile and release.
 [Deploy steps](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
 

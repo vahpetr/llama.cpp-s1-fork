@@ -18,7 +18,9 @@ amdgpu.lockup_timeout=600000                            # long prompts: with the
 ```
 
 - GTT size: I set it with `ttm.pages_limit` / `ttm.page_pool_size`, not `amdgpu.gttsize`. Check after reboot:
-  `cat /sys/bus/pci/devices/<bdf>/mem_info_gtt_total` (should read 115 964 116 992 bytes = 108 GiB). I ran 110 GiB until
+  `cat /sys/bus/pci/devices/<bdf>/mem_info_gtt_total`. The configured 108 GiB equals 115 964 116 992
+  bytes. Use the actual driver reading for [admission](DEPLOY.md#2-s1-qwen38-flash-next).
+  The v80 test host reported 110240 MiB. I ran 110 GiB until
   2026-10-30 and lowered it to 108 GiB after a host out-of-memory hang, to leave the OS more RAM.
 - 108 GiB is needed only for the 1M profile (104 538 MiB GTT after load on v73, 105 364 MiB peak over a 1M fill). The 524k
   profile ran for weeks with 104 GiB (`ttm.pages_limit=27262976`). Leaving ~16 GiB to the OS is enough only because nothing
@@ -97,7 +99,7 @@ busy and back to `auto` after 120 s idle. The same script runs on balkon (780M);
 
 ```sh
 #!/bin/sh
-# amdgpu DPM governor (piagent R138b, 2026-10-28): 'high' while the GPU is busy, 'auto' after IDLE_S seconds of idle.
+# amdgpu DPM governor (2026-10-28). Use 'high' while busy and 'auto' after IDLE_S seconds of idle.
 # Installed on s1 (gfx1151, 0000:bd:00.0) and balkon (780M, 0000:c5:00.0) as /usr/local/sbin/amdgpu-dpm-governor.sh
 # + scripts/host/amdgpu-dpm-governor.service. Polls gpu_busy_percent every POLL_S s; logs transitions to the journal.
 # The level is re-read every poll, so a level forced from outside (scripts/bench/dpm-high.sh) also returns to auto
@@ -129,7 +131,7 @@ done
 
 ```ini
 [Unit]
-Description=amdgpu DPM governor: high while busy, auto after idle (piagent R138b)
+Description=amdgpu DPM governor, high while busy and auto after idle
 After=multi-user.target
 [Service]
 Type=simple

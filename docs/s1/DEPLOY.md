@@ -6,11 +6,11 @@ a switch.
 
 | box | profile | compose file | image | context | GTT after load |
 |---|---|---|---|---|---|
-| s1: Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB | Qwen3.8 brain, 1M | `deploy/s1/docker-compose.brain-1m.yml` | `:v79` | 1 048 576, 1 slot | 104 538 MiB on v73 (needs the 108 GiB GTT setting) |
-| s1 | Qwen3.8 brain, 524k | `deploy/s1/docker-compose.brain-524k.yml` | `:v79` | 525 312, 1 slot | not measured on v73 |
-| s1 | native Qwen4 | `deploy/s1/docker-compose.brain-qwen4-1m.yml` | `:v79` | 1 048 576, 1 slot | — |
-| s1 | Muse Glimmer 1.5 30B | `deploy/s1/docker-compose.brain-muse-1m.yml` | `:v79` | 1 048 576, 1 slot | — |
-| balkon: Ryzen 9 7940HS + Radeon 780M (gfx1103), 96 GB | hands | `deploy/balkon/docker-compose.hands.yml` | `:v79k` | 917 504 pool, 5 slots | not measured on v73 |
+| s1: Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB | Qwen3.8 brain, 1M | `deploy/s1/docker-compose.brain-1m.yml` | `:v80` | 1 048 576, 1 slot | 104 538 MiB on v73 (needs the 108 GiB GTT setting) |
+| s1 | Qwen3.8 brain, 524k | `deploy/s1/docker-compose.brain-524k.yml` | `:v80` | 525 312, 1 slot | not measured on v73 |
+| s1 | native Qwen4 | `deploy/s1/docker-compose.brain-qwen4-1m.yml` | `:v80` | 1 048 576, 1 slot | — |
+| s1 | Muse Glimmer 1.5 30B | `deploy/s1/docker-compose.brain-muse-1m.yml` | `:v80` | 1 048 576, 1 slot | — |
+| balkon: Ryzen 9 7940HS + Radeon 780M (gfx1103), 96 GB | hands | `deploy/balkon/docker-compose.hands.yml` | `:v80k` | 917 504 pool, 5 slots | not measured on v73 |
 
 ## 1. Images
 
@@ -18,13 +18,14 @@ a switch.
 
 | tag | use | revision |
 |---|---|---|
-| `:v79` / `:v79k` | brain / hands, same Linux amd64 image | `a9384e453` |
+| `:v80` / `:v80k` | brain / hands, same Linux amd64 image | `9ee558671` |
+| `:v79` / `:v79k` | previous public brain / hands | `a9384e453` |
 | `:v78-qwen4` | previous Qwen3.8 and Qwen4 brain profiles | `ffb9df672` |
 | `:v77` | historical Qwen3.8 brain | `ba604efa9` (`p16f-tool-limits`) |
 | `:v77k` | historical hands (780M) (the same image as `:v77`) | `ba604efa9` |
 | `:v75` / `:v75k` | rollback (same disk-cache key, same compose files; v76 has no tag) | `4a55d9173` |
 
-**Before switching to v79.** Keep the earlier profiles and data for [rollback](#5-rollback).
+**Before switching to v80.** Keep the earlier profiles and data for [rollback](#5-rollback).
 All profiles now default to loopback. Set `LLAMA_S1_BIND` for Flash-Next or the 780M hands,
 `QWEN4_BIND` for Qwen4 and `MUSE_BIND` for Muse to a trusted interface IP when required.
 The old wildcard binding exposes the entire HTTP API. Restrict network access to trusted clients.
@@ -41,21 +42,25 @@ distributed runtime. [Build instructions](../../deploy/README.md#the-image)
 
 1. **Host.** Apply [HOST-TUNING.md](HOST-TUNING.md), section s1: `ttm.pages_limit=28311552 ttm.page_pool_size=28311552`
    (108 GiB GTT), `amd_iommu=off`, `amdgpu.lockup_timeout=600000`, the dirty-page caps and swap. Reboot and check
-   `cat /sys/bus/pci/devices/<bdf>/mem_info_gtt_total` (115 964 116 992 bytes = 110 592 MiB). With less GTT use the 524k
-   profile.
+   `cat /sys/bus/pci/devices/<bdf>/mem_info_gtt_total`. The driver may report less than the
+   configured 110592 MiB. The v80 test host reported 110240 MiB. The 1M setup warning
+   uses the requested 109216 MiB bar plus its 1024 MiB margin. If the measured total is
+   lower, consider the 524k profile before starting the server.
 2. **Checkout.** `git clone -b s1-public https://github.com/vahpetr/llama.cpp-s1-fork && cd llama.cpp-s1-fork` (branch `s1-public`).
 3. **Dry run.** `deploy/s1/setup-brain.sh --dry-run` prints every step, file and size. About 160 GB free disk is needed for the
    weights (the target comes as three 40 GB parts that the script appends one by one).
 4. **Run.** `deploy/s1/setup-brain.sh`: checks docker, the Hugging Face CLI, disk, GTT and the Vulkan device, downloads and
-   sha256-checks the weights ([WEIGHTS.md](WEIGHTS.md)), pulls `:v79`, starts the compose file, waits for `/health` (the first
+   sha256-checks the weights ([WEIGHTS.md](WEIGHTS.md)), pulls `:v80`, starts the compose file, waits for `/health` (the first
    start pre-reads the 33 GiB PLE range) and runs the smoke checks below. For the 524k profile:
    `BRAIN_CTX=524k deploy/s1/setup-brain.sh`.
-5. **By hand** instead: put the files into `deploy/s1/models/`, export [`LLAMA_GTT_USED_PATH`](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile), create `deploy/s1/slots/v79/brain-1m` with mode 0700, then
+5. **By hand** instead: put the files into `deploy/s1/models/`, export [`LLAMA_GTT_USED_PATH`](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile), create `deploy/s1/slots/v80/brain-1m` with mode 0700, then
    `docker compose -f deploy/s1/docker-compose.brain-1m.yml up -d`. `MODELS_DIR`, `SLOTS_DIR` and `LLAMA_S1_IMAGE` override
    the defaults.
-6. **Admission bar.** `LLAMA_GTT_ADMISSION_MIB` in the compose defaults to 109 216 MiB, the value on my host. The setup
-   script sets it to your GTT size − 3 424 MiB (107 168 MiB at 108 GiB) and sets `LLAMA_GTT_USED_PATH` to your GPU's stable
-   PCI path (section 7).
+6. **Admission bar.** Compose defaults to `LLAMA_GTT_ADMISSION_MIB=109216`.
+   With a known GPU total, brain setup uses the smaller of 109216 and GTT total minus
+   1024 MiB on sparse 1M Flash-Next. Dense profiles use total minus 3424 MiB.
+   The separate host reserve applies only to sparse KV. Check the [memory requirements](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
+   and confirm the selected GPU counter is readable inside the container.
 
 What to expect on v73 (1M profile): GTT 104 538 MiB after load, up to 105 364 MiB over a full 1M fill; the admission bar on my
 host is 109 216 MiB. Measured speeds: [BENCHMARKS.md](BENCHMARKS.md).
@@ -77,13 +82,16 @@ For a manual start, place the [weights](WEIGHTS.md#qwen4-35b-a3b) under
 `deploy/s1/models/qwen4-35b-a3b/` and run:
 
 ```sh
-(umask 077 && mkdir -p deploy/s1/slots/v79/qwen4-1048576-v1-mtp0)
+(umask 077 && mkdir -p deploy/s1/slots/v80/qwen4-1048576-v1-mtp0)
 docker compose -f deploy/s1/docker-compose.brain-qwen4-1m.yml up -d --wait
 curl -fsS http://127.0.0.1:8000/health
 ```
 
 The target GGUF provides the Qwen4 chat template, RoPE settings and sparse-attention ratios.
 Qwen4 stores slots and prompt-cache entries separately by context, vision and MTP setting.
+See the [Qwen4 input settings](../../deploy/README.md#by-hand) before changing any of them.
+In particular, structured chat treats input spans as ordinary text and preserves control tokens
+emitted by the template. Do not rely on that behavior to authorize tool calls.
 To return to Flash-Next, run `docker compose -f deploy/s1/docker-compose.brain-qwen4-1m.yml down`,
 then start the 1M or 524k Flash-Next profile. Each model retains its own slot files.
 
@@ -98,18 +106,18 @@ There is no automatic download or model conversion in this profile.
 1. **Host.** [HOST-TUNING.md](HOST-TUNING.md), section balkon: GTT 78 GiB, `amd_iommu=off`.
 2. **Run.** `bash deploy/balkon/setup-hands.sh --dry-run`, then `bash deploy/balkon/setup-hands.sh`. It downloads SC117's IQ3_S shards,
    re-encodes the BF16 hyper-connection weights and the LM head to Q8_0 with `tools/s1/gguf_hc_q8.py` (CPU, a few minutes),
-   checks the result's sha256, pulls `:v79k` and starts the compose. About 150 GB free disk is needed; `PRUNE=1` deletes the
+   checks the result's sha256, pulls `:v80k` and starts the compose. About 150 GB free disk is needed; `PRUNE=1` deletes the
    59 GB of sources after a verified re-encode.
 3. The hands compose runs five slots on one 917 504-cell pool and leaves the sparse MTP draft and the graph cache off. Top-k v3
    and GDN replay default off on gfx1103.
 
 ## 4. Upgrading
 
-**To v79.** Drain requests and stop the old server using its old Compose file.
+**To v80.** Drain requests and stop the old server using its old Compose file.
 Keep that checkout and the existing GGUFs, caches and manual saves. Use `SLOTS_DIR` as the
-parent of the [versioned directories](../../deploy/README.md#storage). The v79 directories
+parent of the [versioned directories](../../deploy/README.md#storage). The v80 directories
 start cold. Do not copy older slot files there or use `--cache-disk-adopt` across this upgrade.
-Pull the desired v79 image, start only one profile, then check `/health`, `/props` and a
+Pull the desired v80 image, start only one profile, then check `/health`, `/props` and a
 short chat. Confirm `/disk-cache` only on profiles using the disk cache.
 
 ### Historical procedures for older releases
@@ -139,13 +147,14 @@ If your compose has adopt lines for an older namespace, keep them.
 
 ## 5. Rollback
 
-**From v79.** Drain new traffic. For Flash-Next 1M export the [GTT counter](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
+**From v80.** Drain new traffic. For Flash-Next 1M export the [GTT counter](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
 in the calling shell even when running `docker compose down`. Setup only exports variables to
 its child processes. Stop the current container with its matching Compose file.
 Return to your previous checkout and pinned image with the original storage and template mounts.
-For example, the previous public checkout `cde83929f` pairs `:v78-qwen4` with the Qwen profiles
-and `:v77k` with the hands. The older Qwen3.8 and hands files publish on all interfaces, so
-secure the host before restarting them. Keep the v79 files separate. Muse has no v78 profile.
+The previous public tag [s1-public-b11470-195c74c](https://github.com/vahpetr/llama.cpp-s1-fork/tree/s1-public-b11470-195c74c)
+pairs the v79 profiles with [the pinned v79 runtime](RELEASE-NOTES.md#v79).
+Keep v80 files separate. The v79 native Qwen4 example parses special tokens in user input.
+Check the intended trust boundary before switching.
 
 ### Historical rollback to v77 or earlier
 
@@ -171,7 +180,7 @@ git show 381d4d730b9250624a7d6c0d1fa8ce18b6f615ab:deploy/balkon/docker-compose.h
 ## 6. Smoke checks
 
 With an active slot-save path, look for `slot_restore_if_empty.version == 1` in `/props`.
-See [v79 client behavior](RELEASE-NOTES.md#conditional-slot-restore) for the request
+See [the v79 and v80 client contract](RELEASE-NOTES.md#conditional-slot-restore) for the request
 and the required checks before using a saved state. Skip the disk-cache checks on Muse.
 
 After any start or switch (the setup scripts run the first four):

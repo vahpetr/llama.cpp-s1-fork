@@ -3,7 +3,7 @@
 name: llama-s1-brain-muse
 services:
   llama:
-    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v79}
+    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v80}
     container_name: llama-s1-brain-muse
     restart: unless-stopped
     stop_grace_period: 90s
@@ -24,7 +24,7 @@ services:
         read_only: true
         bind: { create_host_path: false }
       - type: bind
-        source: ${SLOTS_DIR:-./slots}/v79/muse-1m
+        source: ${SLOTS_DIR:-./slots}/v80/muse-1m
         target: /slots
         bind: { create_host_path: false }
     environment:
