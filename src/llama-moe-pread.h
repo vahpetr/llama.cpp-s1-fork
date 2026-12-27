@@ -158,6 +158,17 @@ public:
 
     bool extended() const noexcept { return v2 != nullptr; }
 
+    // Under the direct reader lock, after the worker published its return.
+    bool complete(size_t index, uint64_t count) const noexcept {
+        if (!v2 || !published || __atomic_load_n(&data->state, __ATOMIC_ACQUIRE) != 2 ||
+                __atomic_load_n(&data->worker[index].fault, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&data->worker[index].stamp, __ATOMIC_ACQUIRE) != 2*count) return false;
+        if (!count) return true;
+        const event & e = data->records[index][(count - 1) % capacity];
+        return __atomic_load_n(&e.stamp, __ATOMIC_ACQUIRE) == 2*count && !e.error && e.rc > 0 &&
+            uint32_t(e.rc) == (e.reserved ? e.reserved : e.count) && e.start_ns && e.end_ns >= e.start_ns;
+    }
+
     void fault(uint32_t index) noexcept {
         __atomic_store_n(&data->worker[index].fault, 1u, __ATOMIC_RELEASE);
     }

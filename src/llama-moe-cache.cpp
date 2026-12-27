@@ -3,6 +3,7 @@
 #include "llama-moe-lru.h"
 #include "llama-moe-direct.h"
 #include "llama-moe-pread.h"
+#include "llama-moe-drain.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -309,10 +310,24 @@ struct moe_cache_reader {
 
 #ifdef LLAMA_MOE_PREAD_SUPPORTED
     llama_moe_pread::observer observation;
+    std::unique_ptr<llama_moe_drain::gate> drain;
 #endif
 
+    void check_drain([[maybe_unused]] bool reject = false) {
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+        if (drain) {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (reject) drain->fail(llama_moe_drain::dispatch);
+            if (drain->held() && !cv_done.wait_for(lock, std::chrono::nanoseconds(llama_moe_drain::budget),
+                    [&] { return drain->error_code() || !drain->held(); })) drain->fail(llama_moe_drain::expired);
+            if (drain->error_code()) throw llama_moe_drain_error{drain->error_code()};
+        }
+#endif
+    }
+
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool fixed_banks,
-                     [[maybe_unused]] const char * observe_fd, [[maybe_unused]] bool observe_eof) {
+                     [[maybe_unused]] const char * observe_fd, [[maybe_unused]] bool observe_eof,
+                     [[maybe_unused]] const char * drain_fd) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
@@ -416,11 +431,22 @@ struct moe_cache_reader {
                     throw std::invalid_argument("MoE pread diagnostics require one Vulkan CPU stage");
                 }
                 observation.attach(observe_fd, observe_eof);
+                if (drain_fd) {
+                    drain = std::make_unique<llama_moe_drain::gate>(mutex, cv_work, cv_done, observation);
+                }
                 for (int32_t i = 0; i < n_threads; ++i) {
-                    workers.emplace_back([this, i] { worker<true>(i); });
+                    if (drain) workers.emplace_back([this, i] { worker<true, true>(i); });
+                    else       workers.emplace_back([this, i] { worker<true>(i); });
                 }
                 std::unique_lock<std::mutex> lock(mutex);
-                cv_done.wait(lock, [this] { return observation.ready(); });
+                if (drain) {
+                    if (!cv_done.wait_for(lock, std::chrono::seconds(5), [this] { return observation.ready(); })) {
+                        throw std::runtime_error("MoE drain worker registration timeout");
+                    }
+                    drain->start(drain_fd);
+                } else {
+                    cv_done.wait(lock, [this] { return observation.ready(); });
+                }
                 return;
             }
 #endif
@@ -451,6 +477,9 @@ struct moe_cache_reader {
         for (auto & t : workers) {
             t.join();
         }
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+        drain.reset(); // join broker before releasing the journal or staging buffers
+#endif
         // the backends may already be freed, the events belong to the devices
         for (auto & [backend, st] : stages) {
             for (slot & s : st.slots) {
@@ -480,8 +509,8 @@ struct moe_cache_reader {
     }
 
     // a short read continues at an aligned offset
-    template<bool observe>
-    bool read_piece(piece & p, [[maybe_unused]] uint32_t index) {
+    template<bool observe, bool controlled>
+    bool read_piece(piece & p, [[maybe_unused]] uint32_t index, [[maybe_unused]] std::unique_lock<std::mutex> & lock) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         if (!llama_moe_direct::piece((uintptr_t) p.buf, p.offs, p.size, p.n_need, p.align, p.skew, p.n)) return false;
 #ifndef _WIN32
@@ -522,8 +551,10 @@ struct moe_cache_reader {
                             !llama_moe_pread::describe_eof(p.fd, f->size, p.offs + done, p.size - done,
                                                           p.n_need - done, p.align, tail)) {
                         observation.fault(index);
+                        if constexpr (controlled) return false;
                     }
                 }
+                if constexpr (controlled) return drain->read(index, uint32_t(p.size), p.n_need, tail, lock, read);
                 n = observation.call(index, uint32_t(p.size - done), read, tail);
             } else
 #endif
@@ -558,7 +589,7 @@ struct moe_cache_reader {
 #endif
     }
 
-    template<bool observe>
+    template<bool observe, bool controlled = false>
     void worker(uint32_t index) {
         std::unique_lock<std::mutex> lock(mutex);
 #ifdef LLAMA_MOE_PREAD_SUPPORTED
@@ -568,20 +599,29 @@ struct moe_cache_reader {
         }
 #endif
         for (;;) {
-            cv_work.wait(lock, [this] { return stop || n_taken < n_ready; });
-            if (stop) {
-                return;
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+            if constexpr (controlled) {
+                cv_work.wait(lock, [this] { return stop || drain->error_code() || (!drain->held() && n_taken < n_ready); });
+                if (stop || drain->error_code() || !drain->take(index)) return;
+            } else
+#endif
+            {
+                cv_work.wait(lock, [this] { return stop || n_taken < n_ready; });
+                if (stop) return;
             }
             const size_t i = n_taken++;
             piece p = pieces[i];
-            lock.unlock();
+            if constexpr (!controlled) lock.unlock();
             uint32_t us = 0;
-            const auto read = [&] { return read_piece<observe>(p, index); };
+            const auto read = [&] { return read_piece<observe, controlled>(p, index, lock); };
             const bool res = p.sample < 0 ? read() : llama_moe_cost::timed(ggml_time_us, read, us);
-            lock.lock();
+            if constexpr (!controlled) lock.lock();
             if (p.sample >= 0) pieces[i].us = us;
             if (!res) pieces[i].read_errno = p.read_errno;
             state[i] = res ? 1 : 2;
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+            if constexpr (controlled) drain->finish(index, res);
+#endif
             cv_done.notify_all();
         }
     }
@@ -589,8 +629,19 @@ struct moe_cache_reader {
     // the ranges outside of the mappings with direct I/O are uploaded from their source
     bool upload(ggml_backend_t backend, const std::vector<range> & ranges, std::vector<llama_moe_cost::charge> * work = nullptr,
                 bool mapped = false) {
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+        if (drain) return upload<true>(backend, ranges, work, mapped);
+#endif
+        return upload<false>(backend, ranges, work, mapped);
+    }
+
+    template<bool controlled>
+    bool upload(ggml_backend_t backend, const std::vector<range> & ranges, std::vector<llama_moe_cost::charge> * work,
+                bool mapped) {
+        if constexpr (controlled) check_drain(mapped);
         const auto it = stages.find(backend);
         if (!ok || it == stages.end()) {
+            if constexpr (controlled) check_drain(true);
             for (const range & r : ranges) {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
             }
@@ -603,6 +654,7 @@ struct moe_cache_reader {
         for (const range & r : ranges) {
             const file * f = find(r.src, r.size);
             if (f == nullptr) {
+                if constexpr (controlled) check_drain(true);
                 mapped = false;
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 continue;
@@ -648,6 +700,15 @@ struct moe_cache_reader {
             const piece & p = pieces[i];
             if (p.buf != nullptr) {
                 std::unique_lock<std::mutex> lock(mutex);
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+                if constexpr (controlled) {
+                    if (!cv_done.wait_for(lock, std::chrono::seconds(5), [&] {
+                            return drain->error_code() || (state[i] && !drain->held());
+                        })) drain->fail(llama_moe_drain::stalled);
+                    if (state[i] != 1) drain->fail(llama_moe_drain::read_error);
+                    if (drain->error_code()) throw llama_moe_drain_error{drain->error_code()};
+                } else
+#endif
                 cv_done.wait(lock, [&] { return state[i] != 0; });
                 if (state[i] == 2 && ok) {
                     if (p.read_errno) {
@@ -675,6 +736,7 @@ struct moe_cache_reader {
                 bytes += p.n;
                 if (work && p.sample >= 0) (*work)[p.sample].add(p.n, p.us);
             } else {
+                if constexpr (controlled) check_drain(true);
                 ggml_backend_tensor_set_async(backend, p.dst, p.src, p.dst_offs, p.n);
             }
         }
@@ -1241,7 +1303,9 @@ struct llama_moe_cache::impl {
                 devices[id].host_bytes += bytes;
             }
         }
+        const char * drain_fd = getenv("LLAMA_MOE_CACHE_DRAIN_FD");
         if (groups.empty()) {
+            if (drain_fd && !no_alloc) throw std::invalid_argument("MoE drain requires cached groups");
             LLAMA_LOG_WARN("%s: no layer has all of its experts in CPU memory, MoE cache is disabled\n", __func__);
             return;
         }
@@ -1323,6 +1387,16 @@ struct llama_moe_cache::impl {
         if (observe_fd || observe_version) throw std::invalid_argument("MoE pread diagnostics not supported");
         const bool observe_eof = false;
 #endif
+        if (drain_fd) {
+            const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
+            const char * mode = getenv("LLAMA_MOE_CACHE_COST");
+            if (!observe_eof || devices.size() != 1 || cpu_share != 0.0f || n_zero || !mode || strcmp(mode, "off") ||
+                    getenv("LLAMA_MOE_CACHE_UMA_UPLOAD") || !llama_moe_direct::uma_profile(ggml_backend_reg_name(reg),
+                        fixed_banks, getenv("LLAMA_MOE_CACHE_DIRECT_HOST"), getenv("LLAMA_MOE_CACHE_DIRECT_IO"),
+                        getenv("LLAMA_MOE_CACHE_IN_GRAPH"), getenv("LLAMA_MOE_CACHE_WARMUP"))) {
+                throw std::invalid_argument("MoE drain requires v2 direct-only diagnostic profile");
+            }
+        }
         const bool synthetic = cost_trace && *cost_trace;
         if (synthetic && (strcmp(cost_trace, "synthetic") || !path || !*path || cost_policy == llama_moe_cost::mode::off)) {
             throw std::runtime_error("synthetic MoE trace requires cost mode and a new MCT1 path");
@@ -1587,7 +1661,7 @@ struct llama_moe_cache::impl {
                             cache_backends.push_back(d.backend);
                         }
                     }
-                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, fixed_banks, observe_fd, observe_eof);
+                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, fixed_banks, observe_fd, observe_eof, drain_fd);
                     if (reader->stages.empty()) {
                         reader.reset();
                     }
@@ -1597,6 +1671,21 @@ struct llama_moe_cache::impl {
 
         if (observe_fd && !no_alloc && !reader) {
             throw std::runtime_error("MoE pread diagnostics require a direct reader");
+        }
+        if (drain_fd && !no_alloc) {
+            for (const group & g : groups) {
+                if (!g.host || !g.n_slots || !reader->stages.count(devices[g.id].backend)) {
+                    throw std::invalid_argument("MoE drain requires host groups with fixed slots");
+                }
+                for (int32_t il : g.layers) {
+                    for (const auto * w : layers[il].experts) {
+                        if (pins.has(w) || !reader->find((const uint8_t *) w->data, ggml_nbytes(w))) {
+                            throw std::invalid_argument("MoE drain requires direct expert mappings");
+                        }
+                    }
+                }
+            }
+            reader->check_drain();
         }
         if (cost_policy != llama_moe_cost::mode::off && !no_alloc) {
             // Require explicit host lookups. A trace must not silently switch a
@@ -2660,6 +2749,7 @@ struct llama_moe_cache::impl {
         st.bytes  += bytes;
 
         // the next copy synchronizes the backend before it changes the slot map again
+        if (reader) reader->check_drain();
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
 
         return true;
@@ -3342,12 +3432,17 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
     return pimpl->copy(backend, src, dst, graph);
 }
 
+void llama_moe_cache::check_drain() const {
+    if (pimpl->reader) pimpl->reader->check_drain();
+}
+
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
 }
 
 bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
     if (!pimpl->reader || pimpl->pins.has(w)) {
+        if (pimpl->reader) pimpl->reader->check_drain(true);
         return false;
     }
     pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });

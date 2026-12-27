@@ -21,6 +21,7 @@ The source checks for 0565 through 0569 compare each import against the original
 | 0580 `[TAG_MOE_PREAD]` | DIAG | Optional [per-worker direct read observations](KNOBS.md#direct-read-observations) in a controller-owned Linux memfd. | Standalone CPU checks cover descriptor validation, eight concurrent writers, short reads, interrupted calls, errors and ring wrap. |
 | 0581 `[TAG_MOE_UMA_UPLOAD]` | LOSSY | [Write staged expert bytes to mapped banks](KNOBS.md#mapped-bank-uploads) on one Linux RADV device. | `test-moe-cost` covers profile, range and slot checks. [1214 with eight input tokens](DEEPSEEK41.md#mapped-uploads-on-1214) matched the control on all nine chosen and top IDs and their F32 log probabilities. |
 | 0582 `[TAG_MOE_PREAD_EOF]` | DIAG | [Record an aligned read crossing EOF](KNOBS.md#version-2-file-boundaries) before the call. Version 1 remains the default. | CPU checks cover both layouts, 384 and 416 bytes of padding beyond EOF, short returns and slot reuse. [Four reads on 1214](DEEPSEEK41.md#mapped-uploads-on-1214) ended exactly at EOF with 384 bytes of padding beyond it. |
+| 0584 `[TAG_MOE_DRAIN]` | DIAG | [Pause direct read issuance](DRAIN.md) during a bounded check by a trusted local controller. | Standalone CPU checks use the version 2 journal and an anonymous socket pair. |
 
 Both #34914 commits derive from [HamsterPark's change](https://github.com/ggml-org/llama.cpp/commit/70fc483d422355e875e0b4e44609d9768eb9c83d).
 The first commit keeps the original runtime for comparison. The second changes only `src/models/deepseek41.cpp`.

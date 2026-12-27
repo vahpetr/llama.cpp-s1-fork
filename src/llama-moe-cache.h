@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <exception>
 #include <map>
 #include <memory>
 #include <vector>
@@ -9,6 +10,14 @@
 struct llama_model;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
+
+// The copy callback's false return requests a normal copy. An aborted diagnostic
+// must instead unwind the current split, before compute. Handled by graph_compute.
+struct llama_moe_drain_error final : std::exception {
+    uint64_t code;
+    explicit llama_moe_drain_error(uint64_t reason) noexcept : code(reason) {}
+    const char * what() const noexcept override { return "MoE direct reader stopped"; }
+};
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -57,6 +66,8 @@ public:
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
     ~llama_moe_cache();
+
+    void check_drain() const;
 
     // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
     static bool required(const llama_model & model);

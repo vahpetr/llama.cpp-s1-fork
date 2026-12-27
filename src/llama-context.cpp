@@ -514,6 +514,10 @@ llama_context::llama_context(
         }
     }
 
+    if (getenv("LLAMA_MOE_CACHE_DRAIN_FD") && !model.no_alloc() &&
+            (hparams.vocab_only || !cparams.moe_cache_size || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT)) {
+        throw std::invalid_argument("MoE drain requires an inference context with an expert cache");
+    }
     if (!hparams.vocab_only) {
         // GPU backends
         for (const auto & dev : model.devices) {
@@ -3562,7 +3566,18 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    ggml_status status;
+    try {
+        if (moe_cache) moe_cache->check_drain();
+        status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+        if (moe_cache) moe_cache->check_drain();
+    } catch (const llama_moe_drain_error & e) {
+        // Complete already queued transfers. The reader retains the first error,
+        // so a partially updated LRU can never be reused by a subsequent graph.
+        ggml_backend_sched_synchronize(sched.get());
+        LLAMA_LOG_ERROR("%s: MoE drain stopped, code=%llu\n", __func__, (unsigned long long) e.code);
+        status = GGML_STATUS_FAILED;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
