@@ -31,10 +31,10 @@ struct fixture {
         return item;
     }
 
-    void reject() const {
+    void reject(bool extended = false) const {
         try {
             observer bad;
-            bad.attach(number.c_str());
+            bad.attach(number.c_str(), extended);
         } catch (const std::invalid_argument &) {
             return;
         }
@@ -63,6 +63,74 @@ static void descriptors() {
     check(pwrite(bad.fd, "X", 1, sizeof(layout) - 1) == 1);
     bad.reject();
     check(bad.get<uint32_t>(0) == 0);
+}
+
+// [TAG_MOE_PREAD_EOF] Anonymous inputs model the return sizes of two unaligned file ends.
+static void file_ends() {
+    check(!use_eof(nullptr, nullptr) && !use_eof("3", "1") && use_eof("3", "2"));
+    for (const char * version : {"", "0", "02", "3", "2x", "2"}) {
+        try {
+            use_eof(std::strcmp(version, "2") ? "3" : nullptr, version);
+            check(false);
+        } catch (const std::invalid_argument &) {}
+    }
+    fixture().reject(true);
+    fixture bad(sizeof(layout_v2));
+    bad.reject();
+    check(pwrite(bad.fd, "X", 1, sizeof(layout_v2)-1) == 1);
+    bad.reject(true);
+
+    fixture file(sizeof(layout_v2));
+    observer log;
+    log.attach(file.number.c_str(), true);
+    check(log.extended() && file.get<uint32_t>(4) == 2);
+    log.start(0);
+    uint32_t slot = 0;
+    char buf[1024];
+    for (uint32_t missing : {384, 416}) {
+        const uint32_t need = sizeof(buf) - missing;
+        const uint32_t size = 512 + need;
+        fixture input(size);
+        struct stat st;
+        check(!fstat(input.fd, &st));
+        eof_record tail{};
+        check(!describe_eof(input.fd, size+1, 512, 1024, need+1, 512, tail));
+        check(!describe_eof(input.fd, size, 512, 1024, need-1, 512, tail));
+        check(!describe_eof(input.fd, size, 513, 1024, need-1, 512, tail));
+        check(!describe_eof(-1, size, 512, 1024, need, 512, tail));
+        check(describe_eof(input.fd, size, 512, 1024, need, 512, tail));
+        const auto inspect = [&](bool eof) {
+            const auto e = file.get<event>(4096 + slot*sizeof(event));
+            const auto r = file.get<eof_record>(sizeof(layout) + slot*sizeof(eof_record));
+            check(e.count == sizeof(buf) && !e.error && e.reserved == (eof ? need : 0));
+            if (eof) {
+                check(r.dev == st.st_dev && r.ino == st.st_ino && r.size == size && r.offset == 512);
+                check(r.size - r.offset == e.reserved);
+            } else {
+                check(!r.dev && !r.ino && !r.size && !r.offset);
+            }
+            return e;
+        };
+        const auto read = [&] { return pread(input.fd, buf, sizeof(buf), 512); };
+        check(log.call(0, sizeof(buf), [&] {
+            check(inspect(true).stamp == 2*slot+1); // already published before the read
+            return read();
+        }, tail) == need);
+        event e = inspect(true);
+        check(e.stamp == 2*slot+2 && e.rc == int(need));
+        ++slot;
+        check(log.call(0, sizeof(buf), [&] { return int(need)-1; }, tail) == need-1);
+        check(inspect(true).rc < int(need));
+        ++slot;
+        check(log.call(0, sizeof(buf), read) == need);
+        check(inspect(false).rc < int(sizeof(buf))); // a short return cannot create an EOF record
+        ++slot;
+    }
+    for (; slot <= capacity; ++slot) {
+        check(log.call(0, 512, [] { return 512; }) == 512);
+    }
+    const auto reused = file.get<eof_record>(sizeof(layout));
+    check(!reused.dev && !reused.ino && !reused.size && !reused.offset && !file.get<event>(4096).reserved);
 }
 
 static void workers() {
@@ -136,6 +204,7 @@ static void workers() {
 
 int main() {
     descriptors();
+    file_ends();
     workers();
     std::puts("PASS test-moe-pread");
 }

@@ -14,6 +14,7 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 | 0578 | `GGML_VK_S1_FA_SCALAR` | unset | Only `1` selects scalar Flash Attention for [one masked D512 query on RADV](DEEPSEEK41.md#masked-vulkan-attention), device `1002:1586`, cooperative matrix version 1. Set it before startup. The Vulkan backend reads it once. |
 | 0580 | `LLAMA_MOE_CACHE_PREAD_FD` | unset | [Record direct reads](#direct-read-observations) in a private anonymous file supplied by the controller. Linux x86-64 only. |
 | 0581 | `LLAMA_MOE_CACHE_UMA_UPLOAD` | unset | Only `1` requests [mapped bank uploads](#mapped-bank-uploads) after CPU staging. |
+| 0582 | `LLAMA_MOE_CACHE_PREAD_VERSION` | unset | Requires `LLAMA_MOE_CACHE_PREAD_FD`. Unset or `1` keeps version 1. Only `2` enables [file boundary records](#version-2-file-boundaries). |
 
 The [1214 repeatability test](DEEPSEEK41.md#1214-repeatability-test) enabled 0577 and 0578 and kept `GGML_VK_DISABLE_COOPMAT` unset.
 The `f32acc` flag is part of the 0578 selection criteria. It does not imply F32 arithmetic throughout the shader.
@@ -79,10 +80,10 @@ Compare hit and miss counts, token IDs and logits on identical synthetic inputs 
 Use only for an isolated diagnostic with one Linux Vulkan reader, fixed banks, CPU staging (0577)
 and `LLAMA_MOE_CACHE_COST=off`. Unset both trace variables. The default worker makes no observation calls.
 The [producer](../../src/llama-moe-pread.h) records the calling thread, monotonic times, byte count, return
-value and error for each `pread`, including retries. It omits filenames, offsets, addresses, tokens and expert IDs.
+value and error for each `pread`, including retries. Version 1 omits filenames, offsets, addresses, tokens and expert IDs.
 Timing and read sizes can still reveal workload patterns. Keep the mapping private and discard it after analysis.
 
-The controller creates a fresh zeroed 1,314,816-byte `memfd` with sealing enabled. Reserve its storage,
+The controller creates a fresh zeroed `memfd` with sealing enabled (1,314,816 bytes for version 1). Reserve its storage,
 set mode 0600 and apply exactly `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`. Pass the open read/write
 descriptor to the child and set the variable to its decimal number (at least 3). The controller retains its
 own handle. Require one file per reader and check PID and TIDs in the producer's namespace.
@@ -100,6 +101,20 @@ Zero means empty or changing. Use acquire loads, verify the expected stamp befor
 and reject gaps, overwritten records, incomplete results and any worker fault. Capture records before wrap
 if a complete history is needed. A start alone cannot prove progress. The interval includes scheduling delays.
 This diagnostic does not change read retries, fallback, or any device or process watchdog.
+
+### Version 2 file boundaries
+
+Set `LLAMA_MOE_CACHE_PREAD_VERSION=2` only with a private 2,363,392-byte mapping and a matching reader.
+This option exposes the file identity, size and aligned offset for a read crossing EOF. No path is recorded.
+Keep the version 1 seals, header layout, lane and event positions. The version field is 2.
+Read the additional `<4Q` entry at `1314816 + 32*(4096*i + (n-1)%4096)` under the same event stamp.
+Check both records for changes and require a complete stamp, no fault and zero error.
+
+- Ordinary calls, including a request ending exactly at EOF, have zero in the last event field and four zeros in the additional entry. Require the full requested count.
+- For an aligned request extending past EOF, the last event field gives the required bytes for this call. The entry gives `st_dev`, `st_ino`, `st_size` and the aligned file offset. The producer checks the open direct descriptor, mapped range and exact end of the useful data before `pread`.
+- Match the three file fields to the trusted input and verify the offset against its tensor layout. Require `returned == required == size - offset`, with `0 < required < requested` and less than one alignment unit missing. Reject every other short read. Count actual returns and aligned requests separately.
+
+The standalone test uses anonymous inputs to check the event contract. It does not measure storage or Vulkan performance.
 
 Run the [standalone test](../../tests/test-moe-pread.cpp) from the source root with a Linux C++17 compiler.
 

@@ -312,7 +312,7 @@ struct moe_cache_reader {
 #endif
 
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool fixed_banks,
-                     [[maybe_unused]] const char * observe_fd) {
+                     [[maybe_unused]] const char * observe_fd, [[maybe_unused]] bool observe_eof) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
@@ -415,7 +415,7 @@ struct moe_cache_reader {
                 if (!host_ready || backends.size() != 1) {
                     throw std::invalid_argument("MoE pread diagnostics require one Vulkan CPU stage");
                 }
-                observation.attach(observe_fd);
+                observation.attach(observe_fd, observe_eof);
                 for (int32_t i = 0; i < n_threads; ++i) {
                     workers.emplace_back([this, i] { worker<true>(i); });
                 }
@@ -510,7 +510,21 @@ struct moe_cache_reader {
             ssize_t n;
 #ifdef LLAMA_MOE_PREAD_SUPPORTED
             if constexpr (observe) {
-                n = observation.call(index, uint32_t(p.size - done), read);
+                // [TAG_MOE_PREAD_EOF] Only the last aligned request can extend beyond the file.
+                llama_moe_pread::eof_record tail{};
+                if (observation.extended() && p.n_need < p.size) {
+                    const file * f = find(p.src, p.n);
+                    const int flags = fcntl(p.fd, F_GETFL);
+                    if (!f || f->fd != p.fd || f->f->file_id() != p.fd || !f->f->has_direct_io() ||
+                            flags < 0 || (flags & (O_ACCMODE | O_DIRECT)) != (O_RDONLY | O_DIRECT) ||
+                            f->align != p.align || uintptr_t(p.src) - uintptr_t(f->addr) != p.offs + p.skew ||
+                            p.n != p.n_need - p.skew ||
+                            !llama_moe_pread::describe_eof(p.fd, f->size, p.offs + done, p.size - done,
+                                                          p.n_need - done, p.align, tail)) {
+                        observation.fault(index);
+                    }
+                }
+                n = observation.call(index, uint32_t(p.size - done), read, tail);
             } else
 #endif
             {
@@ -1302,8 +1316,12 @@ struct llama_moe_cache::impl {
         if (observe_fd && (!fixed_banks || path || cost_trace || cost_policy != llama_moe_cost::mode::off)) {
             throw std::invalid_argument("MoE pread diagnostics require fixed banks, cost off and no traces");
         }
-#ifndef LLAMA_MOE_PREAD_SUPPORTED
-        if (observe_fd) throw std::invalid_argument("MoE pread diagnostics not supported");
+        const char * observe_version = getenv("LLAMA_MOE_CACHE_PREAD_VERSION");
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+        const bool observe_eof = llama_moe_pread::use_eof(observe_fd, observe_version);
+#else
+        if (observe_fd || observe_version) throw std::invalid_argument("MoE pread diagnostics not supported");
+        const bool observe_eof = false;
 #endif
         const bool synthetic = cost_trace && *cost_trace;
         if (synthetic && (strcmp(cost_trace, "synthetic") || !path || !*path || cost_policy == llama_moe_cost::mode::off)) {
@@ -1569,7 +1587,7 @@ struct llama_moe_cache::impl {
                             cache_backends.push_back(d.backend);
                         }
                     }
-                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, fixed_banks, observe_fd);
+                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, fixed_banks, observe_fd, observe_eof);
                     if (reader->stages.empty()) {
                         reader.reset();
                     }
