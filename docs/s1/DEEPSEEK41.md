@@ -2,7 +2,7 @@
 
 The experimental `s1-deepseek41` branch starts from [upstream a08d6ab72](https://github.com/ggml-org/llama.cpp/commit/a08d6ab729313aececdd998b2c803edce9600b87), which supplies the [DeepSeek V4.1 model](../../src/models/deepseek41.cpp).
 Use [`s1-public`](https://github.com/vahpetr/llama.cpp-s1-fork/tree/s1-public) for v80.
-This guide covers synthetic checks and the prerequisites for a separate full-model evaluation.
+This guide covers synthetic checks and a [short 1214 repeatability test](#1214-repeatability-test) on one Linux RADV system.
 
 ## Linux CPU checks
 
@@ -91,6 +91,8 @@ CMake fetches the pinned Shaderc sources and dependencies unless you supply a po
 
 ```bash
 cmake -S . -B build-vulkan -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON \
+    -DCMAKE_C_FLAGS_RELEASE='-O1 -DNDEBUG' -DCMAKE_CXX_FLAGS_RELEASE='-O1 -DNDEBUG' \
+    -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_BACKEND_DL=OFF -DBUILD_SHARED_LIBS=ON \
     -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF \
     -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
@@ -100,30 +102,40 @@ build-vulkan/bin/llama-server --list-devices
 
 ## Masked Vulkan attention
 
-On `1f207dd81`, a synthetic test on Radeon 8060S with RADV used one query and nine visible rows out of 256.
-Changing only masked V values from +0 to -0 changed 477 of 32768 outputs (maximum absolute difference `3.34353e-4`).
-The eight-query control, CPU and Vulkan with `GGML_VK_DISABLE_COOPMAT=1` remained invariant under the same change.
-These measurements predate 0578. The targeted path still needs device and model validation.
+On a Radeon 8060S with RADV and `KHR_coopmat`, changing masked values from +0 to −0 affected **477 of 32768** outputs
+for one query with nine visible KV rows out of 256. The maximum absolute difference was `3.34352e-4`.
+The default path reproduced the same result on `1f207dd81` and `beb887b03`, both with shared K/V and with only V changed.
+With the 0578 switch enabled, the count fell to **zero**. The one-query output matched the older
+`GGML_VK_DISABLE_COOPMAT=1` control bit for bit. The eight-query output stayed identical to the default.
 
-`GGML_VK_S1_FA_SCALAR=1` selects scalar Flash Attention on RADV device `1002:1586` with cooperative matrix version 1.
+`GGML_VK_S1_FA_SCALAR=1` selects scalar Flash Attention on RADV device `1002:1586` with cooperative matrix version 1
+support for attention and no version 2 support.
 It requires one query per stream, 64 query heads sharing one KV head, native F16 keys and values of width 512,
-F32 queries and accumulation, an F16 mask, and no KV row list or indexed bias.
+F32 queries, the `f32acc` pipeline flag, an F16 mask and no KV row list or indexed bias.
+The flag does not guarantee F32 accumulation throughout the operation. For these F16 inputs the
+[shader](../../ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl) uses `O_TYPE = FLOAT_TYPE` for the product of attention probabilities and V.
 KV lengths, stream count, sinks and shared K/V storage are unrestricted. A direct eight-query operation keeps its original path.
 A gathered batch can still match if it presents one query per stream. Other matrix operations keep their usual settings.
 
-Use the Vulkan build above and confirm the intended device is `Vulkan0`. The manual test needs no model.
+Use the Vulkan build above. Check that `Vulkan0` is the intended RADV device with FP16 and `KHR_coopmat`.
+The [manual test](../../tests/test-s1-fa-mask.cpp) needs no model. Run each comparison in a fresh process.
 
 ```bash
 cmake -S . -B build-vulkan -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TESTS=ON
 cmake --build build-vulkan -j1 --target test-s1-fa-mask
-unset GGML_VK_DISABLE_COOPMAT GGML_VK_S1_FA_SCALAR
+unset GGML_VK_DISABLE_F16 GGML_VK_DISABLE_COOPMAT GGML_VK_S1_FA_SCALAR
 build-vulkan/bin/test-s1-fa-mask CPU
-GGML_VK_S1_FA_SCALAR=1 build-vulkan/bin/test-s1-fa-mask Vulkan0
+GGML_VK_PIPELINE_STATS=flash_attn GGML_VK_S1_FA_SCALAR=1 build-vulkan/bin/test-s1-fa-mask Vulkan0
 ```
 
-For the default comparison run `build-vulkan/bin/test-s1-fa-mask Vulkan0` with both variables unset.
-Require `PASS` with `cases=4 checks=20` for the CPU and targeted runs. Each run checks one and eight queries with shared and separate K/V.
-All masked changes must preserve output bits. A visible change must affect the result in each case.
+Require `PASS` with `cases=4 checks=20` for the CPU and targeted runs. The test checks 16 changes to masked rows
+and four changes to a visible row. Only the visible changes should affect the output.
+
+Run `GGML_VK_PIPELINE_STATS=flash_attn build-vulkan/bin/test-s1-fa-mask Vulkan0` for the default comparison.
+On the affected configuration expect exit 1 and `changed=477` on both `queries=1` lines with `tail=8000`.
+The targeted run should show `changed=0`. Counts can depend on the driver and hardware.
+The numerical comparison above used a separate probe with the same inputs. The public test passed all 20 checks on CPU
+and on the targeted Radeon path. Pipeline statistics show compiled variants. A pass alone does not establish which kernel ran.
 
 ## Linux Vulkan direct reads
 
@@ -138,6 +150,9 @@ Successful generation alone can hide a fallback. Check `pread` errors for the re
 The CPU ring uses 32 slots of 2 MiB each plus alignment padding. Vulkan may copy each piece into another staging buffer and synchronize the upload.
 The eviction timer covers direct reads only. Measure total elapsed time separately before drawing any performance conclusion.
 
+On `1f207dd81`, a six-layer synthetic RADV replay with CPU staging read 41,793,024 bytes in each of `off` and `shadow`.
+Both runs produced identical routes, token IDs and logits. The real-model test below used only `off`.
+
 ## Before using real weights
 
 - Verify the GGUF revision, checksums of every shard and the `deepseek41` architecture. Check the Vulkan device and driver. Synthetic checks cannot establish full-model correctness, memory fit or device performance.
@@ -147,3 +162,56 @@ The eviction timer covers direct reads only. Measure total elapsed time separate
 - Compare `off` and `shadow` on identical inputs with fixed banks, `--moe-cache-cpu-share 0`, `LLAMA_MOE_CACHE_IN_GRAPH=0` and a single eligible direct reader. 0567 evaluates one eviction and 0569 extends the choice to eight misses on a single token. Only `active` changes the eviction choice.
 - `LLAMA_MOE_CACHE_DIRECT_IO=1` requests direct reads. The reader can fall back to mmap at startup or after a read failure. Check the final direct I/O total in MiB and reject comparisons with missing reads, a fallback or a `MoE cost policy disabled` warning in shadow mode.
 - Compare token IDs and logits against a trusted reference before increasing context or trying `active`. See the [patch list](PATCHES.md) and [settings](KNOBS.md) for scope and controls.
+
+## 1214 repeatability test
+
+This short test used `beb887b03`, one Radeon 8060S with RADV, and eight Q3_K_M shards of a 1214 Flash GGUF.
+The steps below reproduce the comparison method. The Q3_K_M label alone cannot identify the weights.
+An exact comparison requires the same verified public GGUF revision and shard checksums, build and driver.
+Timings depend on the machine and cache state.
+The 16 GiB setting limits the expert cache only. Check the [memory and trace precautions](#before-using-real-weights)
+before trying this configuration. Set `PRIVATE_DIR` to a fresh private directory for the Unix socket,
+`MODEL` to the verified first shard and `RADV_ICD` to the local driver manifest. Confirm the device index.
+The test used one server process and a clean environment with these settings.
+
+```bash
+(
+    set -eu
+    umask 077
+    unset LLAMA_MOE_CACHE_TRACE LLAMA_MOE_CACHE_COST_TRACE
+    unset GGML_VK_DISABLE_F16 GGML_VK_DISABLE_COOPMAT GGML_VK_PIPELINE_STATS
+    export VK_DRIVER_FILES="${RADV_ICD:?}"
+    export GGML_VK_VISIBLE_DEVICES=0 GGML_VK_S1_FA_SCALAR=1 LLAMA_DSV41_SPARSE=1 OMP_NUM_THREADS=4
+    export GGML_VK_SUBALLOCATION_BLOCK_SIZE=4293918720 LLAMA_MOE_CACHE_BANK_BYTES=4293918720
+    export LLAMA_MOE_CACHE_IN_GRAPH=0 LLAMA_MOE_CACHE_WARMUP=0 LLAMA_MOE_CACHE_COST=off
+    export LLAMA_MOE_CACHE_DIRECT_IO=1 LLAMA_MOE_CACHE_DIRECT_HOST=1
+    build-vulkan/bin/llama-server --model "${MODEL:?}" --host "${PRIVATE_DIR:?}/trial.sock" \
+        --parallel 1 --ctx-size 4096 --batch-size 32 --ubatch-size 32 --threads 4 --threads-batch 4 \
+        --threads-http 2 --temp 0 --seed 19 --no-warmup --no-context-shift --no-cache-prompt \
+        --cache-ram 0 --ctx-checkpoints 0 --no-slots --no-webui --offline --metrics --fit off \
+        --load-mode mmap --lazy-mode on --no-repack --device Vulkan0 --tensor-split 1 --gpu-layers all \
+        --cpu-moe --moe-cache-mib 16384 --moe-cache-cpu-share 0 --flash-attn on \
+        --log-verbosity 4 --log-colors off --no-log-timestamps --no-log-prefix
+)
+```
+
+Send two sequential [`/completion`](../../tools/server/README.md) requests with the same synthetic token IDs
+`prompt=[1,2,3,4,5,6,7,8]`.
+Use `temperature=0`, `seed=19`, `n_predict=9`, `ignore_eos=true`, `cache_prompt=false`, `stream=false`,
+`return_tokens=true`, `n_probs=1` and `post_sampling_probs=false`. Require zero cached prompt tokens and nine complete records.
+End the server cleanly and check the direct I/O counters. These measurements came from one pair.
+
+| Request | Server time to first token | Prompt tokens/s | Decode tokens/s | Wall time | Process reads |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| First | 3.522 s | 2.27 | 3.36 | 5.904 s | 22.78 GiB |
+| Repeat | 2.056 s | 3.89 | 5.14 | 3.617 s | 17.57 GiB |
+
+The server counted eight decode steps after selecting the first token. The expert cache remained warm between requests.
+Across the process lifetime there were 3,397 hits and 2,921 misses with 45,697.68 MiB of direct reads.
+These aggregate counters include startup. The pair cannot isolate a speed effect of either switch.
+
+All nine chosen IDs, top IDs and corresponding F32 log probabilities matched bit for bit between the two requests.
+An earlier default run on `1f207dd81` changed log probabilities at eight of nine positions on repeat.
+IDs also agreed across modes, but the new log probabilities differed from the first default and global-disable
+controls by up to 0.14649 and 0.35243 respectively. This checks repeatability on one input.
+Full-logit accuracy, quality, long contexts and individual kernel dispatches in the server remain unverified.

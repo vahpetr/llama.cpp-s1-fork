@@ -10,8 +10,12 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 | 0569 | `LLAMA_MOE_CACHE_COST` | `off` | Extends 0567 without a new switch. Larger miss sets and multi-token lookups retain ClassLRU. Synthetic `.cost` files now use `MCOST2`. |
 | #34914 | `--s1-skipped-rows` | off | Export a seven-layer fixture with `test-llama-archs -a deepseek41 -o <dir>`. Incompatible with `--s1-engram` and `--kv-shift`. The runtime fix has no switch. |
 | 0567 / 0569 | `test-moe-cost --synthetic-trace`, `--multi-trace` | off | [Check synthetic cache decisions](#synthetic-traces) with Python 3.10+ on Linux. |
-| 0577 | `LLAMA_MOE_CACHE_DIRECT_HOST` | unset | Only `1` selects an aligned CPU read buffer for an eligible Linux Vulkan direct reader with fixed banks. The option leaves direct I/O selection unchanged. See [validation and cost](DEEPSEEK41.md#linux-vulkan-direct-reads). |
-| 0578 | `GGML_VK_S1_FA_SCALAR` | unset | Only `1` requests scalar Flash Attention for [masked D512 on RADV](DEEPSEEK41.md#masked-vulkan-attention). Set it before starting the process. Vulkan reads it once on first use of Flash Attention. |
+| 0577 | `LLAMA_MOE_CACHE_DIRECT_HOST` | unset | Only `1` selects aligned CPU staging for Linux Vulkan fixed banks. Request direct reads separately with `LLAMA_MOE_CACHE_DIRECT_IO=1`. Check the [stage and final read total](DEEPSEEK41.md#linux-vulkan-direct-reads) to rule out fallback. |
+| 0578 | `GGML_VK_S1_FA_SCALAR` | unset | Only `1` selects scalar Flash Attention for [one masked D512 query on RADV](DEEPSEEK41.md#masked-vulkan-attention), device `1002:1586`, cooperative matrix version 1. Set it before startup. The Vulkan backend reads it once. |
+
+The [1214 repeatability test](DEEPSEEK41.md#1214-repeatability-test) enabled both switches and kept `GGML_VK_DISABLE_COOPMAT` unset.
+The `f32acc` flag is part of the 0578 selection criteria. It does not imply F32 arithmetic throughout the shader.
+Use a separate process for the global `GGML_VK_DISABLE_COOPMAT=1` control. Even a value of `0` sets that variable and disables the KHR cooperative matrix path.
 
 ## Skipped rows
 
