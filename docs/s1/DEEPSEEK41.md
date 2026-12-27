@@ -179,6 +179,7 @@ The test used one server process and a clean environment with these settings.
     set -eu
     umask 077
     unset LLAMA_MOE_CACHE_TRACE LLAMA_MOE_CACHE_COST_TRACE
+    unset LLAMA_MOE_CACHE_PREAD_FD LLAMA_MOE_CACHE_PREAD_VERSION LLAMA_MOE_CACHE_UMA_UPLOAD
     unset GGML_VK_DISABLE_F16 GGML_VK_DISABLE_COOPMAT GGML_VK_PIPELINE_STATS
     export VK_DRIVER_FILES="${RADV_ICD:?}"
     export GGML_VK_VISIBLE_DEVICES=0 GGML_VK_S1_FA_SCALAR=1 LLAMA_DSV41_SPARSE=1 OMP_NUM_THREADS=4
@@ -215,3 +216,34 @@ An earlier default run on `1f207dd81` changed log probabilities at eight of nine
 IDs also agreed across modes, but the new log probabilities differed from the first default and global-disable
 controls by up to 0.14649 and 0.35243 respectively. This checks repeatability on one input.
 Full-logit accuracy, quality, long contexts and individual kernel dispatches in the server remain unverified.
+
+## Mapped uploads on 1214
+
+On `2377da9bf` we repeated the [eight-token test](#1214-repeatability-test) on the same Radeon 8060S
+and verified Q3_K_M shards. Both processes used the 16 GiB expert cache, CPU staging,
+`GGML_VK_S1_FA_SCALAR=1` and `LLAMA_MOE_CACHE_COST=off`. Each process served the same request twice.
+A used the original upload path. C added only [`LLAMA_MOE_CACHE_UMA_UPLOAD=1`](KNOBS.md#mapped-bank-uploads).
+For this comparison a controller supplied a fresh private descriptor to each server and set
+`LLAMA_MOE_CACHE_PREAD_VERSION=2` in both. The standalone command above leaves these options unset.
+
+| Upload | Request | Server time to first token | Decode tokens/s | Wall time |
+| --- | --- | ---: | ---: | ---: |
+| A | First | 3.507 s | 3.37 | 5.887 s |
+| A | Repeat | 2.057 s | 5.13 | 3.619 s |
+| C | First | 3.552 s | 3.40 | 5.907 s |
+| C | Repeat | 2.069 s | 5.23 | 3.602 s |
+
+All four responses matched the `beb887b03` control bit for bit on the nine chosen IDs, top IDs and their
+F32 log probabilities. Both processes recorded 3,397 hits and 2,921 misses including startup.
+C wrote 47,917,486,080 useful bytes in 26,081 pieces directly to six mapped banks with Vulkan memory
+flags `0x7` and `rejected_batches=0`. Both processes still read into CPU memory first.
+
+Each process requested 47,921,806,848 aligned bytes and received 47,921,806,080.
+Once per request, a read asked for 875,008 bytes with 874,624 bytes left in the file.
+The [version 2 check](KNOBS.md#version-2-file-boundaries) matched the file and range to the verified
+shard layout and confirmed the exact remaining count. Only the final 384 bytes of alignment padding
+lay past EOF. Every short read requires a verified file boundary and the exact precomputed remaining count.
+
+The two requests together took 9.506 s with A and 9.509 s with C. C decoded faster but took longer
+to reach the first token. We tested one input in one order, A then C, with different GPU power management
+states. The comparison cannot establish a speed advantage or accuracy on other inputs. Mapped uploads stay opt-in.
