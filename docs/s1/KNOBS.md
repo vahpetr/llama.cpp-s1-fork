@@ -12,6 +12,7 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 | 0567 / 0569 | `test-moe-cost --synthetic-trace`, `--multi-trace` | off | [Check synthetic cache decisions](#synthetic-traces) with Python 3.10+ on Linux. |
 | 0577 | `LLAMA_MOE_CACHE_DIRECT_HOST` | unset | Only `1` selects aligned CPU staging for Linux Vulkan fixed banks. Request direct reads separately with `LLAMA_MOE_CACHE_DIRECT_IO=1`. Check the [stage and final read total](DEEPSEEK41.md#linux-vulkan-direct-reads) to rule out fallback. |
 | 0578 | `GGML_VK_S1_FA_SCALAR` | unset | Only `1` selects scalar Flash Attention for [one masked D512 query on RADV](DEEPSEEK41.md#masked-vulkan-attention), device `1002:1586`, cooperative matrix version 1. Set it before startup. The Vulkan backend reads it once. |
+| 0580 | `LLAMA_MOE_CACHE_PREAD_FD` | unset | [Record direct reads](#direct-read-observations) in a private anonymous file supplied by the controller. Linux x86-64 only. |
 
 The [1214 repeatability test](DEEPSEEK41.md#1214-repeatability-test) enabled both switches and kept `GGML_VK_DISABLE_COOPMAT` unset.
 The `f32acc` flag is part of the 0578 selection criteria. It does not imply F32 arithmetic throughout the shader.
@@ -58,3 +59,41 @@ python3 -IB -m unittest discover -s tests/s1 -p 'test_moe_*trace.py'
 
 For a synthetic 0567 pair with an MCOST1 sidecar, run `python3 -IB tests/s1/moe_cost_trace.py "$legacy_mct"`.
 If that trace has no eviction proposals, `python3 -IB tests/s1/moe_multi_trace.py --legacy-observe "$legacy_mct"` also evaluates 0569 on the recorded route.
+
+## Direct read observations
+
+Use only for an isolated diagnostic with one Linux Vulkan reader, fixed banks, CPU staging (0577)
+and `LLAMA_MOE_CACHE_COST=off`. Unset both trace variables. The default worker makes no observation calls.
+The [producer](../../src/llama-moe-pread.h) records the calling thread, monotonic times, byte count, return
+value and error for each `pread`, including retries. It omits filenames, offsets, addresses, tokens and expert IDs.
+Timing and read sizes can still reveal workload patterns. Keep the mapping private and discard it after analysis.
+
+The controller creates a fresh zeroed 1,314,816-byte `memfd` with sealing enabled. Reserve its storage,
+set mode 0600 and apply exactly `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL`. Pass the open read/write
+descriptor to the child and set the variable to its decimal number (at least 3). The controller retains its
+own handle. Require one file per reader and check PID and TIDs in the producer's namespace.
+
+Version 1 uses little-endian fields. Format strings below follow Python's `struct` notation.
+
+| Byte position | Format | Fields |
+| --- | --- | --- |
+| 0 | `<8I` | State (1 claimed, 2 ready, 3 joined), version 1, PID, 8 workers, 4096 records per worker, 40 bytes per record, registered workers, 4096 header bytes |
+| `64 + 64*i` | `<IIQ` | Worker TID, fault, latest stamp for worker `i` (0 through 7) |
+| `4096 + 40*(4096*i + (n-1)%4096)` | `<QQQIiII` | Stamp, start and end in `CLOCK_MONOTONIC` nanoseconds, requested bytes, signed return value, errno on failure or zero, reserved zero |
+
+Each worker numbers calls from 1. Stamp `2*n-1` publishes a start and `2*n` publishes its result.
+Zero means empty or changing. Use acquire loads, verify the expected stamp before and after copying,
+and reject gaps, overwritten records, incomplete results and any worker fault. Capture records before wrap
+if a complete history is needed. A start alone cannot prove progress. The interval includes scheduling delays.
+This diagnostic does not change read retries, fallback, or any device or process watchdog.
+
+Run the [standalone test](../../tests/test-moe-pread.cpp) from the source root with a Linux C++17 compiler.
+
+```sh
+(
+    set -eu
+    work=$(mktemp -d)
+    g++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -Isrc tests/test-moe-pread.cpp -o "$work/test-moe-pread"
+    "$work/test-moe-pread"
+)
+```

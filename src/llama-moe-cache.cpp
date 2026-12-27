@@ -2,6 +2,7 @@
 #include "llama-moe-banks.h"
 #include "llama-moe-lru.h"
 #include "llama-moe-direct.h"
+#include "llama-moe-pread.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -304,7 +305,12 @@ struct moe_cache_reader {
     size_t n_taken = 0;
     bool   stop    = false;
 
-    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool fixed_banks) {
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+    llama_moe_pread::observer observation;
+#endif
+
+    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool fixed_banks,
+                     [[maybe_unused]] const char * observe_fd) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
@@ -347,6 +353,7 @@ struct moe_cache_reader {
             return;
         }
         const char * host_stage = getenv("LLAMA_MOE_CACHE_DIRECT_HOST");
+        [[maybe_unused]] bool host_ready = false;
         for (ggml_backend_t backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
@@ -384,6 +391,7 @@ struct moe_cache_reader {
             st.buf = std::move(buf); // free the original base, account the entire allocation
             st.slots.reserve(n_slots);
             if (cpu_stage) {
+                host_ready = true;
                 LLAMA_LOG_INFO("%s: direct I/O stage ready: alignment=%zu bytes, cpu=%zu bytes (LLAMA_MOE_CACHE_DIRECT_HOST=1)\n", __func__, align_max, actual);
             } else {
                 LLAMA_LOG_INFO("%s: direct I/O stage ready: alignment=%zu bytes, pinned=%zu bytes\n", __func__, align_max, actual);
@@ -397,8 +405,25 @@ struct moe_cache_reader {
             return;
         }
         try {
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+            // [TAG_MOE_PREAD] Choose once, before the first upload. The ordinary workers
+            // have no observation branch, clock or publication in their pread loop.
+            if (observe_fd) {
+                static_assert(n_threads == llama_moe_pread::lanes);
+                if (!host_ready || backends.size() != 1) {
+                    throw std::invalid_argument("MoE pread diagnostics require one Vulkan CPU stage");
+                }
+                observation.attach(observe_fd);
+                for (int32_t i = 0; i < n_threads; ++i) {
+                    workers.emplace_back([this, i] { worker<true>(i); });
+                }
+                std::unique_lock<std::mutex> lock(mutex);
+                cv_done.wait(lock, [this] { return observation.ready(); });
+                return;
+            }
+#endif
             for (int32_t i = 0; i < n_threads; ++i) {
-                workers.emplace_back([this] { worker(); });
+                workers.emplace_back([this] { worker<false>(0); });
             }
         } catch (...) {
             shutdown();
@@ -453,7 +478,8 @@ struct moe_cache_reader {
     }
 
     // a short read continues at an aligned offset
-    static bool read_piece(piece & p) {
+    template<bool observe>
+    bool read_piece(piece & p, [[maybe_unused]] uint32_t index) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         if (!llama_moe_direct::piece((uintptr_t) p.buf, p.offs, p.size, p.n_need, p.align, p.skew, p.n)) return false;
 #ifndef _WIN32
@@ -478,7 +504,16 @@ struct moe_cache_reader {
                 return false;
             }
 #else
-            const ssize_t n = pread(p.fd, p.buf + done, p.size - done, (off_t) (p.offs + done));
+            const auto read = [&] { return pread(p.fd, p.buf + done, p.size - done, (off_t) (p.offs + done)); };
+            ssize_t n;
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+            if constexpr (observe) {
+                n = observation.call(index, uint32_t(p.size - done), read);
+            } else
+#endif
+            {
+                n = read();
+            }
             if (n < 0) {
                 const int error = errno;
                 if (error == EINTR) {
@@ -507,8 +542,15 @@ struct moe_cache_reader {
 #endif
     }
 
-    void worker() {
+    template<bool observe>
+    void worker(uint32_t index) {
         std::unique_lock<std::mutex> lock(mutex);
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+        if constexpr (observe) {
+            observation.start(index);
+            cv_done.notify_one();
+        }
+#endif
         for (;;) {
             cv_work.wait(lock, [this] { return stop || n_taken < n_ready; });
             if (stop) {
@@ -518,8 +560,8 @@ struct moe_cache_reader {
             piece p = pieces[i];
             lock.unlock();
             uint32_t us = 0;
-            const bool res = p.sample < 0 ? read_piece(p) :
-                llama_moe_cost::timed(ggml_time_us, [&] { return read_piece(p); }, us);
+            const auto read = [&] { return read_piece<observe>(p, index); };
+            const bool res = p.sample < 0 ? read() : llama_moe_cost::timed(ggml_time_us, read, us);
             lock.lock();
             if (p.sample >= 0) pieces[i].us = us;
             if (!res) pieces[i].read_errno = p.read_errno;
@@ -1239,6 +1281,13 @@ struct llama_moe_cache::impl {
         const auto cost_policy = llama_moe_cost::parse(getenv("LLAMA_MOE_CACHE_COST"));
         const char * cost_trace = getenv("LLAMA_MOE_CACHE_COST_TRACE");
         const char * path = getenv("LLAMA_MOE_CACHE_TRACE");
+        const char * observe_fd = getenv("LLAMA_MOE_CACHE_PREAD_FD");
+        if (observe_fd && (!fixed_banks || path || cost_trace || cost_policy != llama_moe_cost::mode::off)) {
+            throw std::invalid_argument("MoE pread diagnostics require fixed banks, cost off and no traces");
+        }
+#ifndef LLAMA_MOE_PREAD_SUPPORTED
+        if (observe_fd) throw std::invalid_argument("MoE pread diagnostics not supported");
+#endif
         const bool synthetic = cost_trace && *cost_trace;
         if (synthetic && (strcmp(cost_trace, "synthetic") || !path || !*path || cost_policy == llama_moe_cost::mode::off)) {
             throw std::runtime_error("synthetic MoE trace requires cost mode and a new MCT1 path");
@@ -1503,7 +1552,7 @@ struct llama_moe_cache::impl {
                             cache_backends.push_back(d.backend);
                         }
                     }
-                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, fixed_banks);
+                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, fixed_banks, observe_fd);
                     if (reader->stages.empty()) {
                         reader.reset();
                     }
@@ -1511,6 +1560,9 @@ struct llama_moe_cache::impl {
             }
         }
 
+        if (observe_fd && !no_alloc && !reader) {
+            throw std::runtime_error("MoE pread diagnostics require a direct reader");
+        }
         if (cost_policy != llama_moe_cost::mode::off && !no_alloc) {
             // Require explicit host lookups. A trace must not silently switch a
             // device lookup, a borrowed bank, or a CPU split to a different policy.
