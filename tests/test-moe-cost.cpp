@@ -59,6 +59,46 @@ static void test_direct() {
     check(!piece(block, 0, 2*chunk, chunk, block, 0, chunk));
 }
 
+static void test_uma() {
+    using namespace llama_moe_direct;
+#if defined(__linux__)
+    check(uma_profile("Vulkan", true, "1", "1", "0", "0"));
+#else
+    check(!uma_profile("Vulkan", true, "1", "1", "0", "0"));
+#endif
+    check(!uma_profile("CPU", true, "1", "1", "0", "0"));
+    check(!uma_profile("Vulkan", false, "1", "1", "0", "0"));
+    check(!uma_profile("Vulkan", true, nullptr, "1", "0", "0"));
+    check(!uma_profile("Vulkan", true, "1", "01", "0", "0"));
+    check(!uma_profile("Vulkan", true, "1", "1", "1", "0"));
+    check(!uma_profile("Vulkan", true, "1", "1", "0", nullptr));
+    check(bank_shape(chunk, 3, 3*chunk));
+    check(!bank_shape(0, 3, 0) && !bank_shape(1, -1, SIZE_MAX));
+    check(!bank_shape(SIZE_MAX, 2, SIZE_MAX - 1) && !bank_shape(chunk, 3, 3*chunk - 1));
+    check(bank_piece(3*chunk, chunk, chunk, chunk));
+    check(!bank_piece(3*chunk, chunk, chunk, chunk + 1));
+    check(!bank_piece(3*chunk, chunk, 2*chunk, 1));
+    check(!bank_piece(chunk, chunk, 0, 1) && !bank_piece(chunk, chunk + 1, 0, 1));
+    check(!bank_piece(3*chunk, chunk, SIZE_MAX, 2) && !bank_piece(3*chunk, chunk, 1, SIZE_MAX));
+
+    moe_cache_lru lru;
+    lru.init(2, 4, 2);
+    int32_t map[] = {1, 2, 0, 2};
+    lru.slot_map[1] = map;
+    lru.key_of = {6, 4};
+    using plan = std::vector<moe_cache_lru::fill>;
+    const plan valid = {{0, 1}, {2, 0}};
+    check(bank_plan(lru, 1, valid) && !bank_plan(lru, 0, valid));
+    check(!bank_plan(lru, 1, plan{{0, 1}, {0, 1}}));
+    check(!bank_plan(lru, 1, plan{{2, 0}, {0, 1}}));
+    check(!bank_plan(lru, 1, plan{{4, 0}}) && !bank_plan(lru, 1, plan{{1, 2}}));
+    map[2] = 1;
+    check(!bank_plan(lru, 1, plan{{0, 1}, {2, 1}}));
+    map[2] = 0;
+    lru.key_of[0] = 2;
+    check(!bank_plan(lru, 1, valid));
+}
+
 static void test_bounds() {
     check(parse(nullptr) == mode::off && parse("off") == mode::off);
     check(parse("active") == mode::active && parse("shadow") == mode::shadow);
@@ -163,6 +203,7 @@ struct fixture {
             return false;
         }
         check(cpu.empty());
+        check(llama_moe_direct::bank_plan(lru, 0, fills));
         if (mct) {
             emit(int32_t(0)); emit(n_used); emit(int32_t(ids.size()));
             for (auto id : ids) emit(id);
@@ -255,6 +296,7 @@ int main(int argc, char ** argv) {
     }
     if (argc != 1 && (argc != 3 || strcmp(argv[1], "--synthetic-trace") || !*argv[2])) return 2;
     test_direct();
+    test_uma();
     test_bounds();
     test_work(argc == 3 ? argv[2] : nullptr);
     test_multi(nullptr);

@@ -13,8 +13,9 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 | 0577 | `LLAMA_MOE_CACHE_DIRECT_HOST` | unset | Only `1` selects aligned CPU staging for Linux Vulkan fixed banks. Request direct reads separately with `LLAMA_MOE_CACHE_DIRECT_IO=1`. Check the [stage and final read total](DEEPSEEK41.md#linux-vulkan-direct-reads) to rule out fallback. |
 | 0578 | `GGML_VK_S1_FA_SCALAR` | unset | Only `1` selects scalar Flash Attention for [one masked D512 query on RADV](DEEPSEEK41.md#masked-vulkan-attention), device `1002:1586`, cooperative matrix version 1. Set it before startup. The Vulkan backend reads it once. |
 | 0580 | `LLAMA_MOE_CACHE_PREAD_FD` | unset | [Record direct reads](#direct-read-observations) in a private anonymous file supplied by the controller. Linux x86-64 only. |
+| 0581 | `LLAMA_MOE_CACHE_UMA_UPLOAD` | unset | Only `1` requests [mapped bank uploads](#mapped-bank-uploads) after CPU staging. |
 
-The [1214 repeatability test](DEEPSEEK41.md#1214-repeatability-test) enabled both switches and kept `GGML_VK_DISABLE_COOPMAT` unset.
+The [1214 repeatability test](DEEPSEEK41.md#1214-repeatability-test) enabled 0577 and 0578 and kept `GGML_VK_DISABLE_COOPMAT` unset.
 The `f32acc` flag is part of the 0578 selection criteria. It does not imply F32 arithmetic throughout the shader.
 Use a separate process for the global `GGML_VK_DISABLE_COOPMAT=1` control. Even a value of `0` sets that variable and disables the KHR cooperative matrix path.
 
@@ -59,6 +60,19 @@ python3 -IB -m unittest discover -s tests/s1 -p 'test_moe_*trace.py'
 
 For a synthetic 0567 pair with an MCOST1 sidecar, run `python3 -IB tests/s1/moe_cost_trace.py "$legacy_mct"`.
 If that trace has no eviction proposals, `python3 -IB tests/s1/moe_multi_trace.py --legacy-observe "$legacy_mct"` also evaluates 0569 on the recorded route.
+
+## Mapped bank uploads
+
+Use the [Linux Vulkan direct read](DEEPSEEK41.md#linux-vulkan-direct-reads) setup with a single RADV GPU (`1002:1586`), fixed banks and zero CPU share.
+Set `LLAMA_MOE_CACHE_DIRECT_IO=1`, `LLAMA_MOE_CACHE_DIRECT_HOST=1`, `LLAMA_MOE_CACHE_IN_GRAPH=0`, `LLAMA_MOE_CACHE_WARMUP=0` and `LLAMA_MOE_CACHE_COST=off`. Unset both trace variables.
+The eight workers still read into CPU memory. The scheduler waits for the previous GPU work and writes each completed piece into host-visible, coherent bank memory before submitting the next split.
+Only fixed bank fills in the host lookup use this path. Other uploads keep their original synchronization.
+
+Compare separate processes with the setting unset and set to `1`. Record each bank's Vulkan memory flags.
+Require `UMA upload enabled=1`, positive `pieces`, positive `bytes` equal to `direct_bytes`, `rejected_batches=0` and no read failure or mmap fallback.
+The counters report useful bytes. [0580](#direct-read-observations) measures aligned reads separately.
+A rejected batch counts one nonempty host fill that could not use this path for every piece. Unsupported configurations keep the original uploads.
+Compare hit and miss counts, token IDs and logits on identical synthetic inputs before timing real requests. The earlier 1214 timings do not cover 0581.
 
 ## Direct read observations
 

@@ -293,6 +293,8 @@ struct moe_cache_reader {
     std::unordered_map<ggml_backend_t, stage> stages;
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
     size_t bytes = 0;    // read with direct I/O
+    size_t mapped_pieces = 0;
+    size_t mapped_bytes  = 0;
 
     // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
     std::vector<std::thread> workers;
@@ -571,13 +573,14 @@ struct moe_cache_reader {
     }
 
     // the ranges outside of the mappings with direct I/O are uploaded from their source
-    void upload(ggml_backend_t backend, const std::vector<range> & ranges, std::vector<llama_moe_cost::charge> * work = nullptr) {
+    bool upload(ggml_backend_t backend, const std::vector<range> & ranges, std::vector<llama_moe_cost::charge> * work = nullptr,
+                bool mapped = false) {
         const auto it = stages.find(backend);
         if (!ok || it == stages.end()) {
             for (const range & r : ranges) {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
             }
-            return;
+            return false;
         }
         stage & st = it->second;
 
@@ -586,6 +589,7 @@ struct moe_cache_reader {
         for (const range & r : ranges) {
             const file * f = find(r.src, r.size);
             if (f == nullptr) {
+                mapped = false;
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 continue;
             }
@@ -640,12 +644,20 @@ struct moe_cache_reader {
                 }
             }
             if (p.buf != nullptr && state[i] == 1) {
-                ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
-                slot & s = st.slots[(st.next + i) % st.slots.size()];
-                if (s.event) {
-                    ggml_backend_event_record(s.event, backend);
+                if (mapped && ok) {
+                    // [TAG_MOE_UMA_UPLOAD] The caller owns the idle banks. Only this thread writes them.
+                    GGML_ASSERT(llama_moe_direct::bank_piece(ggml_nbytes(p.dst), p.dst->nb[2], p.dst_offs, p.n));
+                    ggml_backend_tensor_set(p.dst, p.buf + p.skew, p.dst_offs, p.n);
+                    mapped_bytes += p.n;
+                    ++mapped_pieces;
+                } else {
+                    ggml_backend_tensor_set_async(backend, p.dst, p.buf + p.skew, p.dst_offs, p.n);
+                    slot & s = st.slots[(st.next + i) % st.slots.size()];
+                    if (s.event) {
+                        ggml_backend_event_record(s.event, backend);
+                    }
+                    s.busy = true;
                 }
-                s.busy = true;
                 bytes += p.n;
                 if (work && p.sample >= 0) (*work)[p.sample].add(p.n, p.us);
             } else {
@@ -654,6 +666,7 @@ struct moe_cache_reader {
         }
 
         st.next = (st.next + n_disp) % st.slots.size();
+        return mapped && ok;
     }
 };
 
@@ -973,6 +986,10 @@ struct llama_moe_cache::impl {
     } hp;
 
     std::unique_ptr<moe_cache_reader> reader;
+    using bank_query = uint32_t (*)(ggml_backend_t, const ggml_tensor *);
+    bank_query uma_bank = nullptr;
+    bool uma_requested = false;
+    size_t uma_rejected = 0;
     std::vector<moe_cache_reader::range> uploads;
     moe_cache_pins pins;
     std::vector<uint8_t> staging; // see read_upload
@@ -1633,6 +1650,13 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
+        const char * uma = getenv("LLAMA_MOE_CACHE_UMA_UPLOAD");
+        uma_requested = !no_alloc && uma && !strcmp(uma, "1");
+        if (uma_requested && (!reader || devices.size() != 1 || n_zero || path || cost_trace ||
+                cost_policy != llama_moe_cost::mode::off || !init_uma(env_in_graph))) {
+            LLAMA_LOG_WARN("%s: UMA upload unavailable, keeping the original upload path\n", __func__);
+        }
+
         for (size_t id = 0; id < devices.size(); ++id) {
             const device & d = devices[id];
             if (d.host_bytes == 0) {
@@ -1649,6 +1673,52 @@ struct llama_moe_cache::impl {
             }
         }
 
+    }
+
+    // [TAG_MOE_UMA_UPLOAD] These banks belong to this context and never move or borrow storage.
+    bool init_uma(const char * graph) {
+        const auto backend = devices[0].backend;
+        const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (!llama_moe_direct::uma_profile(ggml_backend_reg_name(reg), fixed_banks, getenv("LLAMA_MOE_CACHE_DIRECT_HOST"),
+                getenv("LLAMA_MOE_CACHE_DIRECT_IO"), graph, getenv("LLAMA_MOE_CACHE_WARMUP")) ||
+            reader->stages.size() != 1 || !reader->stages.count(backend) ||
+            ggml_backend_buffer_get_type(reader->stages.at(backend).buf.get()) != ggml_backend_cpu_buffer_type()) {
+            return false;
+        }
+        auto query = (bank_query) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_s1_bank_flags");
+        if (!query) return false;
+        ggml_backend_synchronize(backend);
+        std::vector<const ggml_tensor *> checked;
+        for (const group & g : groups) {
+            if (!g.host || !g.n_slots || g.dev.ok || g.banks.empty()) return false;
+            for (const ggml_tensor * bank : g.banks) {
+                const uint32_t flags = query(backend, bank);
+                if (!flags || bank->ne[2] != g.n_slots + 1 ||
+                    !llama_moe_direct::bank_shape(bank->nb[2], bank->ne[2], ggml_nbytes(bank))) return false;
+                for (const auto * prev : checked) {
+                    if (bank->buffer != prev->buffer) continue;
+                    const auto a = uintptr_t(bank->data), b = uintptr_t(prev->data);
+                    if (a >= b ? a - b < ggml_nbytes(prev) : b - a < ggml_nbytes(bank)) return false;
+                }
+                LLAMA_LOG_INFO("%s: UMA bank %zu bytes=%zu flags=%u\n", __func__, checked.size(), ggml_nbytes(bank), flags);
+                checked.push_back(bank);
+            }
+            for (int32_t il : g.layers) {
+                const auto & experts = layers[il].experts;
+                if (experts.size() != g.banks.size()) return false;
+                for (size_t ip = 0; ip < experts.size(); ++ip) {
+                    const auto * w = experts[ip];
+                    if (pins.has(w) || !ggml_is_contiguous(w) || w->ne[2] != g.lru.n_expert || w->nb[2] != g.banks[ip]->nb[2] ||
+                        !llama_moe_direct::bank_shape(w->nb[2], w->ne[2], ggml_nbytes(w)) ||
+                        !reader->find((const uint8_t *) w->data, ggml_nbytes(w))) return false;
+                }
+            }
+        }
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (layers[il].phys_il >= 0 && layers[il].phys_il != (int32_t) il) return false;
+        }
+        uma_bank = query;
+        return true;
     }
 
     // the device that caches layer il
@@ -2511,6 +2581,9 @@ struct llama_moe_cache::impl {
         const bool sample = cost && (n_tokens == 1 || (cost_log.file && fills.size() <= llama_moe_cost::controller::limit));
         if (cost) cost_work.assign(sample ? fills.size() : 0, {});
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
+        if (uma_bank) {
+            GGML_ASSERT(uploads.empty() && llama_moe_direct::bank_plan(g.lru, pil, fills));
+        }
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
@@ -2545,10 +2618,17 @@ struct llama_moe_cache::impl {
             }
         }
 
+        bool mapped = false;
         if (!uploads.empty()) {
-            reader->upload(backend, uploads, sample ? &cost_work : nullptr);
+            // End prior GPU reads and any scale transfers before writing the banks. The next split starts after this callback.
+            if (uma_bank && reader->ok) {
+                ggml_backend_synchronize(backend);
+                mapped = std::all_of(g.banks.begin(), g.banks.end(), [&](const auto * bank) { return uma_bank(backend, bank); });
+            }
+            mapped = reader->upload(backend, uploads, sample ? &cost_work : nullptr, mapped);
             uploads.clear();
         }
+        if (uma_requested && !fills.empty() && !mapped) ++uma_rejected;
         if (cost && reader->ok) {
             cost_log.finish(*cost, g.lru, pil, l.ig, n_tokens, n_hit, fills, cost_work, ggml_time_us());
         } else if (cost_log.file) {
@@ -2972,6 +3052,11 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
+        if (uma_requested) {
+            LLAMA_LOG_INFO("llama_moe_cache: UMA upload enabled=%d pieces=%zu bytes=%zu direct_bytes=%zu rejected_batches=%zu\n",
+                int(uma_bank != nullptr), reader ? reader->mapped_pieces : 0, reader ? reader->mapped_bytes : 0,
+                reader ? reader->bytes : 0, uma_rejected);
+        }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }

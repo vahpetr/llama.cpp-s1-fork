@@ -21204,8 +21204,40 @@ static uint64_t ggml_backend_vk_device_get_tensor_limit(ggml_backend_dev_t dev) 
     return ggml_vk_get_device(ctx->device)->tensor_limit;
 }
 
+// [TAG_MOE_UMA_UPLOAD] Query the actual allocation after the caller fences its backend.
+static uint32_t ggml_backend_vk_s1_bank_flags(ggml_backend_t backend, const ggml_tensor * bank) {
+    if (!ggml_backend_is_vk(backend) || !backend->context || !bank || !bank->buffer || !bank->buffer->context ||
+        bank->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend) ||
+        bank->buffer->iface.set_tensor != ggml_backend_vk_buffer_set_tensor ||
+        bank->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || bank->view_src || bank->view_offs || !ggml_is_contiguous(bank)) {
+        return 0;
+    }
+    const auto * ctx = static_cast<const ggml_backend_vk_context *>(backend->context);
+    const auto & dev = ctx->device;
+    if (!dev->uma || dev->driver_id != vk::DriverId::eMesaRadv || dev->vendor_id != VK_VENDOR_ID_AMD ||
+        dev->properties.deviceID != 0x1586 || dev->device_lost.load() || !dev->support_async || dev->async_use_transfer_queue ||
+        ctx->keepalive_thread.joinable() || !ctx->compute_ctx.expired() || !ctx->transfer_ctx.expired() ||
+        ctx->submit_pending || ctx->almost_ready_fence_pending) {
+        return 0;
+    }
+    const auto & buf = static_cast<const ggml_backend_vk_buffer_context *>(bank->buffer->context)->dev_buffer;
+    const auto need = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    if (!buf || !buf->ptr || buf->device != dev || (buf->memory_property_flags & need) != need ||
+        buf->size < bank->buffer->size || uintptr_t(bank->data) < uintptr_t(vk_ptr_base)) {
+        return 0;
+    }
+    const size_t offset = uintptr_t(bank->data) - uintptr_t(vk_ptr_base);
+    if (offset >= bank->buffer->size || ggml_nbytes(bank) > bank->buffer->size - offset) {
+        return 0;
+    }
+    return static_cast<VkMemoryPropertyFlags>(buf->memory_property_flags);
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_vk_s1_bank_flags") == 0) {
+        return (void *) ggml_backend_vk_s1_bank_flags;
+    }
     if (strcmp(name, "ggml_backend_dev_get_tensor_limit") == 0) {
         return (void *) ggml_backend_vk_device_get_tensor_limit;
     }

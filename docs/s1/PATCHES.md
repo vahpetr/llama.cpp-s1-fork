@@ -19,6 +19,7 @@ The source checks for 0565 through 0569 compare each import against the original
 | 0578 `[TAG_VK_S1_FA_SCALAR]` | LOSSY | [Select scalar Vulkan attention](DEEPSEEK41.md#masked-vulkan-attention) for one masked D512 shape on RADV. | On Radeon 8060S, the masked-zero regression dropped from 477 changed outputs to zero. Eight-query output stayed identical. |
 | 0579 `[TAG_DSV41_VALIDATION]` | DIAG | Document the [1214 repeatability test](DEEPSEEK41.md#1214-repeatability-test). | Nine chosen and top IDs and their F32 log probabilities repeated exactly. Log probabilities differ across modes. |
 | 0580 `[TAG_MOE_PREAD]` | DIAG | Optional [per-worker direct read observations](KNOBS.md#direct-read-observations) in a controller-owned Linux memfd. | Standalone CPU checks cover descriptor validation, eight concurrent writers, short reads, interrupted calls, errors and ring wrap. |
+| 0581 `[TAG_MOE_UMA_UPLOAD]` | LOSSY | [Write staged expert bytes to mapped banks](KNOBS.md#mapped-bank-uploads) on one Linux RADV device. | `test-moe-cost` covers profile, range and slot checks. Device and model validation pending. |
 
 Both #34914 commits derive from [HamsterPark's change](https://github.com/ggml-org/llama.cpp/commit/70fc483d422355e875e0b4e44609d9768eb9c83d).
 The first commit keeps the original runtime for comparison. The second changes only `src/models/deepseek41.cpp`.
