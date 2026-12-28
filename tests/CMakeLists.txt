@@ -393,6 +393,7 @@ llama_build(test-vk-fa-mask.cpp LINK ggml)
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-moe-banks.cpp LINK ggml)
+llama_build_and_test(test-moe-shadow.cpp LINK ggml)
 llama_build_and_test(test-moe-cost.cpp LINK ggml)
 
 # [TAG_VK_S1_FA_SCALAR] Manual, with an explicit backend.

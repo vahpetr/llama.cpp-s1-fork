@@ -1,6 +1,7 @@
 #include "llama-moe-cache.h"
 #include "llama-moe-banks.h"
 #include "llama-moe-lru.h"
+#include "llama-moe-shadow.h"
 #include "llama-moe-direct.h"
 #include "llama-moe-pread.h"
 #include "llama-moe-drain.h"
@@ -1002,6 +1003,7 @@ struct llama_moe_cache::impl {
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
+    std::unique_ptr<moe_bank_shadow> shadow_banks;
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1118,7 +1120,7 @@ struct llama_moe_cache::impl {
 
     // Place whole physical layers, before allocating banks or recording the
     // group map. The original host-byte split applies to the layout as a whole.
-    void place_banks(const llama_model & model, size_t size, double split_sum, uint64_t requested) {
+    void place_banks(const llama_model & model, size_t size, double split_sum, uint64_t requested, bool shadow) {
         std::vector<group> placed;
         std::vector<std::unordered_set<const ggml_tensor *>> owners(devices.size());
         uint64_t keys = 0;
@@ -1156,6 +1158,9 @@ struct llama_moe_cache::impl {
             }
 
             const auto parts = llama_moe_banks::plan(layout);
+            if (shadow) {
+                shadow_banks = std::make_unique<moe_bank_shadow>(layout, parts);
+            }
             available -= g.n_scalar*alignment;
             for (const auto & part : parts) {
                 keys += layers.size()*n_expert;
@@ -1368,8 +1373,15 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         const uint64_t bank_limit = llama_moe_banks::parse_limit(getenv("LLAMA_MOE_CACHE_BANK_BYTES"));
+        const char * shadow = getenv("LLAMA_MOE_CACHE_SHADOW_BANKS");
+        if (shadow && (strcmp(shadow, "1") || !drain_fd || !bank_limit ||
+                model.arch != LLM_ARCH_DEEPSEEK41 || devices.size() != 1 || groups.size() != 1 ||
+                groups[0].layers.size() != layers.size() || getenv("LLAMA_MOE_CACHE_TRACE") ||
+                getenv("LLAMA_MOE_CACHE_COST_TRACE"))) {
+            throw std::invalid_argument("invalid MoE bank shadow profile");
+        }
         if (bank_limit) {
-            place_banks(model, size, split_sum, bank_limit);
+            place_banks(model, size, split_sum, bank_limit, shadow && !no_alloc);
             fixed_banks = true;
         }
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
@@ -2755,6 +2767,9 @@ struct llama_moe_cache::impl {
         // the next copy synchronizes the backend before it changes the slot map again
         if (reader) reader->check_drain();
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+        if (shadow_banks) {
+            shadow_banks->record(pil, l.ig, n_tokens, ids, n_hit, fills, bytes);
+        }
 
         return true;
     }
@@ -3164,6 +3179,18 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
+#ifdef LLAMA_MOE_PREAD_SUPPORTED
+        if (shadow_banks) {
+            bool ready = false;
+            if (reader && reader->ok && reader->drain) {
+                std::lock_guard<std::mutex> lock(reader->mutex);
+                ready = !reader->drain->error_code() && !reader->drain->held();
+            }
+            const auto report = shadow_banks->report(ready && !stats_copy.hits, reader ? reader->bytes : 0,
+                    stats_small.hits + stats_large.hits, stats_small.misses + stats_large.misses);
+            LLAMA_LOG_INFO("llama_moe_cache: shadow_banks %s\n", report.c_str());
+        }
+#endif
         if (uma_requested) {
             LLAMA_LOG_INFO("llama_moe_cache: UMA upload enabled=%d pieces=%zu bytes=%zu direct_bytes=%zu rejected_batches=%zu\n",
                 int(uma_bank != nullptr), reader ? reader->mapped_pieces : 0, reader ? reader->mapped_bytes : 0,

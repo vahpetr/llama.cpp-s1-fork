@@ -17,6 +17,7 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 | 0582 | `LLAMA_MOE_CACHE_PREAD_VERSION` | unset | Requires `LLAMA_MOE_CACHE_PREAD_FD`. Unset or `1` keeps version 1. Only `2` enables [file boundary records](#version-2-file-boundaries). |
 | 0584 | `LLAMA_MOE_CACHE_DRAIN_FD` | unset | An inherited [private control socket](DRAIN.md) can pause new direct expert reads. Requires version 2 and a controller that verifies two clean scans. |
 | 0585 | `LLAMA_DSV41_KV_CPU` | unset | [CPU experiment](KV_CPU.md) with `packed` storage or the `qdq` control. Fixed context 256, one sequence, no saved states. |
+| Experimental | `LLAMA_MOE_CACHE_SHADOW_BANKS` | unset | Only `1` adds [four bank simulations](BANK_SHADOW.md) to the controlled host lookup. Requires the 0584 profile. |
 
 The [1214 repeatability test](DEEPSEEK41.md#1214-repeatability-test) enabled 0577 and 0578 and kept `GGML_VK_DISABLE_COOPMAT` unset.
 The `f32acc` flag is part of the 0578 selection criteria. It does not imply F32 arithmetic throughout the shader.
