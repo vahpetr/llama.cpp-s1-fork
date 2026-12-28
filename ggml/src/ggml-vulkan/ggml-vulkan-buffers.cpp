@@ -98,17 +98,22 @@ static uint32_t select_type(size_t size, const vk::PhysicalDeviceMemoryPropertie
         props.memoryHeapCount > VK_MAX_MEMORY_HEAPS) {
         deny("requirements");
     }
-    // The usual UMA preferences are 7, 1, 6. Only the last can be nonlocal.
-    // Preserve driver order for large buffers. Require caching through 2 GiB.
+    // [TAG_VK_S1_GTT_SPLIT] The cache banks together exceed the nonlocal
+    // heap. Keep the usual mapped UMA type for every large allocation,
+    // including model chunks. Smaller buffers still require cached GTT.
+    const bool large = size > cutoff;
     for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
         const auto & type = props.memoryTypes[i];
         const uint32_t flags = static_cast<VkMemoryPropertyFlags>(type.propertyFlags);
         if (!(req.memoryTypeBits & (1u << i)) || type.heapIndex >= props.memoryHeapCount ||
-            !(flags == 14 || (size > cutoff && flags == 6))) {
+            flags != (large ? 7u : 14u)) {
             continue;
         }
         const auto & heap = props.memoryHeaps[type.heapIndex];
-        if (!(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) && heap.size >= req.size) {
+        const bool eligible = large
+            ? type.heapIndex == 1 && heap.flags == vk::MemoryHeapFlagBits::eDeviceLocal
+            : !(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal);
+        if (eligible && heap.size >= req.size) {
             return i;
         }
     }
