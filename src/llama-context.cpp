@@ -514,6 +514,25 @@ llama_context::llama_context(
         }
     }
 
+    std::shared_ptr<llama_dsv41_cpu> dsv41_cpu;
+    if (const char * name = getenv("LLAMA_DSV41_KV_CPU")) {
+        const bool packed = strcmp(name, "packed") == 0;
+        if ((!packed && strcmp(name, "qdq") != 0) || model.arch != LLM_ARCH_DEEPSEEK41 ||
+                model.n_gpu_layers() || model.n_devices() || model.no_alloc() || hparams.vocab_only ||
+                params.type_k != GGML_TYPE_F16 || params.type_v != GGML_TYPE_F16 ||
+                params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED || params.n_rs_seq ||
+                cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.ctx_other ||
+                cparams.offload_kqv || cparams.op_offload || cparams.moe_cache_size ||
+                !cparams.kv_offload_dir.empty() || !cparams.causal_attn || cparams.n_seq_max != 1 ||
+                params.n_ctx != 256 || cparams.n_ctx_seq != 256 || cparams.n_ubatch > 64 ||
+                !hparams.indexer_n_head || hparams.indexer_head_size != 128 ||
+                (hparams.n_embd_head_k() != 64 && hparams.n_embd_head_k() != 512)) {
+            throw std::invalid_argument("unsupported DSV41 CPU KV experiment");
+        }
+        dsv41_cpu = std::make_shared<llama_dsv41_cpu>();
+        dsv41_cpu->width = (int) hparams.n_embd_head_k();
+        dsv41_cpu->packed = packed;
+    }
     if (getenv("LLAMA_MOE_CACHE_DRAIN_FD") && !model.no_alloc() &&
             (hparams.vocab_only || !cparams.moe_cache_size || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT)) {
         throw std::invalid_argument("MoE drain requires an inference context with an expert cache");
@@ -598,7 +617,12 @@ llama_context::llama_context(
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
+            /*.dsv41_cpu =*/ dsv41_cpu,
         };
+        if (dsv41_cpu && (backends.size() != 1 || ggml_backend_dev_type(
+                ggml_backend_get_device(backends.front().get())) != GGML_BACKEND_DEVICE_TYPE_CPU)) {
+            throw std::invalid_argument("DSV41 CPU KV requires a CPU-only scheduler");
+        }
 
         memory.reset(model.create_memory(params_mem, cparams));
 
@@ -3569,7 +3593,17 @@ ggml_status llama_context::graph_compute(
     ggml_status status;
     try {
         if (moe_cache) moe_cache->check_drain();
+        if (params_mem.dsv41_cpu && params_mem.dsv41_cpu->failed) {
+            return GGML_STATUS_FAILED;
+        }
         status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+        if (params_mem.dsv41_cpu) {
+            ggml_backend_sched_synchronize(sched.get());
+            if (status != GGML_STATUS_SUCCESS || params_mem.dsv41_cpu->failed) {
+                params_mem.dsv41_cpu->failed = true;
+                return GGML_STATUS_FAILED;
+            }
+        }
         if (moe_cache) moe_cache->check_drain();
     } catch (const llama_moe_drain_error & e) {
         // Complete already queued transfers. The reader retains the first error,
@@ -4319,6 +4353,9 @@ private:
 };
 
 size_t llama_context::state_get_size() {
+    if (params_mem.dsv41_cpu) {
+        return 0;
+    }
     llama_io_write_dummy io(false);
     try {
         return state_write_data(io);
@@ -4329,6 +4366,9 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
+    if (params_mem.dsv41_cpu) {
+        return 0;
+    }
     llama_io_write_host io(dst, size);
     try {
         return state_write_data(io);
@@ -4339,6 +4379,9 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 }
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
+    if (params_mem.dsv41_cpu) {
+        return 0;
+    }
     llama_io_read_host io(src, size);
     try {
         return state_read_data(io);
@@ -4352,6 +4395,9 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (params_mem.dsv41_cpu) {
+        return 0;
+    }
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
     try {
         io.write(&io_magic, sizeof(io_magic));
@@ -4365,6 +4411,9 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    if (params_mem.dsv41_cpu) {
+        return 0;
+    }
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
@@ -4384,6 +4433,9 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+    if (params_mem.dsv41_cpu) {
+        return 0;
+    }
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
 
     try {
@@ -4424,6 +4476,9 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    if (params_mem.dsv41_cpu) {
+        return false;
+    }
     llama_file file(filepath, "rb");
 
     // sanity checks
@@ -4467,6 +4522,9 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    if (params_mem.dsv41_cpu) {
+        return false;
+    }
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_SESSION_MAGIC);
@@ -4484,6 +4542,9 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
 }
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    if (params_mem.dsv41_cpu) {
+        return 0;
+    }
     llama_file file(filepath, "rb");
 
     // version checks
@@ -4538,6 +4599,9 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    if (params_mem.dsv41_cpu) {
+        return 0;
+    }
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_STATE_SEQ_MAGIC);

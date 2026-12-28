@@ -15,6 +15,13 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
+// Shared by the CPU graph callbacks and the checked context. One task per codec node.
+struct llama_dsv41_cpu {
+    int width;
+    bool packed;
+    bool failed = false;
+};
+
 struct llama_memory_params {
     // kv cache
     ggml_type type_k;
@@ -29,6 +36,7 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+    std::shared_ptr<llama_dsv41_cpu> dsv41_cpu = nullptr;
 };
 
 // the tensor contexts and backend buffers of a memory instance

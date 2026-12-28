@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 
 #include "llama-kv-cache-dsv4.h"
+#include "llama-dsv41-cpu.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -18,6 +19,108 @@ static constexpr int64_t DSV41_ENGRAM_DEAD = -1;
 static bool dsv41_env_on(const char * name) {
     const char * v = getenv(name);
     return !v || atoi(v) != 0;
+}
+
+// CPU-only experiment. Serialize writes to one sequence. Never throw across a GGML worker.
+static bool dsv41_cpu_storage(const ggml_tensor * t, const llama_dsv41_cpu & cpu) {
+    return t->type == (cpu.packed ? GGML_TYPE_I8 : GGML_TYPE_F32) &&
+           t->ne[0] == (cpu.packed ? (int) dsv41_cpu::bytes(cpu.width) : cpu.width + 128) &&
+           t->ne[1] == 1 && t->ne[2] == 256 && t->ne[3] == 1 && ggml_is_contiguous(t);
+}
+
+static void dsv41_cpu_write(ggml_tensor * dst, int ith, int, void * context) {
+    if (ith != 0) {
+        return;
+    }
+    auto & cpu = *static_cast<llama_dsv41_cpu *>(context);
+    const auto * src = dst->src[1];
+    const auto * idx = dst->src[2];
+    if (cpu.failed || !dsv41_cpu_storage(dst, cpu) || src->type != GGML_TYPE_F32 ||
+            src->ne[0] != cpu.width + 128 || src->ne[1] != 1 || src->ne[3] != 1 ||
+            idx->type != GGML_TYPE_I64 || ggml_nelements(idx) != src->ne[2] ||
+            !ggml_is_contiguous(idx) || !ggml_is_contiguous(src)) {
+        cpu.failed = true;
+        return;
+    }
+    for (int64_t j = 0; j < src->ne[2]; ++j) {
+        const int64_t i = static_cast<const int64_t *>(idx->data)[j];
+        uint8_t tmp[356];
+        if (i < 0 || i >= dst->ne[2] || !dsv41_cpu::encode(static_cast<const float *>(src->data) +
+                j*src->ne[0], cpu.width, tmp)) {
+            cpu.failed = true;
+            return;
+        }
+
+        auto * row = static_cast<uint8_t *>(dst->data) + i*dst->nb[2];
+        if (cpu.packed) {
+            std::memcpy(row, tmp, dst->nb[2]);
+        } else if (!dsv41_cpu::decode(tmp, cpu.width, reinterpret_cast<float *>(row))) {
+            cpu.failed = true;
+            return;
+        }
+    }
+}
+
+static void dsv41_cpu_read(ggml_tensor * dst, int ith, int, void * context) {
+    if (ith != 0) {
+        return;
+    }
+    auto & cpu = *static_cast<llama_dsv41_cpu *>(context);
+    const auto * src = dst->src[0];
+    const auto * mask = dst->src[1];
+    std::memset(dst->data, 0, ggml_nbytes(dst));
+    if (cpu.failed || !dsv41_cpu_storage(src, cpu) || mask->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(mask) || mask->ne[0] != dst->ne[2] || dst->ne[2] > src->ne[2] ||
+            mask->ne[2] != 1 || mask->ne[3] != 1 || dst->ne[0] != cpu.width + 128) {
+        cpu.failed = true;
+        return;
+    }
+
+    // Zero-initialized padding is not an encoded zero. The dummy write stays masked.
+    const auto * m = static_cast<const float *>(mask->data);
+    for (int64_t i = 0; i < dst->ne[2]; ++i) {
+        bool visible = false;
+        for (int64_t j = 0; j < mask->ne[1]; ++j) {
+            const float entry = m[j*mask->ne[0] + i];
+            if (entry != 0.0f && entry != -INFINITY) {
+                cpu.failed = true;
+                return;
+            }
+            visible |= entry == 0.0f;
+        }
+        if (!visible) {
+            continue;
+        }
+        const auto * in = static_cast<const uint8_t *>(src->data) + i*src->nb[2];
+        auto * out = static_cast<float *>(dst->data) + i*dst->ne[0];
+        if (!cpu.packed) {
+            std::memcpy(out, in, src->nb[2]);
+        } else if (!dsv41_cpu::decode(in, cpu.width, out)) {
+            cpu.failed = true;
+            return;
+        }
+    }
+}
+
+static void dsv41_cpu_query(ggml_tensor * dst, int ith, int, void * context) {
+    if (ith != 0) {
+        return;
+    }
+    auto & cpu = *static_cast<llama_dsv41_cpu *>(context);
+    const auto * src = dst->src[0];
+    std::memset(dst->data, 0, ggml_nbytes(dst));
+    if (cpu.failed || src->type != GGML_TYPE_F32 || src->ne[0] != 128 || !ggml_is_contiguous(src)) {
+        cpu.failed = true;
+        return;
+    }
+    for (int64_t i = 0; i < ggml_nelements(src); i += 128) {
+        uint8_t tmp[68];
+        if (!dsv41_cpu::encode(static_cast<const float *>(src->data) + i, 0, tmp) ||
+                !dsv41_cpu::decode(tmp, 0, static_cast<float *>(dst->data) + i)) {
+            cpu.failed = true;
+            return;
+        }
+    }
 }
 
 void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
@@ -625,6 +728,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     const auto * comp_ctx   = ratio == 2 ? inp_dsv4->mctx->get_csa()       : inp_dsv4->mctx->get_hca();
     const auto * comp_state = ratio == 2 ? inp_dsv4->mctx->get_csa_state() : inp_dsv4->mctx->get_hca_state();
 
+    auto * cpu = inp_dsv4->mctx->cpu_kv();
     const int32_t rd = inp_dsv4->mctx->get_comp_read_layer(il);
 
     if (ratio != 0) {
@@ -665,7 +769,14 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 comp = rope(comp, ci.state_write_pos, n_embd_head_nope);
 
                 ggml_tensor * row = ggml_concat(ctx0, comp, ik, 0);
-                ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, row, ci.state_write_idxs, il));
+                if (cpu) {
+                    ggml_tensor * args[] = { row, ci.state_write_idxs };
+                    auto * update = ggml_custom_inplace(ctx0, comp_ctx->get_k(ctx0, il), args, 2, dsv41_cpu_write, 1, cpu);
+                    cb(update, "kv_cpu_write", il);
+                    ggml_build_forward_expand(gf, update);
+                } else {
+                    ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, row, ci.state_write_idxs, il));
+                }
                 comp_row_of[il] = row;
             }
 
@@ -693,6 +804,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         const int64_t n_comp = ci.kq_mask->ne[0];
 
         ggml_tensor * comp_all = comp_ctx->get_k(ctx0, rd);
+        if (cpu) {
+            ggml_tensor * args[] = { comp_all, ci.kq_mask };
+            comp_all = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head + n_idx_embd, 1, n_comp, 1,
+                    args, 2, dsv41_cpu_read, 1, cpu);
+            cb(comp_all, "kv_cpu_read", il);
+        }
         GGML_ASSERT(comp_all->ne[0] == n_embd_head + n_idx_embd && n_comp <= comp_all->ne[2]);
         const int64_t n_stream = comp_all->ne[3];
 
@@ -710,6 +827,11 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
             ggml_tensor * iq = ggml_reshape_3d(ctx0, build_lora_mm(layer.indexer_attn_q_b, qr), n_idx_embd, n_idx_head, nt);
             iq = rope(iq, inp_pos, n_idx_embd - n_embd_head_rope);
+            if (cpu) {
+                ggml_tensor * args[] = { iq };
+                iq = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_idx_embd, n_idx_head, nt, 1, args, 1, dsv41_cpu_query, 1, cpu);
+                cb(iq, "kv_cpu_iq", il);
+            }
             iq = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nt/n_stream, n_stream, iq->nb[1], iq->nb[2], iq->nb[2]*(nt/n_stream), 0);
 
             ggml_tensor * iw = ggml_scale(ctx0, build_lora_mm(layer.indexer_proj, cur), 1.0f/sqrtf(float(n_idx_embd*n_idx_head)));
@@ -802,6 +924,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             };
             if (pick_blk) {
                 cand_sel    = join(parts_sel);
+                if (cpu) {
+                    cb(cand_sel, "kv_cpu_blocks", il);
+                }
                 cand_n_comp = n_comp;
                 // compute it here: else the scores of this layer stay allocated until the first consumer layer
                 ggml_build_forward_expand(gf, cand_sel);

@@ -398,6 +398,14 @@ llama_build_and_test(test-moe-cost.cpp LINK ggml)
 # [TAG_VK_S1_FA_SCALAR] Manual, with an explicit backend.
 llama_build(test-s1-fa-mask.cpp LINK ggml)
 
+# [TAG_DSV41_KV_CPU] Manual. The synthetic test inspects the private cache buffers.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+    add_executable(test-dsv41-kv-cpu EXCLUDE_FROM_ALL s1/test-dsv41-kv-cpu.cpp)
+    target_compile_features(test-dsv41-kv-cpu PRIVATE cxx_std_17)
+    target_include_directories(test-dsv41-kv-cpu PRIVATE ../src)
+    target_link_libraries(test-dsv41-kv-cpu PRIVATE llama)
+endif()
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

@@ -1,4 +1,5 @@
 #include "llama-kv-cache-dsv4.h"
+#include "llama-dsv41-cpu.h"
 
 #include "ggml-backend.h"
 #include "llama-impl.h"
@@ -1238,7 +1239,9 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
                  uint32_t   n_ubatch,
                  uint32_t   n_rs_seq,
     const layer_filter_cb & filter,
-    const  layer_reuse_cb & reuse) :
+    const  layer_reuse_cb & reuse,
+    std::shared_ptr<llama_dsv41_cpu> cpu_kv) :
+    cpu(std::move(cpu_kv)),
     hparams_raw(model.hparams),
     hparams_csa(model.hparams),
     hparams_hca(model.hparams),
@@ -1282,7 +1285,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     const uint32_t ratio_hca = is_v41 ? 1u : DSV4_HCA_RATIO;
 
     if (is_v41) {
-        const uint32_t n_embd_comp = model.hparams.n_embd_head_k() + model.hparams.indexer_head_size;
+        const uint32_t n_embd_comp = cpu && cpu->packed ?
+            dsv41_cpu::bytes(cpu->width) : model.hparams.n_embd_head_k() + model.hparams.indexer_head_size;
         for (llama_hparams * hp : { &hparams_csa, &hparams_hca }) {
             std::fill(hp->n_head_kv_arr.begin(), hp->n_head_kv_arr.end(), 1);
             hp->n_embd_head_k_full = n_embd_comp;
@@ -1374,8 +1378,10 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressed KV cache, size = %u cells\n",
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
+    // K-only, one contiguous byte row per owner. The control persists the restored values.
+    const ggml_type comp_type = cpu ? (cpu->packed ? GGML_TYPE_I8 : GGML_TYPE_F32) : type_k;
     kv_csa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_csa, type_k, type_v,
+            model, no_alloc, hparams_csa, comp_type, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_csa, nullptr, nullptr);
 
@@ -1383,7 +1389,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             __func__, dsv4_comp_size(kv_size, ratio_hca));
 
     kv_hca = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_hca, type_k, type_v,
+            model, no_alloc, hparams_hca, comp_type, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_hca), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_hca, nullptr, nullptr);
 
@@ -1714,6 +1720,15 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsv4::memory_breakdo
 }
 
 void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (cpu && io.layout_only()) {
+        // Computing the fingerprint must not attempt to save state or throw across the C API.
+        io.write_string(cpu->packed ? "dsv41-cpu-packed-v1" : "dsv41-cpu-qdq-v1");
+        io.write(&cpu->width, sizeof(cpu->width));
+        return;
+    }
+    if (cpu) {
+        throw std::runtime_error("DSV41 CPU KV does not support saved state");
+    }
     const bool partial_only = flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
 
     const uint32_t magic   = DSV4_STATE_MAGIC;
@@ -1748,6 +1763,9 @@ void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id
 }
 
 void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (cpu) {
+        throw std::runtime_error("DSV41 CPU KV does not support saved state");
+    }
     uint32_t magic;
     uint32_t version;
     uint32_t mode = DSV4_STATE_MODE_FULL;
