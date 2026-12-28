@@ -180,6 +180,7 @@ The test used one server process and a clean environment with these settings.
     umask 077
     unset LLAMA_MOE_CACHE_TRACE LLAMA_MOE_CACHE_COST_TRACE
     unset LLAMA_MOE_CACHE_PREAD_FD LLAMA_MOE_CACHE_PREAD_VERSION LLAMA_MOE_CACHE_UMA_UPLOAD
+    unset LLAMA_MOE_CACHE_DRAIN_FD GGML_VK_S1_STRICT_GTT
     unset GGML_VK_DISABLE_F16 GGML_VK_DISABLE_COOPMAT GGML_VK_PIPELINE_STATS
     export VK_DRIVER_FILES="${RADV_ICD:?}"
     export GGML_VK_VISIBLE_DEVICES=0 GGML_VK_S1_FA_SCALAR=1 LLAMA_DSV41_SPARSE=1 OMP_NUM_THREADS=4
@@ -247,3 +248,86 @@ lay past EOF. Every short read requires a verified file boundary and the exact p
 The two requests together took 9.506 s with A and 9.509 s with C. C decoded faster but took longer
 to reach the first token. We tested one input in one order, A then C, with different GPU power management
 states. The comparison cannot establish a speed advantage or accuracy on other inputs. Mapped uploads stay opt-in.
+
+## Vulkan placement on 1214
+
+### Running without an external controller
+
+The [standalone example](#1214-repeatability-test) uses the ordinary Vulkan allocator.
+Keep `LLAMA_MOE_CACHE_PREAD_FD`, `LLAMA_MOE_CACHE_PREAD_VERSION` and `LLAMA_MOE_CACHE_DRAIN_FD` unset.
+This disables the read journal and controlled pauses. To check placement alone on a compatible system,
+follow the [device requirements and exit rules](KNOBS.md#vulkan-buffer-placement-on-radv) and add
+`export GGML_VK_S1_STRICT_GTT=1` inside that subshell immediately before starting the server.
+The controller's inherited descriptors and memory safeguards are separate from this option.
+
+### Measured configuration
+
+We used one Radeon 8060S with RADV. The server and supporting libraries came from `e821ec2ca` (0584).
+Only `libggml-vulkan.so.1` came from `7809737ed` (0584 plus 0591 and 0592).
+Check the Vulkan library selected by the loader as well as the server version.
+The measured SHA-256 values were `b4bde4c97437230437e6da502fd46556d1d47a31dc34ce897b18beb4258d6ba7`
+for `llama-server` and `12ecbbb4c39c6aaefab2b749b0914e9d4da337e3516f7992727c308de6dd67f8`
+for the Vulkan library. Different toolchains can produce different binaries.
+
+For each context size we started a fresh process with a 64 GiB expert cache.
+The first five runs used a 12 GiB container memory limit. For the 1,048,576-position run we used 10 GiB
+and required the complete first shard in the page cache at five checks through the load barrier.
+A separate CPU-only process verified its SHA-256 beforehand. These checks cannot guarantee later residency.
+The controller enforced additional host and device memory reserves and a 25 ms limit for each [pause](DRAIN.md).
+The six context settings tested **allocation**. Each request evaluated 128 synthetic prompt IDs (1 through 128)
+and eight subsequent decode positions, generating nine tokens. We sent the same request twice per process,
+using the [repeatability settings](#1214-repeatability-test) with no prompt reuse.
+In every response, the nine chosen IDs, top IDs and corresponding F32 log probabilities matched the
+4,096-position control on 0584. Packing these four fields in order as little-endian `<ifif`
+for all nine rows gave SHA-256 `ea23c5176ee1463648276094212c672f99202cc6e658bb3c6023823db9eb5d8c`.
+This covers one input and does not establish accuracy on long prompts.
+
+The 21 expert bank allocations and two large weight buffers requested 77,180,960,768 bytes on heap 1.
+That left 486,367,232 bytes of its advertised capacity. The 16 smaller buffers used type 5 on heap 0.
+At 1,048,576 positions, KV buffers requested 3,365,957,632 bytes and compute used about 297.75 MiB.
+These numbers describe Vulkan requests. Physical residency and pressure can change independently.
+
+### Checking the recorded launch
+
+For an offline check, start with the argument list in the standalone example, including the executable.
+Preserve its order and substitute the following values from the isolated container.
+
+| Argument | Recorded value |
+| --- | --- |
+| Executable | `/trial/llama-server` |
+| `--model` | `/models/DeepSeek-V4.1-Flash-1214-Uncensored-Q3_K_M-00001-of-00008.gguf` |
+| `--host` | `/ipc/test.sock` |
+| `--ctx-size` | One decimal value from the table below |
+| `--moe-cache-mib` | `65536` |
+
+Hash the 60 UTF-8 argument strings in order, appending one NUL byte to each, including the last.
+
+| Context size | SHA-256 of argv |
+| --- | --- |
+| 32768 | `3e937171baedd6b27aad32a46539a6141abe100bdd996f1cf4f040cdaa652415` |
+| 65536 | `983aab3a7e62652de20ff5fe1b594af4062817ad1d6aef7079d981aaf404a4f4` |
+| 131072 | `c66b69e81cd53b3ba94f0e2778dd21f61e1fb5c69d50447190b45016368f7672` |
+| 262144 | `c5aa6e5f56debe87ca906af367f9e315738b80c883f13cbe8f060d27711aa479` |
+| 524288 | `98d0488527160b87c8dc9ccf4886ffcda46aac227e3187d55e4772408fd17b31` |
+| 1048576 | `a5cace3b0314386758520918c2bdf0bd61009f16b3a5c1cbad71fa2d571f82ea` |
+
+The recorded environment had exactly 22 entries. Use the twelve exports in the standalone example,
+including `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json`, and the following ten entries.
+Descriptors 32 and 33 identify the controller's actual [version 2 mapping](KNOBS.md#version-2-file-boundaries)
+and [connected socket](DRAIN.md). Assigning these numbers in a shell cannot create either resource.
+
+```text
+PATH=/usr/bin:/bin
+LC_ALL=C
+HOME=/tmp
+TMPDIR=/tmp
+MESA_SHADER_CACHE_DIR=/tmp
+LD_LIBRARY_PATH=/trial
+GGML_VK_S1_STRICT_GTT=1
+LLAMA_MOE_CACHE_PREAD_FD=32
+LLAMA_MOE_CACHE_PREAD_VERSION=2
+LLAMA_MOE_CACHE_DRAIN_FD=33
+```
+
+Append NUL to each UTF-8 `name=value` entry, sort the resulting byte strings and concatenate them.
+The environment SHA-256 was `f39f36116d964c84335fd6c4936991727b0ab7a8a4416a04f861e3e6d163508e`.

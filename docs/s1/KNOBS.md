@@ -76,6 +76,30 @@ The counters report useful bytes. [0580](#direct-read-observations) measures ali
 A rejected batch counts one nonempty host fill that could not use this path for every piece. Unsupported configurations keep the original uploads.
 Compare hit and miss counts, token IDs and logits on identical synthetic inputs before timing real requests. The earlier 1214 timings do not cover 0581.
 
+## Vulkan buffer placement on RADV
+
+Leave `GGML_VK_S1_STRICT_GTT` unset for ordinary operation. **Use a disposable process for this diagnostic.**
+The first Vulkan device buffer request reads the variable once. Only `1` enables it.
+A different value, even `0` or the empty string, causes `s1_gtt denied=option` and exits the process.
+The [allocator](../../ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp) handles diagnostic failures
+with `std::_Exit(3)`. This skips destructors and exit handlers throughout the process.
+
+Use one visible integrated AMD device at index 0, PCI ID `1002:1586`, Mesa RADV, UMA and buffer device addresses.
+Unset `GGML_VK_PREFER_HOST_MEMORY`, `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM`, `GGML_VK_ALLOW_SYSMEM_FALLBACK`,
+`GGML_VK_ENABLE_MEMORY_PRIORITY` and `GGML_VK_KEEPALIVE`. Any one of them conflicts even if set to `0`.
+
+| Requested device buffer size on 0592 | Required Vulkan memory | Heap |
+| --- | --- | --- |
+| Up to and including 2 GiB | Flags 14, host visible, coherent and cached | Nonlocal |
+| Above 2 GiB, including large model chunks | Flags 7, device local, host visible and coherent | Heap 1, device local |
+
+The first eligible type must satisfy the buffer's memory mask. Allocation gets one attempt.
+For every nonempty buffer check stderr for consecutive `s1_gtt n=` lines with `bda=1 map=1`.
+The process limit is 4,096 records. The rule covers device buffers including weights, KV and work space.
+Host buffers, imports, staging and driver-private allocations have separate paths.
+Check total live memory independently. Summing advertised heaps on an integrated GPU can double-count shared capacity.
+See the [controlled test](DEEPSEEK41.md#vulkan-placement-on-1214) for a measured configuration.
+
 ## Direct read observations
 
 Use only for an isolated diagnostic with one Linux Vulkan reader, fixed banks, CPU staging (0577)

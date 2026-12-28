@@ -6,6 +6,19 @@ DIAG covers tests and documentation. Runtime changes retain the conservative LOS
 Passing a repeatability test on one input cannot establish general numerical equivalence.
 The source checks for 0565 through 0569 compare each import against the original patch series on this base, ignoring only the tag comments and these two documents.
 
+## Vulkan placement diagnostics
+
+Here DIAG includes opt-in runtime checks for the read journal, drain protocol and Vulkan memory placement.
+The placement checks change device memory selection. Leave the [setting](KNOBS.md#vulkan-buffer-placement-on-radv) unset for the ordinary allocator.
+
+| Patch | Class | Change | Evidence |
+| --- | --- | --- | --- |
+| 0591 `[TAG_VK_S1_STRICT_GTT]` | DIAG | Require mapped nonlocal buffers, including large allocations. | Separate RADV probes selected flags 14 at 60 and 120 MiB and flags 6 at 3,753,861,120 bytes. The 64 GiB cache exceeds that heap. |
+| 0592 `[TAG_VK_S1_GTT_SPLIT]` | DIAG | Keep the cached nonlocal rule through 2 GiB and require local heap 1 above it. | The same probes selected flags 14, 14 and 7. Both modes passed 1,024 FP32 additions. |
+| 0594 `[TAG_DSV41_GTT_NOTES]` | DIAG | Document the [placement checks on 1214](DEEPSEEK41.md#vulkan-placement-on-1214). | Each process served two requests of 136 evaluated positions apiece. |
+
+## Model, cache and reader changes
+
 | Patch | Class | Change | Evidence |
 | --- | --- | --- | --- |
 | 0565 `[TAG_DSV41_ENGRAM_FIXTURE]` | DIAG | Export a synthetic six-layer Engram GGUF. | Export and CPU baseline passed. |
