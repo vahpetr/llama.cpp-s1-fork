@@ -120,3 +120,16 @@ The `rank64` stage uses the standalone selector and its -1 sentinel. It
 cannot implement the model's block selection or attention ordering. No
 production cache, sparse attention, model logits, physical GPU timings or
 long-context limits are tested here.
+
+## Recorded software checks
+
+The standalone llvmpipe run matched the CPU oracle on 24 positive submissions and rejected the other 76 as expected.
+The four modules compiled with `glslc`, passed structural checks and executed. The environment lacked `spirv-val`.
+
+In **experiment 47** the GGML test container exited 0, but the outer controller exited 3 (`trial_passed=false`).
+It required the device description from an earlier run with `GGML_VK_DISABLE_COOPMAT=1`. With that variable unset, llvmpipe reported `KHR_coopmat` for matrix cores.
+The four test kernels use scalar arithmetic. The backend checks both CPU device type and the Mesa llvmpipe driver ID.
+
+A separate offline review reproduced the refusal, changed only the expected capability line and rechecked the archived output.
+The program reported 28 positive cases and 80 expected rejections across the 100 individual graphs and eight chains, with zero CPU callback fallbacks.
+The original refusal stands. The archive has no intermediate tensor dump, loader trace or independent SPIR-V validation.

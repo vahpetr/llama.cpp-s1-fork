@@ -17,11 +17,29 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 | 0582 | `LLAMA_MOE_CACHE_PREAD_VERSION` | unset | Requires `LLAMA_MOE_CACHE_PREAD_FD`. Unset or `1` keeps version 1. Only `2` enables [file boundary records](#version-2-file-boundaries). |
 | 0584 | `LLAMA_MOE_CACHE_DRAIN_FD` | unset | An inherited [private control socket](DRAIN.md) can pause new direct expert reads. Requires version 2 and a controller that verifies two clean scans. |
 | 0585 | `LLAMA_DSV41_KV_CPU` | unset | [CPU experiment](KV_CPU.md) with `packed` storage or the `qdq` control. Fixed context 256, one sequence, no saved states. |
-| Experimental | `LLAMA_MOE_CACHE_SHADOW_BANKS` | unset | Only `1` adds [four bank simulations](BANK_SHADOW.md) to the controlled host lookup. Requires the 0584 profile. |
+| 0586 | `--s1-kv-d512` | off | Select [synthetic D512](KV_CPU.md#synthetic-graph-check) in the Engram exporter, CPU probe and checker. The default test shape is D64. |
+| 0587 | `--cpu`, `--lavapipe` | manual | [Standalone test](KV_SHADER.md#reproduce) only. Both modes use synthetic arrays. |
+| 0588 | `GGML_VULKAN_DSV41_KV_TEST` | `OFF` | CMake option for a [software Vulkan graph test](KV_SHADER.md#optional-ggml-graph-test-on-lavapipe). Run the test with `--ggml-lavapipe`. There is no model switch. |
+| 0589 | `LLAMA_MOE_CACHE_SHADOW_BANKS` | unset | Only `1` enables [four independent bank simulations](BANK_SHADOW.md). Use the [controlled host profile](#bank-comparison-on-one-route). |
 
 The [1214 repeatability test](DEEPSEEK41.md#1214-repeatability-test) enabled 0577 and 0578 and kept `GGML_VK_DISABLE_COOPMAT` unset.
 The `f32acc` flag is part of the 0578 selection criteria. It does not imply F32 arithmetic throughout the shader.
 Use a separate process for the global `GGML_VK_DISABLE_COOPMAT=1` control. Even a value of `0` sets that variable and disables the KHR cooperative matrix path.
+
+## Bank comparison on one route
+
+Keep all 0584 [reader and controller requirements](DRAIN.md), including the private control socket and version 2 journal.
+Set `LLAMA_MOE_CACHE_COST=off` explicitly. Leave both trace settings and `LLAMA_MOE_CACHE_UMA_UPLOAD` unset.
+The older `LLAMA_MOE_CACHE_COST=shadow` tests a different eviction policy and is incompatible with this profile.
+Use one DeepSeek 4.1 context with 40 layers, 384 experts, six choices per token and the [specified projection sizes](BANK_SHADOW.md#scope).
+The effective tensor limit must be 4,095 MiB. Choose one live budget of 16, 32, 48 or 64 GiB.
+
+The required sequence starts with a two-token capability check. Send the same 8 to 32 input IDs twice with prefix reuse disabled and request nine generated tokens each time.
+Each request must produce one prefill and eight single-token decode batches, with every batch visiting all 40 layers in order.
+The controller must check inputs and outputs separately. The diagnostic only sees shapes and selections.
+Require one complete [aggregate record](BANK_SHADOW.md#aggregate-record) at shutdown and a successful trial.
+Missing, duplicate or `invalid` reports cannot support a comparison. The four simulations replay the observed choices in memory without another weight read.
+Report projected useful bytes separately from aligned reads. The projections cannot establish throughput or whether a larger live allocation fits.
 
 ## Skipped rows
 
