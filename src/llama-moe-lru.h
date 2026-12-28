@@ -4,6 +4,8 @@
 #include "llama-moe-cost.h"
 
 #include <cmath>
+#include <cstddef>
+#include <type_traits>
 
 namespace {
 
@@ -210,9 +212,10 @@ struct moe_cache_lru {
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
-    template <typename F>
+    template <typename F, typename Update = std::nullptr_t>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, llama_moe_cost::controller * cost = nullptr) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, llama_moe_cost::controller * cost = nullptr,
+            Update update = nullptr) {
         fills.clear();
         cpu.clear();
         n_hit = 0;
@@ -239,7 +242,11 @@ struct moe_cache_lru {
         misses.clear();
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
-            use(il, key);
+            if constexpr (std::is_same_v<Update, std::nullptr_t>) {
+                use(il, key);
+            } else {
+                update(il, key);
+            }
             if (slots[e] < n_slots) {
                 move(slots[e], class_of(key));
                 n_hit++;

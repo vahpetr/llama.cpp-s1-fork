@@ -394,6 +394,9 @@ llama_build(test-vk-fa-mask.cpp LINK ggml)
 llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-moe-banks.cpp LINK ggml)
 llama_build_and_test(test-moe-shadow.cpp LINK ggml)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    llama_build_and_test(test-moe-policy.cpp LINK ggml)
+endif()
 llama_build_and_test(test-moe-cost.cpp LINK ggml)
 
 # Compatibility target for previous build scripts.

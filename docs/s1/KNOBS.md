@@ -21,6 +21,8 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 | 0587 | `--cpu`, `--lavapipe` | manual | [Standalone test](KV_SHADER.md#reproduce) only. Both modes use synthetic arrays. |
 | 0588 | `GGML_VULKAN_DSV41_KV_TEST` | `OFF` | CMake option for a [software Vulkan graph test](KV_SHADER.md#optional-ggml-graph-test-on-lavapipe). Run the test with `--ggml-lavapipe`. There is no model switch. |
 | 0589 | `LLAMA_MOE_CACHE_SHADOW_BANKS` | unset | Only `1` enables [four independent bank simulations](BANK_SHADOW.md). Use the [controlled host profile](#bank-comparison-on-one-route). |
+| 0598 | `LLAMA_MOE_CACHE_RETENTION` | unset | [Fixed 64 GiB host banks](MOE_POLICY.md) only. Select the original `128`, a longer `512` or `1024` token half-life, or `lru`. |
+| 0598 | `LLAMA_MOE_CACHE_SHADOW_POLICY` | unset | [Audit four policies](MOE_POLICY.md#guarded-capture) on one route, for example `128x2` or `4096x1`. |
 
 The [1214 repeatability test](DEEPSEEK41.md#1214-repeatability-test) enabled 0577 and 0578 and kept `GGML_VK_DISABLE_COOPMAT` unset.
 The `f32acc` flag is part of the 0578 selection criteria. It does not imply F32 arithmetic throughout the shader.

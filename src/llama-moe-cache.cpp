@@ -1,6 +1,7 @@
 #include "llama-moe-cache.h"
 #include "llama-moe-banks.h"
 #include "llama-moe-lru.h"
+#include "llama-moe-policy.h"
 #include "llama-moe-shadow.h"
 #include "llama-moe-direct.h"
 #include "llama-moe-pread.h"
@@ -1004,6 +1005,8 @@ struct llama_moe_cache::impl {
     stats stats_large;
     stats stats_copy;  // experts copied from the cache for large batches
     std::unique_ptr<moe_bank_shadow> shadow_banks;
+    moe_policy_options retention;
+    std::unique_ptr<moe_policy_shadow> shadow_policy;
 
     std::vector<device> devices;
     std::vector<group> groups;
@@ -1161,6 +1164,11 @@ struct llama_moe_cache::impl {
             if (shadow) {
                 shadow_banks = std::make_unique<moe_bank_shadow>(layout, parts);
             }
+            if (retention.pp) {
+                shadow_policy = std::make_unique<moe_policy_shadow>(retention, layout, parts);
+            } else if (retention.enabled) {
+                moe_policy_options::validate(layout, parts);
+            }
             available -= g.n_scalar*alignment;
             for (const auto & part : parts) {
                 keys += layers.size()*n_expert;
@@ -1309,6 +1317,11 @@ struct llama_moe_cache::impl {
             }
         }
         const char * drain_fd = getenv("LLAMA_MOE_CACHE_DRAIN_FD");
+        const auto requested = moe_policy_options::parse(getenv("LLAMA_MOE_CACHE_RETENTION"),
+                                                         getenv("LLAMA_MOE_CACHE_SHADOW_POLICY"));
+        if (requested.enabled && (!drain_fd || getenv("LLAMA_MOE_CACHE_SHADOW_BANKS"))) {
+            throw std::invalid_argument("retention policy requires exclusive MoE drain");
+        }
         if (groups.empty()) {
             if (drain_fd && !no_alloc) throw std::invalid_argument("MoE drain requires cached groups");
             LLAMA_LOG_WARN("%s: no layer has all of its experts in CPU memory, MoE cache is disabled\n", __func__);
@@ -1374,12 +1387,13 @@ struct llama_moe_cache::impl {
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         const uint64_t bank_limit = llama_moe_banks::parse_limit(getenv("LLAMA_MOE_CACHE_BANK_BYTES"));
         const char * shadow = getenv("LLAMA_MOE_CACHE_SHADOW_BANKS");
-        if (shadow && (strcmp(shadow, "1") || !drain_fd || !bank_limit ||
+        if ((shadow || requested.enabled) && ((shadow && strcmp(shadow, "1")) || !drain_fd || !bank_limit ||
                 model.arch != LLM_ARCH_DEEPSEEK41 || devices.size() != 1 || groups.size() != 1 ||
                 groups[0].layers.size() != layers.size() || getenv("LLAMA_MOE_CACHE_TRACE") ||
                 getenv("LLAMA_MOE_CACHE_COST_TRACE"))) {
             throw std::invalid_argument("invalid MoE bank shadow profile");
         }
+        if (!no_alloc) retention = requested;
         if (bank_limit) {
             place_banks(model, size, split_sum, bank_limit, shadow && !no_alloc);
             fixed_banks = true;
@@ -1698,6 +1712,11 @@ struct llama_moe_cache::impl {
                 }
             }
             reader->check_drain();
+            if (retention.enabled) {
+                if (in_graph) throw std::runtime_error("retention policy requires host lookups");
+                LLAMA_LOG_INFO("llama_moe_cache: retention=%s audit=%d\n",
+                        retention.name(retention.active), int(bool(shadow_policy)));
+            }
         }
         if (cost_policy != llama_moe_cost::mode::off && !no_alloc) {
             // Require explicit host lookups. A trace must not silently switch a
@@ -2685,7 +2704,8 @@ struct llama_moe_cache::impl {
         size_t n_hit = 0;
         auto * cost = g.cost.policy != llama_moe_cost::mode::off && reader->ok ? &g.cost : nullptr;
         if (cost) cost->begin(ggml_time_us());
-        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit, cost)) {
+        if (!retention.plan(retention.active, g.lru, pil, ids, n_tokens, n_used, n_zero,
+                            n_cpu, fills, cpu, n_hit, cost)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -2769,6 +2789,9 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
         if (shadow_banks) {
             shadow_banks->record(pil, l.ig, n_tokens, ids, n_hit, fills, bytes);
+        }
+        if (shadow_policy) {
+            shadow_policy->record(pil, l.ig, n_tokens, ids, n_hit, fills, bytes);
         }
 
         return true;
@@ -3180,15 +3203,19 @@ struct llama_moe_cache::impl {
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
 #ifdef LLAMA_MOE_PREAD_SUPPORTED
-        if (shadow_banks) {
+        if (shadow_banks || shadow_policy) {
             bool ready = false;
             if (reader && reader->ok && reader->drain) {
                 std::lock_guard<std::mutex> lock(reader->mutex);
                 ready = !reader->drain->error_code() && !reader->drain->held();
             }
-            const auto report = shadow_banks->report(ready && !stats_copy.hits, reader ? reader->bytes : 0,
-                    stats_small.hits + stats_large.hits, stats_small.misses + stats_large.misses);
-            LLAMA_LOG_INFO("llama_moe_cache: shadow_banks %s\n", report.c_str());
+            const auto publish = [&](const char * name, const auto & observer) {
+                const auto report = observer.report(ready && !stats_copy.hits, reader ? reader->bytes : 0,
+                        stats_small.hits + stats_large.hits, stats_small.misses + stats_large.misses);
+                LLAMA_LOG_INFO("llama_moe_cache: %s %s\n", name, report.c_str());
+            };
+            if (shadow_banks) publish("shadow_banks", *shadow_banks);
+            if (shadow_policy) publish("shadow_policy", *shadow_policy);
         }
 #endif
         if (uma_requested) {

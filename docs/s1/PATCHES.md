@@ -41,6 +41,7 @@ The placement checks change device memory selection. Leave the [setting](KNOBS.m
 | 0587 `[TAG_DSV41_KV_SHADER]` | DIAG | Check [standalone software Vulkan kernels](KV_SHADER.md) for packing, scoring, ranking and gathering. | Mesa llvmpipe passed 24 positive cases and 76 expected rejections. |
 | 0588 `[TAG_DSV41_KV_GGML]` | DIAG | Chain the four kernels in [GGML on Lavapipe](KV_SHADER.md#optional-ggml-graph-test-on-lavapipe). | [Experiment 47](KV_SHADER.md#recorded-software-checks) ended with controller exit 3. A separate offline review confirmed the program's 108 case results. |
 | 0589 `[TAG_MOE_SHADOW_BANKS]` | DIAG | [Simulate four bank budgets](BANK_SHADOW.md) from the live selections. | Synthetic CPU tests cover mixed hits and misses, evictions, report consistency and invalid inputs. No live budget comparison has used this diagnostic. |
+| 0598 `[TAG_MOE_RETENTION]` | LOSSY | [Select or compare retention policies](MOE_POLICY.md) in the fixed 64 GiB host profile. | Synthetic CPU cases cover eviction order, ordered fills, complete PP4096 and two PP128 requests. |
 
 Both #34914 commits derive from [HamsterPark's change](https://github.com/ggml-org/llama.cpp/commit/70fc483d422355e875e0b4e44609d9768eb9c83d).
 The first commit keeps the original runtime for comparison. The second changes only `src/models/deepseek41.cpp`.
