@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+unset LD_PRELOAD LD_AUDIT GGML_BACKEND_PATH CDPATH
+export LD_LIBRARY_PATH=/opt/deepseek41/bin
+cd /opt/deepseek41/bin
+exec /opt/deepseek41/bin/llama-server "$@"

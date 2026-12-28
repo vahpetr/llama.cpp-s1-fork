@@ -6,11 +6,11 @@ a switch.
 
 | box | profile | compose file | image | context | GTT after load |
 |---|---|---|---|---|---|
-| s1: Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB | Qwen3.8 brain, 1M | `deploy/s1/docker-compose.brain-1m.yml` | `:v80` | 1 048 576, 1 slot | 104 538 MiB on v73 (needs the 108 GiB GTT setting) |
-| s1 | Qwen3.8 brain, 524k | `deploy/s1/docker-compose.brain-524k.yml` | `:v80` | 525 312, 1 slot | not measured on v73 |
-| s1 | native Qwen4 | `deploy/s1/docker-compose.brain-qwen4-1m.yml` | `:v80` | 1 048 576, 1 slot | — |
-| s1 | Muse Glimmer 1.5 30B | `deploy/s1/docker-compose.brain-muse-1m.yml` | `:v80` | 1 048 576, 1 slot | — |
-| balkon: Ryzen 9 7940HS + Radeon 780M (gfx1103), 96 GB | hands | `deploy/balkon/docker-compose.hands.yml` | `:v80k` | 917 504 pool, 5 slots | not measured on v73 |
+| s1: Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB | Qwen3.8 brain, 1M | `deploy/s1/docker-compose.brain-1m.yml` | `:v81` | 1 048 576, 1 slot | 104 538 MiB on v73 (needs the 108 GiB GTT setting) |
+| s1 | Qwen3.8 brain, 524k | `deploy/s1/docker-compose.brain-524k.yml` | `:v81` | 525 312, 1 slot | not measured on v73 |
+| s1 | native Qwen4 | `deploy/s1/docker-compose.brain-qwen4-1m.yml` | `:v81` | 1 048 576, 1 slot | — |
+| s1 | Muse Glimmer 1.5 30B | `deploy/s1/docker-compose.brain-muse-1m.yml` | `:v81` | 1 048 576, 1 slot | — |
+| balkon: Ryzen 9 7940HS + Radeon 780M (gfx1103), 96 GB | hands | `deploy/balkon/docker-compose.hands.yml` | `:v81k` | 917 504 pool, 5 slots | not measured on v73 |
 
 ## 1. Images
 
@@ -18,15 +18,16 @@ a switch.
 
 | tag | use | revision |
 |---|---|---|
-| `:v80` / `:v80k` | brain / hands, same Linux amd64 image | `9ee558671` |
-| `:v79` / `:v79k` | previous public brain / hands | `a9384e453` |
+| `:v81` / `:v81k` | brain / hands, plus the separate [DeepSeek server](../../deploy/image/README.md) | `9ee558671` and [`e73911744`](https://github.com/vahpetr/llama.cpp-s1-fork/commit/e73911744248162d8e3eb85e1a0ec695f29cc34e) |
+| `:v80` / `:v80k` | previous public brain / hands | `9ee558671` |
+| `:v79` / `:v79k` | historical brain / hands | `a9384e453` |
 | `:v78-qwen4` | previous Qwen3.8 and Qwen4 brain profiles | `ffb9df672` |
 | `:v77` | historical Qwen3.8 brain | `ba604efa9` (`p16f-tool-limits`) |
 | `:v77k` | historical hands (780M) (the same image as `:v77`) | `ba604efa9` |
 | `:v75` / `:v75k` | rollback (same disk-cache key, same compose files; v76 has no tag) | `4a55d9173` |
 
-**Before switching to v80.** Keep the earlier profiles and data for [rollback](#5-rollback).
-All profiles now default to loopback. Set `LLAMA_S1_BIND` for Flash-Next or the 780M hands,
+**Before switching to v81.** Keep the earlier profiles and data for [rollback](#5-rollback).
+All profiles default to loopback. Set `LLAMA_S1_BIND` for Flash-Next or the 780M hands,
 `QWEN4_BIND` for Qwen4 and `MUSE_BIND` for Muse to a trusted interface IP when required.
 The old wildcard binding exposes the entire HTTP API. Restrict network access to trusted clients.
 Direct Compose users must create the [private slot directory](../../deploy/README.md#storage)
@@ -34,7 +35,7 @@ before running `up`. The 1M Flash-Next profile also requires the
 [GPU counter export and sparse KV headroom](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile).
 The setup scripts prepare the directory and detect the counter for the selected profile.
 
-For a local brain build, stream a Git archive to the `server` target from `.devops/vulkan.Dockerfile`.
+For a local Qwen and Muse build, stream a Git archive to the `s1-server` target from `.devops/vulkan.Dockerfile`.
 This keeps local weights and saved slots out of the build context. Pull the pinned image to use the
 distributed runtime. [Build instructions](../../deploy/README.md#the-image)
 
@@ -50,10 +51,10 @@ distributed runtime. [Build instructions](../../deploy/README.md#the-image)
 3. **Dry run.** `deploy/s1/setup-brain.sh --dry-run` prints every step, file and size. About 160 GB free disk is needed for the
    weights (the target comes as three 40 GB parts that the script appends one by one).
 4. **Run.** `deploy/s1/setup-brain.sh`: checks docker, the Hugging Face CLI, disk, GTT and the Vulkan device, downloads and
-   sha256-checks the weights ([WEIGHTS.md](WEIGHTS.md)), pulls `:v80`, starts the compose file, waits for `/health` (the first
+   sha256-checks the weights ([WEIGHTS.md](WEIGHTS.md)), pulls `:v81`, starts the compose file, waits for `/health` (the first
    start pre-reads the 33 GiB PLE range) and runs the smoke checks below. For the 524k profile:
    `BRAIN_CTX=524k deploy/s1/setup-brain.sh`.
-5. **By hand** instead: put the files into `deploy/s1/models/`, export [`LLAMA_GTT_USED_PATH`](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile), create `deploy/s1/slots/v80/brain-1m` with mode 0700, then
+5. **By hand** instead: put the files into `deploy/s1/models/`, export [`LLAMA_GTT_USED_PATH`](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile), create `deploy/s1/slots/v81/brain-1m` with mode 0700, then
    `docker compose -f deploy/s1/docker-compose.brain-1m.yml up -d`. `MODELS_DIR`, `SLOTS_DIR` and `LLAMA_S1_IMAGE` override
    the defaults.
 6. **Admission bar.** Compose defaults to `LLAMA_GTT_ADMISSION_MIB=109216`.
@@ -82,7 +83,7 @@ For a manual start, place the [weights](WEIGHTS.md#qwen4-35b-a3b) under
 `deploy/s1/models/qwen4-35b-a3b/` and run:
 
 ```sh
-(umask 077 && mkdir -p deploy/s1/slots/v80/qwen4-1048576-v1-mtp0)
+(umask 077 && mkdir -p deploy/s1/slots/v81/qwen4-1048576-v1-mtp0)
 docker compose -f deploy/s1/docker-compose.brain-qwen4-1m.yml up -d --wait
 curl -fsS http://127.0.0.1:8000/health
 ```
@@ -106,18 +107,18 @@ There is no automatic download or model conversion in this profile.
 1. **Host.** [HOST-TUNING.md](HOST-TUNING.md), section balkon: GTT 78 GiB, `amd_iommu=off`.
 2. **Run.** `bash deploy/balkon/setup-hands.sh --dry-run`, then `bash deploy/balkon/setup-hands.sh`. It downloads SC117's IQ3_S shards,
    re-encodes the BF16 hyper-connection weights and the LM head to Q8_0 with `tools/s1/gguf_hc_q8.py` (CPU, a few minutes),
-   checks the result's sha256, pulls `:v80k` and starts the compose. About 150 GB free disk is needed; `PRUNE=1` deletes the
+   checks the result's sha256, pulls `:v81k` and starts the compose. About 150 GB free disk is needed; `PRUNE=1` deletes the
    59 GB of sources after a verified re-encode.
 3. The hands compose runs five slots on one 917 504-cell pool and leaves the sparse MTP draft and the graph cache off. Top-k v3
    and GDN replay default off on gfx1103.
 
 ## 4. Upgrading
 
-**To v80.** Drain requests and stop the old server using its old Compose file.
+**To v81.** Drain requests and stop the old server using its old Compose file.
 Keep that checkout and the existing GGUFs, caches and manual saves. Use `SLOTS_DIR` as the
-parent of the [versioned directories](../../deploy/README.md#storage). The v80 directories
+parent of the [versioned directories](../../deploy/README.md#storage). The v81 directories
 start cold. Do not copy older slot files there or use `--cache-disk-adopt` across this upgrade.
-Pull the desired v80 image, start only one profile, then check `/health`, `/props` and a
+Pull the desired v81 image, start only one profile, then check `/health`, `/props` and a
 short chat. Confirm `/disk-cache` only on profiles using the disk cache.
 
 ### Historical procedures for older releases
@@ -147,14 +148,17 @@ If your compose has adopt lines for an older namespace, keep them.
 
 ## 5. Rollback
 
-**From v80.** Drain new traffic. For Flash-Next 1M export the [GTT counter](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
+**From v81.** Drain new traffic. For Flash-Next 1M export the [GTT counter](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
 in the calling shell even when running `docker compose down`. Setup only exports variables to
 its child processes. Stop the current container with its matching Compose file.
 Return to your previous checkout and pinned image with the original storage and template mounts.
-The previous public tag [s1-public-b11470-195c74c](https://github.com/vahpetr/llama.cpp-s1-fork/tree/s1-public-b11470-195c74c)
-pairs the v79 profiles with [the pinned v79 runtime](RELEASE-NOTES.md#v79).
-Keep v80 files separate. The v79 native Qwen4 example parses special tokens in user input.
-Check the intended trust boundary before switching.
+Use the [v80 deployment files](https://github.com/vahpetr/llama.cpp-s1-fork/tree/e08283365da6637994fef53eda919dbaf6072661)
+with the [pinned v80 runtime](RELEASE-NOTES.md#v80) and the original `v80/` storage.
+Keep `v81/` untouched. If you also use the separate DeepSeek server, retain its own
+image reference and data. The v80 image only provides the main engine.
+
+For a further rollback to [v79](https://github.com/vahpetr/llama.cpp-s1-fork/tree/s1-public-b11470-195c74c)
+review the trust boundary. Its native Qwen4 example parses special tokens in user input.
 
 ### Historical rollback to v77 or earlier
 

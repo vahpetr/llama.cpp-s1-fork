@@ -1,0 +1,5 @@
+*
+!Dockerfile
+!build-deepseek41.sh
+!system-shaderc.cmake
+!deepseek41-server

@@ -11,6 +11,21 @@ The historical tables describe v77 (fork revision `ba604efa9`, `p16f-tool-limits
 (`deploy/s1/`, v77); "-" = unset (the default). Rows marked (?) I have not re-checked
 against the code for this table.
 
+## v81
+
+The five Compose profiles keep the [v80 engine settings](#v80). For the separate
+[DeepSeek server](../../deploy/image/README.md), pass overrides only to that container.
+
+| Setting | Default | Scope |
+|---|---|---|
+| `LLAMA_DSV41_KV_VULKAN` | Unset | LOSSY. `qdq` rounds through the low-bit format and stores the result in FP16. `packed` reads the low-bit rows directly in Vulkan. Both change numerical precision. |
+| `LLAMA_MOE_CACHE_RETENTION` | `128` | SCHED. Experimental alternative retention intervals for fixed expert banks. See [policy limits](https://github.com/vahpetr/llama.cpp-s1-fork/blob/e73911744248162d8e3eb85e1a0ec695f29cc34e/docs/s1/MOE_POLICY.md). |
+| `LLAMA_MOE_CACHE_SHADOW_POLICY` | Unset | DIAG. Simulates alternatives on the observed accesses. Its estimates do not measure throughput. |
+
+The tested sparse KV settings used one sequence, an 8,192-token context and
+32-token microbatches. See [the comparison](RELEASE-NOTES.md#v81) before enabling
+either precision mode.
+
 ## v80
 
 | Setting | Enabled in v80 examples | Scope |

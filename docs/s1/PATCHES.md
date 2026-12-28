@@ -504,6 +504,21 @@ tier of the oracle (its release gate record, not in this tree; the deep tripwire
 kernel's byte classifier against the v63 build and its op tests; 0252's probabilistic mode is on in the v64 composes but was
 not part of the gated (greedy) configuration.
 
+## v81 packaging
+
+The main engine is [the v80 snapshot](#v80-integrated-source). The
+[public DeepSeek tree](https://github.com/vahpetr/llama.cpp-s1-fork/commit/e73911744248162d8e3eb85e1a0ec695f29cc34e)
+builds independently. See [the recipe](../../deploy/image/README.md) and
+[validation scope](RELEASE-NOTES.md#v81).
+
+| Change | Class and checks |
+|---|---|
+| 0585–0590, 0593, 0595, 0597 | CPU and Vulkan references, diagnostics, shadow banks and test names. The dedicated RADV probes stay out of the server build. |
+| 0598 | SCHED and DIAG. Fixed host banks with opt-in retention policies. The default remains 128. CPU policy, shadow, bank and cost tests. |
+| 0599 | LOSSY. Opt-in low-bit KV for sparse Vulkan attention. Compared selected token IDs and top-16 log probabilities at nine steps. |
+| 0600 | SCHED. Bound the single-sequence graph reservation. Lavapipe accepted 16 scheduler graphs and rejected both old 33-row shapes. |
+| v81 image | Packaging only. The default engine retains its original layers. [Separate server and library directory](../../deploy/image/README.md). |
+
 ## v80 integrated source
 
 The [runtime snapshot](https://github.com/vahpetr/llama.cpp-s1-fork/commit/9ee5586717d7d7e971a58291ebb73b4a75faaccf)

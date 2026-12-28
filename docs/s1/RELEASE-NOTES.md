@@ -1,5 +1,33 @@
 # Release notes
 
+## v81
+
+**A separate DeepSeek V4.1 server alongside the v80 engine**
+
+The Linux amd64 tags `vahpetr/llama-cpp-s1-fork:v81` and `:v81k` use the
+same image for the brain and hands profiles. All five public Compose files
+keep launching `/app/llama-server`. The [v80 runtime and WebUI](#v80)
+stay in place. The main server still reports `b11402-ffb9df672-s1-v80`.
+Use a fresh [v81 slot directory](../../deploy/README.md#storage) for each profile
+and retain your previous checkout and storage for [rollback](DEPLOY.md#5-rollback).
+
+The alternate launcher `/opt/deepseek41/llama-server` selects a separate
+headless engine. Its [source](https://github.com/vahpetr/llama.cpp-s1-fork/commit/e73911744248162d8e3eb85e1a0ec695f29cc34e)
+and the measured build share tree `259215dbb53b985c3df5bc55e36cbcc92c9defc6`.
+See [how to check the binaries and build from source](../../deploy/image/README.md).
+The two servers need separate storage. Load one model at a time on a shared GPU.
+
+### DeepSeek validation scope
+
+A short Vulkan test on the Radeon 8060S used the packaged DeepSeek binaries
+before assembly. It ran one 128-token prefix with nine greedy output positions
+at context 8,192. The rounding reference and packed path matched on every
+returned top-16 ID and FP32 log probability. Compared with FP16, the selected
+IDs matched at all nine positions, while the top-16 sets shared 125 of 144
+entries. The [low-bit modes](KNOBS.md#v81) are experimental and disabled by
+default. This test gives no assurance for other prefixes, model quality or
+long-context performance.
+
 ## v80
 
 **Vulkan memory checks, structured Qwen4 chat and WebUI recovery**

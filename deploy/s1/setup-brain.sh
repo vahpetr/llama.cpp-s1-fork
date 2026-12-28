@@ -65,7 +65,7 @@ if [ "${BUILD:-0}" = 1 ]; then
     # Keep local builds separate from the published image tag.
     LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-llama-s1:local}"
 fi
-export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v80}"
+export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v81}"
 
 # ---- weights, sha256 as published on Hugging Face (LFS oid) and checked against my local files, as of 2026-10-10 ----------
 # Target: mradermacher's imatrix Q4_K_M of orcarouter/Qwen3.8-Flash-Next-Uncensored, published as 3 parts to concatenate.
@@ -224,7 +224,7 @@ if want up; then
     if [ "$BRAIN_MODEL" = qwen4 ]; then
         slot_profile="qwen4-$QWEN4_CTX-v$QWEN4_VISION-mtp$QWEN4_MTP"
     fi
-    (umask 077; run mkdir -p "$SLOTS_DIR/v80/$slot_profile")
+    (umask 077; run mkdir -p "$SLOTS_DIR/v81/$slot_profile")
     if [ "$DRY_RUN" = 0 ] && docker ps --format '{{.Names}}' | grep -qE '^llama-s1-(brain|hands)' \
         && ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
         warn "another llama-s1 container is running; two model loads on one GPU run the box out of memory"
