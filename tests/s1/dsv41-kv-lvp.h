@@ -1,11 +1,11 @@
 #pragma once
-// [TAG_DSV41_KV_SHADER] Require an isolated software ICD unless built for S1_DSV41_KV_RADV.
+// [TAG_DSV41_KV_SHADER] Require an isolated software ICD unless built for DSV41_KV_TEST_RADV.
 // Each invocation is a standalone submission with host-visible coherent buffers.
 #include <vulkan/vulkan.h>
 #include <unistd.h>
 
 #define VK_OK(call) do { VkResult result = (call); REQUIRE(result == VK_SUCCESS); } while (0)
-#ifdef S1_DSV41_KV_RADV
+#ifdef DSV41_KV_TEST_RADV
 #include "dsv41-kv-radv.h"
 #endif
 #line 8
@@ -32,7 +32,7 @@ struct runner {
     uint count[4]{};
 
     runner() {
-#ifdef S1_DSV41_KV_RADV
+#ifdef DSV41_KV_TEST_RADV
         kv_radv::require_environment();
 #else
 #line 31
@@ -56,7 +56,7 @@ struct runner {
         props.pNext=&driver;
         vkGetPhysicalDeviceProperties2(gpu,&props);
         const auto & dev=props.properties;
-#ifdef S1_DSV41_KV_RADV
+#ifdef DSV41_KV_TEST_RADV
         kv_radv::identify(gpu, driver.driverID, dev, bytes, sizeof(uint)*margin);
 #else
 #line 49
@@ -91,7 +91,7 @@ struct runner {
             VK_OK(vkCreateBuffer(device,&bc,nullptr,&m.buffer));
             VkMemoryRequirements req{};
             vkGetBufferMemoryRequirements(device,m.buffer,&req);
-#ifdef S1_DSV41_KV_RADV
+#ifdef DSV41_KV_TEST_RADV
             const uint idx=kv_radv::memory_type(types, req, bytes);
 #else
 #line 78
@@ -109,7 +109,7 @@ struct runner {
             void * ptr=nullptr;
             VK_OK(vkMapMemory(device,m.memory,0,bytes,0,&ptr));
             m.ptr=static_cast<uint *>(ptr);
-#ifdef S1_DSV41_KV_RADV
+#ifdef DSV41_KV_TEST_RADV
             REQUIRE(m.ptr);
             std::printf("buffer=%u bytes=%zu req=%llu mask=%u type=%u flags=%u\n", j, bytes,
                         (unsigned long long) req.size, req.memoryTypeBits, idx, types.memoryTypes[idx].propertyFlags);
@@ -130,11 +130,11 @@ struct runner {
         VkPipelineLayoutCreateInfo lc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         lc.setLayoutCount=1; lc.pSetLayouts=&sets; lc.pushConstantRangeCount=1; lc.pPushConstantRanges=&range;
         VK_OK(vkCreatePipelineLayout(device,&lc,nullptr,&layout));
-#ifndef S1_DSV41_KV_RADV
+#ifndef DSV41_KV_TEST_RADV
         const char * names[]={"pack.spv","score.spv","gather.spv","topk.spv"};
 #endif
         for (uint j=0; j<4; ++j) {
-#ifdef S1_DSV41_KV_RADV
+#ifdef DSV41_KV_TEST_RADV
             VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             mc.codeSize=kv_radv::modules[j].bytes; mc.pCode=kv_radv::modules[j].code;
 #else

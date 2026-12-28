@@ -32,10 +32,27 @@ for i in "${!ops[@]}"; do
     glslc -Werror --target-env=vulkan1.1 -fshader-stage=compute -Itests/s1 \
         -DOP="$i" tests/s1/dsv41-kv.comp -o "$out/${ops[i]}.spv"
 done
-c++ "${flags[@]}" -DS1_LVP tests/s1/test-dsv41-kv-vulkan.cpp -o "$out/kv" -lvulkan
+c++ "${flags[@]}" -DDSV41_KV_TEST_LAVAPIPE tests/s1/test-dsv41-kv-vulkan.cpp -o "$out/kv" -lvulkan
 (cd "$out" && env -i PATH=/usr/bin:/bin HOME="$out" LP_NUM_THREADS=1 \
     VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json ./kv --lavapipe)
 ```
+
+### Compiler definitions
+
+The CMake switches and test commands are unchanged. For standalone builds, use one mode
+per executable. Earlier names remain available as aliases. Mixed spellings of a single
+definition must have the same value.
+
+| Purpose | Current definition | Older definition |
+| --- | --- | --- |
+| Standalone lavapipe | `DSV41_KV_TEST_LAVAPIPE` | `S1_LVP` |
+| Standalone RADV | `DSV41_KV_TEST_RADV=1` | `S1_DSV41_KV_RADV=1` |
+| GGML graph runner | `DSV41_KV_TEST_GRAPH` | `S1_KV_GGML` |
+| RADV graph extension | `DSV41_KV_TEST_GRAPH_RADV=1` | `S1_KV_GGML_RADV=1` |
+
+Use the RADV graph extension on the Vulkan library and its RADV graph runner together.
+The runner also requires the graph definition. The separate lavapipe runner uses only
+the graph definition.
 
 ## Layout and checks
 
@@ -140,7 +157,8 @@ For the physical test use a separate, non-root sandbox with only the render
 node 226:128, no KFD, no network and no models. A supervisor must enforce
 resource limits, a process timeout and exclusive access to the device.
 Use `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json`,
-`GGML_VK_VISIBLE_DEVICES=0` and `GGML_VK_S1_STRICT_GTT=1`.
+`GGML_VK_VISIBLE_DEVICES=0` and `GGML_VK_STRICT_UMA_HEAP_SPLIT=1`.
+The [placement compatibility rules](DEEPSEEK41.md#vulkan-option-names) apply to this test as well.
 The hardware executable accepts only `--ggml-radv`. It requires one
 integrated RADV 1002:1586 device with matching DRM identity, Vulkan 1.2
 or higher and buffer device address support.

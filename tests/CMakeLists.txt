@@ -396,7 +396,7 @@ llama_build_and_test(test-moe-banks.cpp LINK ggml)
 llama_build_and_test(test-moe-shadow.cpp LINK ggml)
 llama_build_and_test(test-moe-cost.cpp LINK ggml)
 
-# [TAG_VK_S1_FA_SCALAR] Manual, with an explicit backend.
+# Compatibility target for previous build scripts.
 llama_build(test-s1-fa-mask.cpp LINK ggml)
 
 # [TAG_DSV41_KV_CPU] Manual. The synthetic test inspects the private cache buffers.

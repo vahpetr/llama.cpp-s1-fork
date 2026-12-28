@@ -3,7 +3,7 @@
 #ifdef GGML_VULKAN_DSV41_KV_TEST
 #include "ggml-vulkan-dsv41.h"
 #endif
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
 #include "ggml-vulkan-dsv41-radv.h"
 #endif
 
@@ -2451,7 +2451,7 @@ static bool ggml_vk_moe_vec_shader(const vk_device & device, ggml_type type, siz
 
 static constexpr uint32_t matmul_fp16_vector_width = 8;
 
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
 // [TAG_DSV41_KV_GGML_RADV] Validate the actual physical device before vkCreateDevice.
 static bool ggml_vk_dsv41_radv(const vk_device & device, size_t index, size_t number, size_t count,
                                const std::vector<vk::ExtensionProperties> & extensions) {
@@ -2494,7 +2494,7 @@ bool dsv41_vk::radv_counts(ggml_backend_t backend, uint32_t (&counts)[5]) {
 
 #ifdef GGML_VULKAN_DSV41_KV_TEST
 static bool ggml_vk_dsv41_device(const vk_device & device) {
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
     if (device->dsv41_radv) return !device->device_lost.load();
 #endif
     return device->properties.deviceType == vk::PhysicalDeviceType::eCpu &&
@@ -6238,7 +6238,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->shader_int64 = device_features2.features.shaderInt64;
         // Disable BDA on MoltenVK due to https://github.com/KhronosGroup/MoltenVK/issues/2876
         device->buffer_device_address = vk12_features.bufferDeviceAddress && device->driver_id != vk::DriverId::eMoltenvk;
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
         if (dsv41_vk::radv_environment()) {
             if (!ggml_vk_dsv41_radv(device, idx, dev_num, physical_devices.size(), ext_props)) {
                 dsv41_vk::refuse_radv("device");
@@ -9875,7 +9875,7 @@ static bool ggml_vk_dsv41_supported(const vk_device & device, const ggml_tensor 
             return false;
         }
     }
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
     if (device->dsv41_radv) {
         if (!work->buffer->context) return false;
         const auto & buf = static_cast<const ggml_backend_vk_buffer_context *>(work->buffer->context)->dev_buffer;
@@ -9912,7 +9912,7 @@ static void ggml_vk_dsv41_dispatch(ggml_backend_vk_context * ctx, vk_context & c
                            op == score ? args.rows : op == rank64 ? 1u : args.picks;
         ggml_vk_dispatch_pipeline(ctx, compute, pipeline, {src, cache, aux, dst}, args,
                                   {x+1, op == pack ? 1u : args.tokens+1, 1});
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
         if (ctx->device->dsv41_radv) ++ctx->device->dsv41_counts[op];
 #endif
     };
@@ -9922,7 +9922,7 @@ static void ggml_vk_dsv41_dispatch(ggml_backend_vk_context * ctx, vk_context & c
     }
     auto barrier = [&]() {
         ggml_vk_sync_buffers(ctx, compute);
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
         if (ctx->device->dsv41_radv) ++ctx->device->dsv41_counts[4];
 #endif
     };

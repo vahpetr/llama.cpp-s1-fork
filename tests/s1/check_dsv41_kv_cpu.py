@@ -244,9 +244,9 @@ if __name__ == "__main__":
         raise SystemExit("Requires assertions and a little-endian host")
     if len(sys.argv) == 3 and sys.argv[1] == "--codec":
         result = codec(sys.argv[2])
-    elif sys.argv[1:] in (["--graph"], ["--graph", "--s1-kv-d512"]):
+    elif sys.argv[1:] in (["--graph"], ["--graph", "--dsv41-kv-d512"], ["--graph", "--s1-kv-d512"]):
         width = 512 if len(sys.argv) == 3 else 64
         result = {name: verify(name, width) for name in ("quant", "s1")}
     else:
-        raise SystemExit("Expected --codec BINARY or --graph [--s1-kv-d512]")
+        raise SystemExit("Expected --codec BINARY or --graph [--dsv41-kv-d512]")
     print(json.dumps(result, indent=2, allow_nan=False))

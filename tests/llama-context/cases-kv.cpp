@@ -869,7 +869,7 @@ struct case_skipped_rows : ctx_test {
         if (llama_arch_from_string(arch_name) != LLM_ARCH_DEEPSEEK41) {
             return "requires DeepSeek V4.1";
         }
-        return llama_model_n_layer(mr.model) < 7 ? "use --s1-skipped-rows for top-k reuse after the last KV source" : "";
+        return llama_model_n_layer(mr.model) < 7 ? "use --dsv41-skipped-rows for top-k reuse after the last KV source" : "";
     }
 
     case_result run(model_run & mr) const override {

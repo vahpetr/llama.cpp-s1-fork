@@ -2,6 +2,7 @@
 
 // [TAG_DSV41_KV_GGML_RADV] Private to the test library and its single hardware runner.
 #include "ggml-vulkan-dsv41.h"
+#include "ggml-vulkan-options.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -19,7 +20,7 @@ inline bool radv_environment() {
         return found && !std::strcmp(found, value);
     };
     if (geteuid() == 0 || !exact("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/radeon_icd.json") ||
-        !exact("GGML_VK_VISIBLE_DEVICES", "0") || !exact("GGML_VK_S1_STRICT_GTT", "1")) {
+        !exact("GGML_VK_VISIBLE_DEVICES", "0") || !ggml_vk_options::strict_uma_heap_split().enabled) {
         return false;
     }
     for (const char * name : {"VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_INSTANCE_LAYERS",

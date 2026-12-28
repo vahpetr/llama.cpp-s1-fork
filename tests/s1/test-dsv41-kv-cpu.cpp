@@ -350,7 +350,7 @@ void hybrid(const char * src, const char * dst) {
 
 int main(int argc, char ** argv) {
     try {
-        const bool wide = argc == 4 && !strcmp(argv[3], "--s1-kv-d512");
+        const bool wide = argc == 4 && (!strcmp(argv[3], "--dsv41-kv-d512") || !strcmp(argv[3], "--s1-kv-d512"));
         check(argc == 3 || wide, "args");
         check(!strcmp(argv[2], "1") || !strcmp(argv[2], "2"), "threads");
         const int threads = argv[2][0] - '0';

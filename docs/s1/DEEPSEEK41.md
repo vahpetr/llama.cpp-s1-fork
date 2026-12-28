@@ -53,8 +53,8 @@ Only the seven-layer export exercises top-k reuse after the last KV source.
     ' arch.log
     mkdir native six seven
     "$bin/test-llama-archs" -a deepseek41 -s 1 -o native
-    "$bin/test-llama-archs" -a deepseek41 -s 1 -o six --s1-engram
-    "$bin/test-llama-archs" -a deepseek41 -s 1 -o seven --s1-skipped-rows
+    "$bin/test-llama-archs" -a deepseek41 -s 1 -o six --dsv41-engram
+    "$bin/test-llama-archs" -a deepseek41 -s 1 -o seven --dsv41-skipped-rows
     check_context_case() {
         "$bin/test-llama-context" -m "$1/deepseek41-moe.gguf" --test "^$2$" \
             -ngl 0 -fa on -t 1 -tb 1 -s 1 --logs "$1-$2.detail" 2>&1 | strip_test_colors | tee "$1-$2.log"
@@ -66,7 +66,7 @@ Only the seven-layer export exercises top-k reuse after the last KV source.
     check_context_case native baseline 1 0
     check_context_case six baseline 1 0
     check_context_case six skipped_rows 0 1
-    grep -Fxq 'skipped_rows  SKIP  use --s1-skipped-rows for top-k reuse after the last KV source' six-skipped_rows.log
+    grep -Fxq 'skipped_rows  SKIP  use --dsv41-skipped-rows for top-k reuse after the last KV source' six-skipped_rows.log
     check_context_case seven skipped_rows 1 0
     grep -Fxq 'skipped_rows  OK' seven-skipped_rows.log
 )

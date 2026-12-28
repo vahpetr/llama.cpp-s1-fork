@@ -4,11 +4,11 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 
 | Patch | Setting | Default | Use |
 | --- | --- | --- | --- |
-| 0565 | `--s1-engram` | off | Only for `test-llama-archs -a deepseek41 -o <dir>`. |
+| 0565 | `--dsv41-engram` | off | Only for `test-llama-archs -a deepseek41 -o <dir>`. |
 | 0566 | `LLAMA_MOE_CACHE_BANK_BYTES` | `0` | Positive decimal bytes limit each bank tensor. The device must report a tensor limit. `--moe-cache-mib` sets the total budget. |
 | 0567 | `LLAMA_MOE_CACHE_COST`, `LLAMA_MOE_CACHE_COST_TRACE` | `off`, unset | `shadow` retains ClassLRU and `active` can replace victims. Both need fixed banks, `LLAMA_MOE_CACHE_IN_GRAPH=0`, zero CPU share and one eligible direct reader. For synthetic data only, set the trace mode to `synthetic`, `LLAMA_MOE_CACHE_WARMUP=0` and `LLAMA_MOE_CACHE_TRACE` to a new path. This creates a `.cost` sidecar. |
 | 0569 | `LLAMA_MOE_CACHE_COST` | `off` | Extends 0567 without a new switch. Larger miss sets and multi-token lookups retain ClassLRU. Synthetic `.cost` files now use `MCOST2`. |
-| #34914 | `--s1-skipped-rows` | off | Export a seven-layer fixture with `test-llama-archs -a deepseek41 -o <dir>`. Incompatible with `--s1-engram` and `--kv-shift`. The runtime fix has no switch. |
+| #34914 | `--dsv41-skipped-rows` | off | Export a seven-layer fixture with `test-llama-archs -a deepseek41 -o <dir>`. Incompatible with `--dsv41-engram` and `--kv-shift`. The runtime fix has no switch. |
 | 0567 / 0569 | `test-moe-cost --synthetic-trace`, `--multi-trace` | off | [Check synthetic cache decisions](#synthetic-traces) with Python 3.10+ on Linux. |
 | 0577 | `LLAMA_MOE_CACHE_DIRECT_HOST` | unset | Only `1` selects aligned CPU staging for Linux Vulkan fixed banks. Request direct reads separately with `LLAMA_MOE_CACHE_DIRECT_IO=1`. Check the [stage and final read total](DEEPSEEK41.md#linux-vulkan-direct-reads) to rule out fallback. |
 | 0578 / 0596 | `GGML_VK_FA_FORCE_SCALAR` | unset | Only `1` selects scalar Flash Attention for [one masked D512 query on RADV](DEEPSEEK41.md#masked-vulkan-attention), device `1002:1586`, cooperative matrix version 1. See [older spellings and conflicts](DEEPSEEK41.md#vulkan-option-names). |
@@ -17,7 +17,7 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 | 0582 | `LLAMA_MOE_CACHE_PREAD_VERSION` | unset | Requires `LLAMA_MOE_CACHE_PREAD_FD`. Unset or `1` keeps version 1. Only `2` enables [file boundary records](#version-2-file-boundaries). |
 | 0584 | `LLAMA_MOE_CACHE_DRAIN_FD` | unset | An inherited [private control socket](DRAIN.md) can pause new direct expert reads. Requires version 2 and a controller that verifies two clean scans. |
 | 0585 | `LLAMA_DSV41_KV_CPU` | unset | [CPU experiment](KV_CPU.md) with `packed` storage or the `qdq` control. Fixed context 256, one sequence, no saved states. |
-| 0586 | `--s1-kv-d512` | off | Select [synthetic D512](KV_CPU.md#synthetic-graph-check) in the Engram exporter, CPU probe and checker. The default test shape is D64. |
+| 0586 | `--dsv41-kv-d512` | off | Select [synthetic D512](KV_CPU.md#synthetic-graph-check) in the Engram exporter, CPU probe and checker. The default test shape is D64. |
 | 0587 | `--cpu`, `--lavapipe` | manual | [Standalone test](KV_SHADER.md#reproduce) only. Both modes use synthetic arrays. |
 | 0588 | `GGML_VULKAN_DSV41_KV_TEST` | `OFF` | CMake option for a [software Vulkan graph test](KV_SHADER.md#optional-ggml-graph-test-on-lavapipe). Run the test with `--ggml-lavapipe`. There is no model switch. |
 | 0589 | `LLAMA_MOE_CACHE_SHADOW_BANKS` | unset | Only `1` enables [four independent bank simulations](BANK_SHADOW.md). Use the [controlled host profile](#bank-comparison-on-one-route). |
@@ -43,13 +43,13 @@ Report projected useful bytes separately from aligned reads. The projections can
 
 ## Skipped rows
 
-The default DeepSeek 4.1 export and `--s1-engram` each produce six layers.
+The default DeepSeek 4.1 export and `--dsv41-engram` each produce six layers.
 Use a fresh directory for the seven-layer export because all three write `deepseek41-moe.gguf`.
 Generate it once with the test commit, then run the context test with each CPU build.
 
 ```sh
 fixture=$(mktemp -d)
-build/bin/test-llama-archs -a deepseek41 -s 1 --s1-skipped-rows -o "$fixture"
+build/bin/test-llama-archs -a deepseek41 -s 1 --dsv41-skipped-rows -o "$fixture"
 LLAMA_DSV41_SPARSE=1 GGML_SCHED_DEBUG_REALLOC=1 build/bin/test-llama-context \
     -m "$fixture/deepseek41-moe.gguf" --test '^skipped_rows$' -ngl 0 -fa on -t 1 -tb 1
 ```

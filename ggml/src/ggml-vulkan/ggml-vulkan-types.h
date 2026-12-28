@@ -2,6 +2,18 @@
 
 #include "ggml-vulkan.h"
 
+// Keep older out-of-tree diagnostic builds on the same device layout.
+#if defined(S1_KV_GGML_RADV)
+#if defined(DSV41_KV_TEST_GRAPH_RADV) && (DSV41_KV_TEST_GRAPH_RADV + 0) != (S1_KV_GGML_RADV + 0)
+#error "Conflicting definitions for DSV41_KV_TEST_GRAPH_RADV"
+#elif !defined(DSV41_KV_TEST_GRAPH_RADV)
+#define DSV41_KV_TEST_GRAPH_RADV S1_KV_GGML_RADV
+#endif
+#endif
+#if defined(DSV41_KV_TEST_GRAPH_RADV) && DSV41_KV_TEST_GRAPH_RADV != 1
+#error "The RADV graph diagnostic requires DSV41_KV_TEST_GRAPH_RADV=1"
+#endif
+
 #include <vulkan/vulkan_core.h>
 
 #if defined(GGML_VULKAN_RUN_TESTS) || defined(GGML_VULKAN_CHECK_RESULTS)
@@ -1148,7 +1160,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_mask_f32;
 #ifdef GGML_VULKAN_DSV41_KV_TEST
     vk_pipeline pipeline_dsv41_kv[4];
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
     bool dsv41_radv = false;
     std::atomic<uint32_t> dsv41_counts[5] {};
 #endif

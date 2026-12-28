@@ -149,21 +149,54 @@ struct example {
     }
 };
 
-#if defined(S1_DSV41_KV_RADV) && (S1_DSV41_KV_RADV != 1 || defined(S1_KV_GGML) || defined(S1_LVP))
+// Map existing standalone compiler invocations before selecting a runner.
+#if defined(S1_KV_GGML_RADV)
+#if defined(DSV41_KV_TEST_GRAPH_RADV) && (DSV41_KV_TEST_GRAPH_RADV + 0) != (S1_KV_GGML_RADV + 0)
+#error "Conflicting definitions for DSV41_KV_TEST_GRAPH_RADV"
+#elif !defined(DSV41_KV_TEST_GRAPH_RADV)
+#define DSV41_KV_TEST_GRAPH_RADV S1_KV_GGML_RADV
+#endif
+#endif
+#if defined(S1_KV_GGML)
+#if defined(DSV41_KV_TEST_GRAPH) && (DSV41_KV_TEST_GRAPH + 0) != (S1_KV_GGML + 0)
+#error "Conflicting definitions for DSV41_KV_TEST_GRAPH"
+#elif !defined(DSV41_KV_TEST_GRAPH)
+#define DSV41_KV_TEST_GRAPH S1_KV_GGML
+#endif
+#endif
+#if defined(S1_DSV41_KV_RADV)
+#if defined(DSV41_KV_TEST_RADV) && (DSV41_KV_TEST_RADV + 0) != (S1_DSV41_KV_RADV + 0)
+#error "Conflicting definitions for DSV41_KV_TEST_RADV"
+#elif !defined(DSV41_KV_TEST_RADV)
+#define DSV41_KV_TEST_RADV S1_DSV41_KV_RADV
+#endif
+#endif
+#if defined(S1_LVP)
+#if defined(DSV41_KV_TEST_LAVAPIPE) && (DSV41_KV_TEST_LAVAPIPE + 0) != (S1_LVP + 0)
+#error "Conflicting definitions for DSV41_KV_TEST_LAVAPIPE"
+#elif !defined(DSV41_KV_TEST_LAVAPIPE)
+#define DSV41_KV_TEST_LAVAPIPE S1_LVP
+#endif
+#endif
+
+#if defined(DSV41_KV_TEST_GRAPH) && defined(DSV41_KV_TEST_LAVAPIPE)
+#error "Choose one standalone or GGML graph runner"
+#endif
+#if defined(DSV41_KV_TEST_RADV) && (DSV41_KV_TEST_RADV != 1 || defined(DSV41_KV_TEST_GRAPH) || defined(DSV41_KV_TEST_LAVAPIPE))
 #error "The physical diagnostic requires its own build"
 #endif
-#if defined(S1_KV_GGML_RADV) && (S1_KV_GGML_RADV != 1 || !defined(S1_KV_GGML) || defined(S1_LVP))
+#if defined(DSV41_KV_TEST_GRAPH_RADV) && (DSV41_KV_TEST_GRAPH_RADV != 1 || !defined(DSV41_KV_TEST_GRAPH) || defined(DSV41_KV_TEST_LAVAPIPE))
 #error "The RADV graph diagnostic requires its own GGML runner"
 #endif
 // Keep existing refusal diagnostics stable for the software builds.
 #line 152
-#if defined(S1_KV_GGML)
+#if defined(DSV41_KV_TEST_GRAPH)
 #include "dsv41-kv-ggml.h"
-#elif defined(S1_LVP) || defined(S1_DSV41_KV_RADV)
+#elif defined(DSV41_KV_TEST_LAVAPIPE) || defined(DSV41_KV_TEST_RADV)
 #include "dsv41-kv-lvp.h"
 #endif
 
-#if defined(S1_LVP) || defined(S1_KV_GGML) || defined(S1_DSV41_KV_RADV)
+#if defined(DSV41_KV_TEST_LAVAPIPE) || defined(DSV41_KV_TEST_GRAPH) || defined(DSV41_KV_TEST_RADV)
 
 static void check_case(runner & vk, const example & e) {
     const auto & p = e.p;
@@ -264,18 +297,18 @@ int main(int argc, char ** argv) {
     const uint one = 1u;
     REQUIRE(argc == 2 && bits(1.0f) == 0x3f800000u && *reinterpret_cast<const unsigned char *>(&one)==1);
     verify_math();
-#if defined(S1_KV_GGML_RADV)
+#if defined(DSV41_KV_TEST_GRAPH_RADV)
     REQUIRE(!std::strcmp(argv[1],"--ggml-radv"));
     runner vk;
-#elif defined(S1_KV_GGML)
+#elif defined(DSV41_KV_TEST_GRAPH)
 #line 260
     REQUIRE(!std::strcmp(argv[1],"--ggml-lavapipe"));
     runner vk;
-#elif defined(S1_DSV41_KV_RADV)
+#elif defined(DSV41_KV_TEST_RADV)
 #line 263
     REQUIRE(!std::strcmp(argv[1],"--physical"));
     runner vk;
-#elif defined(S1_LVP)
+#elif defined(DSV41_KV_TEST_LAVAPIPE)
 #line 263
     REQUIRE(!std::strcmp(argv[1],"--lavapipe"));
     runner vk;
@@ -285,17 +318,17 @@ int main(int argc, char ** argv) {
 #endif
     for (uint w : {64u,512u}) for (uint pad : {0u,3u}) {
         example e(w,pad);
-#if defined(S1_LVP) || defined(S1_KV_GGML) || defined(S1_DSV41_KV_RADV)
+#if defined(DSV41_KV_TEST_LAVAPIPE) || defined(DSV41_KV_TEST_GRAPH) || defined(DSV41_KV_TEST_RADV)
         check_case(vk,e);
 #endif
-#ifdef S1_KV_GGML
+#ifdef DSV41_KV_TEST_GRAPH
         vk.integrated(e);
 #endif
         std::printf("width=%u pad=%u keys=%u queries=%u scores=%u selected=%u cache=%zu result=%zu\n",
                     w,pad,e.p.rows,e.p.tokens*e.p.heads,e.mask_words,e.p.tokens*e.p.picks,
                     e.b.cache.size()*4,e.b.dst.size()*4);
     }
-#if defined(S1_LVP) || defined(S1_KV_GGML) || defined(S1_DSV41_KV_RADV)
+#if defined(DSV41_KV_TEST_LAVAPIPE) || defined(DSV41_KV_TEST_GRAPH) || defined(DSV41_KV_TEST_RADV)
     vk.finish();
 #endif
     std::puts("verified");

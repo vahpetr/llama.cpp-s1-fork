@@ -47,7 +47,9 @@ python3 -IB tests/s1/check_dsv41_kv_cpu.py --codec "$work/codec"
 
 A static CPU build exposes the internal buffers to the manual test. Use a fresh build directory.
 The [six-layer Engram export](DEEPSEEK41.md#linux-cpu-checks) supplies both fixtures.
-Adding `--s1-kv-d512` selects the larger attention geometry in the generator, probe and checker.
+Adding `--dsv41-kv-d512` selects the larger attention geometry in the generator, probe and checker.
+The generator also accepts the previous spellings `--s1-engram`, `--s1-skipped-rows`
+and `--s1-kv-d512`. The probe and checker accept both spellings of the D512 option.
 The probe verifies the loaded shape before running any graph.
 
 | Profile | Q heads | KV heads | K and V width | RoPE | Output groups | SWA | Index | Candidate block |
@@ -82,12 +84,12 @@ No checkpoint or tokenizer download is required.
     printf 'Synthetic outputs in %s\n' "$dir"
     for width in 64 512; do
         options=()
-        if [ "$width" = 512 ]; then options=(--s1-kv-d512); fi
+        if [ "$width" = 512 ]; then options=(--dsv41-kv-d512); fi
         mkdir "$dir/$width"
         cd "$dir/$width"
         mkdir s1 quant
         env -i PATH="$PATH" LC_ALL=C OMP_NUM_THREADS=1 TEST_ARG_HARDWARE_CONCURRENCY=1 \
-            "$bin/test-llama-archs" -a deepseek41 -s 1 --s1-engram "${options[@]}" -o s1
+            "$bin/test-llama-archs" -a deepseek41 -s 1 --dsv41-engram "${options[@]}" -o s1
         for threads in 1 2; do
             for model in s1 quant; do
                 label=$model

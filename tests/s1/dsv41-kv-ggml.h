@@ -7,7 +7,7 @@
 #include <cerrno>
 #include <unistd.h>
 
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
 #include "ggml-vulkan-dsv41-radv.h"
 #endif
 
@@ -18,7 +18,7 @@ struct runner {
     uint cpu_refused = 0;
 
     runner() {
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
         if (!dsv41_vk::radv_environment()) dsv41_vk::refuse_radv("environment");
         REQUIRE(ggml_backend_vk_get_device_count() == 1);
         backend = ggml_backend_vk_init(0);
@@ -183,7 +183,7 @@ struct runner {
         }
         REQUIRE(cpu_refused == 0);
         std::puts("single=100 chain=8 cpu_fallback=0");
-#ifdef S1_KV_GGML_RADV
+#ifdef DSV41_KV_TEST_GRAPH_RADV
         uint32_t counts[5];
         REQUIRE(dsv41_vk::radv_counts(backend,counts));
         uint32_t total = 0;
