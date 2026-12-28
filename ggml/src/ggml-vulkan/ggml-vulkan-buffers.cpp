@@ -1,6 +1,7 @@
 #include "ggml-vulkan-common.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
@@ -50,8 +51,92 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
     return indices;
 }
 
+// [TAG_VK_S1_STRICT_GTT] Process-wide diagnostic, only for Vulkan device buffers.
+// The C backend can retry a null buffer on another backend. End this opt-in
+// experiment on failure, without unwinding through C or producing a core.
+namespace s1_gtt {
+constexpr uint64_t cutoff = uint64_t(1) << 31;
+
+[[noreturn]] static void deny(const char * reason) {
+    std::fprintf(stderr, "s1_gtt denied=%s\n", reason);
+    std::fflush(stderr);
+    std::_Exit(3);
+}
+
+static bool enabled() {
+    const char * value = std::getenv("GGML_VK_S1_STRICT_GTT");
+    if (!value) {
+        return false;
+    }
+    if (value[0] != '1' || value[1] != '\0') {
+        deny("option");
+    }
+    for (const char * name : {"GGML_VK_PREFER_HOST_MEMORY", "GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM",
+                              "GGML_VK_ALLOW_SYSMEM_FALLBACK", "GGML_VK_ENABLE_MEMORY_PRIORITY", "GGML_VK_KEEPALIVE"}) {
+        if (std::getenv(name)) {
+            deny("conflict");
+        }
+    }
+    return true;
+}
+
+static void check(const vk_device & dev) {
+    // IQ grids are created before dev->idx is assigned. Check the sole visible index.
+    if (!dev || vk_instance.multi_device || vk_instance.device_indices.size() != 1 || vk_instance.device_indices[0] != 0 ||
+        !dev->uma || dev->properties.deviceType != vk::PhysicalDeviceType::eIntegratedGpu ||
+        dev->vendor_id != 0x1002 || dev->properties.deviceID != 0x1586 ||
+        dev->driver_id != vk::DriverId::eMesaRadv || dev->device_lost.load()) {
+        deny("device");
+    }
+    if (!dev->buffer_device_address) {
+        deny("bda");
+    }
+}
+
+static uint32_t select_type(size_t size, const vk::PhysicalDeviceMemoryProperties & props, const vk::MemoryRequirements & req) {
+    if (req.size < size || !req.alignment || props.memoryTypeCount > VK_MAX_MEMORY_TYPES ||
+        props.memoryHeapCount > VK_MAX_MEMORY_HEAPS) {
+        deny("requirements");
+    }
+    // The usual UMA preferences are 7, 1, 6. Only the last can be nonlocal.
+    // Preserve driver order for large buffers. Require caching through 2 GiB.
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+        const auto & type = props.memoryTypes[i];
+        const uint32_t flags = static_cast<VkMemoryPropertyFlags>(type.propertyFlags);
+        if (!(req.memoryTypeBits & (1u << i)) || type.heapIndex >= props.memoryHeapCount ||
+            !(flags == 14 || (size > cutoff && flags == 6))) {
+            continue;
+        }
+        const auto & heap = props.memoryHeaps[type.heapIndex];
+        if (!(heap.flags & vk::MemoryHeapFlagBits::eDeviceLocal) && heap.size >= req.size) {
+            return i;
+        }
+    }
+    deny("type");
+}
+
+static void record(const vk_buffer & buf, const vk::PhysicalDeviceMemoryProperties & props,
+                   const vk::MemoryRequirements & req, uint32_t index) {
+    if (!buf->ptr || !buf->bda_addr || index != select_type(buf->size, props, req) ||
+        buf->memory_property_flags != props.memoryTypes[index].propertyFlags) {
+        deny("binding");
+    }
+    const auto heap = props.memoryTypes[index].heapIndex;
+    static std::mutex mutex;
+    static unsigned count = 0;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (++count > 4096 ||
+        std::fprintf(stderr, "s1_gtt n=%u mode=%s size=%zu req=%llu mask=%u type=%u flags=%u heap=%u hf=%u bda=1 map=1\n",
+                     count, buf->size <= cutoff ? "forced" : "large", buf->size, (unsigned long long) req.size,
+                     req.memoryTypeBits, index, static_cast<VkMemoryPropertyFlags>(buf->memory_property_flags),
+                     heap, static_cast<VkMemoryHeapFlags>(props.memoryHeaps[heap].flags)) < 0 || std::fflush(stderr)) {
+        deny("journal");
+    }
+}
+} // namespace s1_gtt
+
 static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
-                                       void *import_ptr = nullptr) {
+                                       void *import_ptr = nullptr, bool strict_gtt = false) {
     VK_LOG_DEBUG("ggml_vk_create_buffer(" << device->name << ", " << size << ", " << to_string(req_flags_list.begin()[0]) << ", " << to_string(req_flags_list.begin()[req_flags_list.size()-1]) << ")");
     if (size > device->max_buffer_size) {
         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
@@ -100,7 +185,15 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         mem_flags_info.setPNext(&mem_priority_info);
     }
 
-    if (import_ptr) {
+    uint32_t gtt_index = 0;
+    if (strict_gtt) {
+        if (import_ptr || mem_req.size > device->max_memory_allocation_size) {
+            s1_gtt::deny("requirements");
+        }
+        gtt_index = s1_gtt::select_type(size, mem_props, mem_req);
+        buf->device_memory = device->device.allocateMemory({ mem_req.size, gtt_index, &mem_flags_info });
+        buf->memory_property_flags = mem_props.memoryTypes[gtt_index].propertyFlags;
+    } else if (import_ptr) {
         vk::MemoryHostPointerPropertiesEXT host_pointer_props;
         try {
             host_pointer_props = device->device.getMemoryHostPointerPropertiesEXT(vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, import_ptr);
@@ -201,6 +294,9 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         buf->bda_addr = device->device.getBufferAddress(addressInfo);
     }
 
+    if (strict_gtt) {
+        s1_gtt::record(buf, mem_props, mem_req, gtt_index);
+    }
     device->memory_logger->log_allocation(buf, size);
 
     return buf;
@@ -217,6 +313,16 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
 }
 
 vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+    static const bool strict_gtt = s1_gtt::enabled();
+    if (strict_gtt) {
+        try {
+            s1_gtt::check(device);
+            return ggml_vk_create_buffer(device, size,
+                {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent}, nullptr, true);
+        } catch (...) {
+            s1_gtt::deny("vulkan");
+        }
+    }
     vk_buffer buf;
     try {
         if (device->prefer_host_memory) {
