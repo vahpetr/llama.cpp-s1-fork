@@ -924,6 +924,11 @@ void process_shaders() {
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
+#ifdef GGML_VULKAN_DSV41_KV
+    string_to_spv("dsv41_cache_store", "dsv41-cache.comp", {{"OP", "1"}});
+    string_to_spv("dsv41_cache_query", "dsv41-cache.comp", {{"OP", "2"}});
+    string_to_spv("dsv41_cache_gather", "dsv41-cache.comp", {{"OP", "4"}});
+#endif
 #ifdef GGML_VULKAN_DSV41_KV_TEST
     string_to_spv("dsv41_kv_pack",   "dsv41-kv.comp", {{"OP", "0"}});
     string_to_spv("dsv41_kv_score",  "dsv41-kv.comp", {{"OP", "1"}});
@@ -983,6 +988,10 @@ void process_shaders() {
             li_dict.insert({{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV4", "vec4"}});
         }
         string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict, fp16);
+#ifdef GGML_VULKAN_DSV41_KV
+        li_dict["DSV41_CACHE"] = "1";
+        string_to_spv("dsv41_cache_score", "lightning_indexer.comp", li_dict, fp16);
+#endif
     }
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));

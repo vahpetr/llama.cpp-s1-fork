@@ -104,9 +104,9 @@ public:
                      uint32_t   n_rs_seq,
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
-        std::shared_ptr<llama_dsv41_cpu> cpu);
+        std::shared_ptr<llama_dsv41_kv> cpu);
 
-    const std::shared_ptr<llama_dsv41_cpu> cpu;
+    const std::shared_ptr<llama_dsv41_kv> cpu;
 
     ~llama_kv_cache_dsv4() = default;
 
@@ -405,7 +405,7 @@ public:
     uint32_t get_n_rs_seq() const;
 
     int32_t get_comp_read_layer(int32_t il) const;
-    llama_dsv41_cpu * cpu_kv() const { return kv->cpu.get(); }
+    llama_dsv41_kv * cpu_kv() const { return kv->cpu.get(); }
 
 private:
     size_t i_next = 0;

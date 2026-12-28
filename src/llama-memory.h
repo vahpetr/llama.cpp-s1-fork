@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "ggml-dsv41-kv.h"
 #include "llama-graph.h"
 
 #include <map>
@@ -15,11 +16,14 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
-// Shared by the CPU graph callbacks and the checked context. One task per codec node.
-struct llama_dsv41_cpu {
+// Shared across graph rebuilds. A codec error permanently invalidates the context.
+struct llama_dsv41_kv {
     int width;
     bool packed;
     bool failed = false;
+    bool vulkan = false;
+    ggml_dsv41::graph vk;
+    uint32_t expected[ggml_dsv41::counters] = {};
 };
 
 struct llama_memory_params {
@@ -36,7 +40,7 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
-    std::shared_ptr<llama_dsv41_cpu> dsv41_cpu = nullptr;
+    std::shared_ptr<llama_dsv41_kv> dsv41_kv = nullptr;
 };
 
 // the tensor contexts and backend buffers of a memory instance

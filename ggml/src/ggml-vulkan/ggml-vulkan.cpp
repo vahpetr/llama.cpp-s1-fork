@@ -1,4 +1,7 @@
 #include "ggml-vulkan-common.h"
+#ifdef GGML_VULKAN_DSV41_KV
+#include "ggml-dsv41-kv.h"
+#endif
 
 #ifdef GGML_VULKAN_DSV41_KV_TEST
 #include "ggml-vulkan-dsv41.h"
@@ -5121,6 +5124,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_gated_linear_attn_f32, "gated_linear_attn_f32", gated_linear_attn_f32_len, gated_linear_attn_f32_data, "main", 6, sizeof(vk_op_gated_linear_attn_push_constants), {1, 1, 1}, {}, 1);
 
+#ifdef GGML_VULKAN_DSV41_KV
+    {
+        const auto simple = [&](int id, const char * name, size_t size, const char * data) {
+            ggml_vk_create_pipeline(device, device->pipeline_dsv41_cache[id], name, size, data,
+                                    "main", 5, 3*sizeof(uint32_t), {1, 1, 1}, {}, 1);
+        };
+        simple(ggml_dsv41::store, "dsv41_cache_store", dsv41_cache_store_len, dsv41_cache_store_data);
+        simple(ggml_dsv41::query, "dsv41_cache_query", dsv41_cache_query_len, dsv41_cache_query_data);
+        simple(ggml_dsv41::gather, "dsv41_cache_gather", dsv41_cache_gather_len, dsv41_cache_gather_data);
+        ggml_vk_create_pipeline(device, device->pipeline_dsv41_cache[ggml_dsv41::score], "dsv41_cache_score",
+                device->fp16 ? dsv41_cache_score_len : dsv41_cache_score_fp32_len,
+                device->fp16 ? dsv41_cache_score_data : dsv41_cache_score_fp32_data,
+                "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1},
+                {(uint32_t) GGML_TYPE_F32, fa_block_bytes(GGML_TYPE_F32)}, 1);
+    }
+#endif
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         const size_t li_len  = device->fp16 ? lightning_indexer_f32_len  : lightning_indexer_f32_fp32_len;
@@ -9817,6 +9836,104 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
 
+#ifdef GGML_VULKAN_DSV41_KV
+// Backend credential is the callback itself. If the scheduler ever assigns
+// one of these nodes to a CPU, the enclosing decode fails on synchronization.
+static void ggml_vk_cache_refuse_cpu(ggml_tensor *, int ith, int, void * data) {
+    if (ith == 0 && data) {
+        *static_cast<uint32_t *>(data) = 1;
+    }
+}
+
+static bool ggml_vk_cache_node(const ggml_tensor * t) {
+    ggml_custom_op_params op;
+    memcpy(&op, t->op_params, sizeof(op));
+    return t->op == GGML_OP_CUSTOM && op.fun == ggml_vk_cache_refuse_cpu && op.n_tasks == 1 && op.userdata;
+}
+
+static bool ggml_vk_cache_supported(const vk_device & device, const ggml_tensor * t) {
+    using namespace ggml_dsv41;
+    const int id = t->op_params[GGML_INTERNAL_OP_PARAMS];
+    const auto & limits = device->properties.limits;
+    if (id < store || id > gather || !device->pipeline_dsv41_cache[id] ||
+        limits.maxComputeWorkGroupInvocations < 256 || limits.maxComputeWorkGroupSize[0] < 256 ||
+        limits.maxComputeWorkGroupCount[0] < 8192 || limits.maxComputeWorkGroupCount[1] < 32 ||
+        !ggml_vk_lightning_indexer_shmem_support(device)) return false;
+
+    const auto valid = [&](const ggml_tensor * a) {
+        return a && ggml_is_contiguous(a) && !a->view_offs && ggml_nbytes(a) <= limits.maxStorageBufferRange;
+    };
+    const int last = id == score ? 4 : id == query ? 1 : 3;
+    if (!valid(t) || t->src[last + 1]) return false;
+    for (int i = 0; i <= last; ++i) {
+        if (!valid(t->src[i])) return false;
+    }
+    const auto * a = t->src[0];
+    const auto * b = t->src[1];
+    const auto * c = t->src[2];
+    const auto * status = t->src[last];
+    const auto storage = [](const ggml_tensor * k) {
+        return (k->type == GGML_TYPE_I32 && k->ne[0] == packed_words) ||
+               (k->type == GGML_TYPE_F32 && k->ne[0] == restored_width);
+    };
+    const auto shape = [](const ggml_tensor * x, ggml_type ty, int64_t w, int64_t h, int64_t z, int64_t n) {
+        return x->type == ty && x->ne[0] == w && x->ne[1] == h && x->ne[2] == z && x->ne[3] == n;
+    };
+    if (!shape(status, GGML_TYPE_I32, counters, 1, 1, 1)) return false;
+    if (id == store) {
+        return t->view_src == a && ggml_are_same_shape(t, a) && t->type == a->type && storage(a) &&
+               a->ne[1] > 0 && a->ne[1] <= 8192 && a->ne[2] == 1 && a->ne[3] == 1 &&
+               b->ne[2] > 0 && b->ne[2] <= 32 && shape(b, GGML_TYPE_F32, restored_width, 1, b->ne[2], 1) &&
+               c->type == GGML_TYPE_I64 && ggml_nelements(c) == b->ne[2];
+    }
+    if (t->type != GGML_TYPE_F32 || t->view_src) return false;
+    if (id == query || id == score) {
+        if (!shape(a, GGML_TYPE_F32, 128, a->ne[1], a->ne[2], 1) || a->ne[1] < 1 || a->ne[1] > 64 ||
+                a->ne[2] < 1 || a->ne[2] > 32) return false;
+        if (id == query) return ggml_are_same_shape(a, t);
+    }
+    const auto * k = id == score ? b : a;
+    const int64_t n = k->ne[2];
+    if (!storage(k) || k->ne[1] != 1 || k->ne[3] != 1 || n < 2 || n > 8192 || n % 2) return false;
+    if (id == score) {
+        return shape(t, GGML_TYPE_F32, n, a->ne[2], 1, 1) &&
+               shape(c, GGML_TYPE_F32, a->ne[1], a->ne[2], 1, 1) &&
+               shape(t->src[3], GGML_TYPE_F16, n, a->ne[2], 1, 1);
+    }
+    return b->ne[0] >= 1 && b->ne[0] <= n && b->ne[1] >= 1 && b->ne[1] <= 32 &&
+           shape(b, GGML_TYPE_I32, b->ne[0], b->ne[1], 1, 1) &&
+           shape(t, GGML_TYPE_F32, 512, 1, b->ne[0], b->ne[1]) &&
+           shape(c, GGML_TYPE_F16, n, b->ne[1], 1, 1);
+}
+
+static void ggml_vk_cache_dispatch(ggml_backend_vk_context * ctx, vk_context & compute, ggml_tensor * t) {
+    using namespace ggml_dsv41;
+    GGML_ASSERT(ggml_vk_cache_supported(ctx->device, t));
+    const int id = t->op_params[GGML_INTERNAL_OP_PARAMS];
+    // Storage and sticky status are persistent across graphs. The write
+    // also precedes reads through other views of the same physical K.
+    ggml_vk_sync_buffers(ctx, compute);
+    if (id == score) {
+        ggml_vk_lightning_indexer(ctx, compute, t);
+    } else {
+        const auto src = [&](int i) { return ggml_vk_tensor_subbuffer(ctx, t->src[i]); };
+        const ggml_tensor * a = t->src[0];
+        const ggml_tensor * b = t->src[1];
+        const uint32_t x = id == query ? a->ne[1]*a->ne[2] : id == store ? b->ne[2] : b->ne[0];
+        const uint32_t y = id == gather ? b->ne[1] : 1;
+        const uint32_t n = id == store ? a->ne[1] : a->ne[2];
+        const struct { uint32_t stride, rows, picks; } pc = { (uint32_t) a->ne[0], n, x };
+        vk_pipeline & pipeline = ctx->device->pipeline_dsv41_cache[id];
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, compute, pipeline,
+                { src(id == store ? 1 : 0), src(id == store ? 2 : id == query ? 0 : 1),
+                  src(id == query ? 0 : 2), ggml_vk_tensor_subbuffer(ctx, t), src(id == query ? 1 : 3) },
+                pc, { x, y, 1 });
+    }
+    ggml_vk_sync_buffers(ctx, compute);
+}
+#endif
+
 #ifdef GGML_VULKAN_DSV41_KV_TEST
 // [TAG_DSV41_KV_GGML] Only the private builder can supply this callback.
 static void ggml_vk_dsv41_refuse_cpu(ggml_tensor *, int ith, int, void * data) {
@@ -14494,7 +14611,11 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const ggml_tensor * w = dst->src[2];
     const ggml_tensor * m = dst->src[3];
 
-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
+    vk_pipeline pipeline =
+#ifdef GGML_VULKAN_DSV41_KV
+        dst->op == GGML_OP_CUSTOM ? ctx->device->pipeline_dsv41_cache[ggml_dsv41::score] :
+#endif
+        ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -14532,6 +14653,15 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         d_nb1, d_nb3,
     };
 
+#ifdef GGML_VULKAN_DSV41_KV
+    if (dst->op == GGML_OP_CUSTOM) {
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w),
+             ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, dst->src[4])},
+            pc, {n_tiles_kv, n_tiles_t, n_streams});
+        return;
+    }
+#endif
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
         pc, {n_tiles_kv, n_tiles_t, n_streams});
@@ -17233,6 +17363,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_CUSTOM:
+#ifdef GGML_VULKAN_DSV41_KV
+        if (ggml_vk_cache_node(node)) {
+            ggml_vk_cache_dispatch(ctx, compute_ctx, node);
+            break;
+        }
+#endif
 #ifdef GGML_VULKAN_DSV41_KV_TEST
         if (ggml_vk_is_dsv41_probe(node)) {
             ggml_vk_dsv41_dispatch(ctx, compute_ctx, node);
@@ -21068,6 +21204,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_CUSTOM:
             {
+#ifdef GGML_VULKAN_DSV41_KV
+                if (ggml_vk_cache_node(op)) {
+                    return ggml_vk_cache_supported(device, op);
+                }
+#endif
 #ifdef GGML_VULKAN_DSV41_KV_TEST
                 if (ggml_vk_is_dsv41_probe(op)) {
                     dsv41_vk::probe p;
@@ -21443,6 +21584,11 @@ static uint32_t ggml_backend_vk_get_mapped_weight_flags(ggml_backend_t backend, 
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+#ifdef GGML_VULKAN_DSV41_KV
+    if (strcmp(name, ggml_dsv41::callback) == 0) {
+        return (void *) ggml_vk_cache_refuse_cpu;
+    }
+#endif
     if (strcmp(name, "ggml_backend_vk_get_mapped_weight_flags") == 0 ||
         strcmp(name, "ggml_backend_vk_s1_bank_flags") == 0) {
         return (void *) ggml_backend_vk_get_mapped_weight_flags;

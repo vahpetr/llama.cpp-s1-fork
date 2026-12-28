@@ -22,7 +22,7 @@ static bool dsv41_env_on(const char * name) {
 }
 
 // CPU-only experiment. Serialize writes to one sequence. Never throw across a GGML worker.
-static bool dsv41_cpu_storage(const ggml_tensor * t, const llama_dsv41_cpu & cpu) {
+static bool dsv41_cpu_storage(const ggml_tensor * t, const llama_dsv41_kv & cpu) {
     return t->type == (cpu.packed ? GGML_TYPE_I8 : GGML_TYPE_F32) &&
            t->ne[0] == (cpu.packed ? (int) dsv41_cpu::bytes(cpu.width) : cpu.width + 128) &&
            t->ne[1] == 1 && t->ne[2] == 256 && t->ne[3] == 1 && ggml_is_contiguous(t);
@@ -32,7 +32,7 @@ static void dsv41_cpu_write(ggml_tensor * dst, int ith, int, void * context) {
     if (ith != 0) {
         return;
     }
-    auto & cpu = *static_cast<llama_dsv41_cpu *>(context);
+    auto & cpu = *static_cast<llama_dsv41_kv *>(context);
     const auto * src = dst->src[1];
     const auto * idx = dst->src[2];
     if (cpu.failed || !dsv41_cpu_storage(dst, cpu) || src->type != GGML_TYPE_F32 ||
@@ -65,7 +65,7 @@ static void dsv41_cpu_read(ggml_tensor * dst, int ith, int, void * context) {
     if (ith != 0) {
         return;
     }
-    auto & cpu = *static_cast<llama_dsv41_cpu *>(context);
+    auto & cpu = *static_cast<llama_dsv41_kv *>(context);
     const auto * src = dst->src[0];
     const auto * mask = dst->src[1];
     std::memset(dst->data, 0, ggml_nbytes(dst));
@@ -106,7 +106,7 @@ static void dsv41_cpu_query(ggml_tensor * dst, int ith, int, void * context) {
     if (ith != 0) {
         return;
     }
-    auto & cpu = *static_cast<llama_dsv41_cpu *>(context);
+    auto & cpu = *static_cast<llama_dsv41_kv *>(context);
     const auto * src = dst->src[0];
     std::memset(dst->data, 0, ggml_nbytes(dst));
     if (cpu.failed || src->type != GGML_TYPE_F32 || src->ne[0] != 128 || !ggml_is_contiguous(src)) {
@@ -728,7 +728,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     const auto * comp_ctx   = ratio == 2 ? inp_dsv4->mctx->get_csa()       : inp_dsv4->mctx->get_hca();
     const auto * comp_state = ratio == 2 ? inp_dsv4->mctx->get_csa_state() : inp_dsv4->mctx->get_hca_state();
 
-    auto * cpu = inp_dsv4->mctx->cpu_kv();
+    auto * codec = inp_dsv4->mctx->cpu_kv();
+    auto * gpu = codec && codec->vulkan ? &codec->vk : nullptr;
+    auto * cpu = gpu ? nullptr : codec;
     const int32_t rd = inp_dsv4->mctx->get_comp_read_layer(il);
 
     if (ratio != 0) {
@@ -769,7 +771,12 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 comp = rope(comp, ci.state_write_pos, n_embd_head_nope);
 
                 ggml_tensor * row = ggml_concat(ctx0, comp, ik, 0);
-                if (cpu) {
+                if (gpu) {
+                    auto * update = gpu->write(ctx0, comp_ctx->get_k(ctx0, il), row, ci.state_write_idxs);
+                    row = update; // carry an explicit store dependency through all consumers
+                    cb(update, "kv_store", il);
+                    ggml_build_forward_expand(gf, update);
+                } else if (cpu) {
                     ggml_tensor * args[] = { row, ci.state_write_idxs };
                     auto * update = ggml_custom_inplace(ctx0, comp_ctx->get_k(ctx0, il), args, 2, dsv41_cpu_write, 1, cpu);
                     cb(update, "kv_cpu_write", il);
@@ -791,6 +798,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         }
 
         if (rd == il && hparams.dsv41_kv_src[il] != il && comp_row_of[hparams.dsv41_kv_src[il]]) {
+            GGML_ASSERT(!gpu); // the single Vulkan device never needs mirrors
             // first consumer on this device: append the source's new rows to the local mirror
             ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, comp_row_of[hparams.dsv41_kv_src[il]], ci.state_write_idxs, il));
         }
@@ -804,21 +812,32 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         const int64_t n_comp = ci.kq_mask->ne[0];
 
         ggml_tensor * comp_all = comp_ctx->get_k(ctx0, rd);
+        if (gpu) {
+            GGML_ASSERT(n_comp <= comp_all->ne[2] && comp_all->ne[3] == 1);
+            // Keep the entire physical allocation for stores. Score/gather
+            // see the current pad-to-256 view bounded by the causal mask.
+            auto * storage = comp_row_of[rd] ? comp_row_of[rd] : comp_all;
+            comp_all = ggml_view_4d(ctx0, storage, comp_all->ne[0], 1, n_comp, 1,
+                    comp_all->nb[1], comp_all->nb[2], comp_all->nb[2]*n_comp, 0);
+        }
         if (cpu) {
             ggml_tensor * args[] = { comp_all, ci.kq_mask };
             comp_all = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head + n_idx_embd, 1, n_comp, 1,
                     args, 2, dsv41_cpu_read, 1, cpu);
             cb(comp_all, "kv_cpu_read", il);
         }
-        GGML_ASSERT(comp_all->ne[0] == n_embd_head + n_idx_embd && n_comp <= comp_all->ne[2]);
+        GGML_ASSERT(comp_all->ne[0] == (gpu && codec->packed ? ggml_dsv41::packed_words : n_embd_head + n_idx_embd)
+                    && n_comp <= comp_all->ne[2]);
         const int64_t n_stream = comp_all->ne[3];
 
         ggml_tensor * top_k = topk_of[hparams.dsv41_topk_src[il]];
         if (hparams.dsv41_topk_src[il] == il) {
-            ggml_tensor * ik = ggml_view_4d(ctx0, comp_all, n_idx_embd, 1, n_comp, n_stream,
+            // The Vulkan scorer reads both layouts in place. No dense index or K reconstruction.
+            ggml_tensor * ik = gpu ? comp_all : ggml_view_4d(ctx0, comp_all, n_idx_embd, 1, n_comp, n_stream,
                     comp_all->nb[1], comp_all->nb[2], comp_all->nb[3], ggml_row_size(comp_all->type, n_embd_head));
             // the fused indexer reads the strided view in place, the unfused path needs it contiguous; CUDA has no same-type copy of quantized views, so dequantize them
             const bool fused_idx = sparse && ci.kq_mask->type == GGML_TYPE_F16;
+            GGML_ASSERT(!gpu || (fused_idx && n_stream == 1 && nt <= 32));
             if (ggml_is_quantized(ik->type) && !fused_idx) {
                 ik = ggml_cast(ctx0, ik, GGML_TYPE_F32);
             } else if (!fused_idx) {
@@ -827,7 +846,10 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
 
             ggml_tensor * iq = ggml_reshape_3d(ctx0, build_lora_mm(layer.indexer_attn_q_b, qr), n_idx_embd, n_idx_head, nt);
             iq = rope(iq, inp_pos, n_idx_embd - n_embd_head_rope);
-            if (cpu) {
+            if (gpu) {
+                iq = gpu->round_query(ctx0, iq);
+                cb(iq, "kv_round_iq", il);
+            } else if (cpu) {
                 ggml_tensor * args[] = { iq };
                 iq = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_idx_embd, n_idx_head, nt, 1, args, 1, dsv41_cpu_query, 1, cpu);
                 cb(iq, "kv_cpu_iq", il);
@@ -861,7 +883,8 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
                 };
                 ggml_tensor * score = nullptr;
                 if (fused_idx) {
-                    score = ggml_lightning_indexer(ctx0, iq, ik, iw, ci.kq_mask);
+                    score = gpu ? gpu->index(ctx0, iq, ik, iw, ci.kq_mask)
+                                : ggml_lightning_indexer(ctx0, iq, ik, iw, ci.kq_mask);
                 } else {
                     ggml_tensor * iqc = ggml_view_4d(ctx0, iq, iq->ne[0], iq->ne[1], nc, n_stream, iq->nb[1], iq->nb[2], iq->nb[3], t0*iq->nb[2]);
 
@@ -958,6 +981,7 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
         const bool gather = sparse && cparams.flash_attn && raw_mask->type == GGML_TYPE_F16 && ci.kq_mask->type == GGML_TYPE_F16 &&
                 ((n_stream == 1 && nt <= 32) || nt == n_stream);
 
+        GGML_ASSERT(!gpu || (gather && n_stream == 1 && !k_rot));
         if (gather) {
             // ggml_top_k returns the rows in no fixed order and FA sums the keys in that order: sort them so the result is deterministic
             ggml_tensor *& sel = gather_sel_of[topk_src];
@@ -972,7 +996,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             // built once per (storage, top-k) pair
             ggml_tensor *& comp_k = gather_k_of[{rd, topk_src}];
             if (!comp_k) {
-                if (n_stream == 1) {
+                if (gpu) {
+                    comp_k = gpu->selected(ctx0, comp_all, sel, ci.kq_mask);
+                } else if (n_stream == 1) {
                     ggml_tensor * src_rows = ggml_view_3d(ctx0, comp_all, n_embd_head, n_comp, 1, comp_all->nb[2], comp_all->nb[3], 0);
                     comp_k = ggml_get_rows(ctx0, src_rows, ggml_reshape_1d(ctx0, sel, k_sel*nt));
                 } else {

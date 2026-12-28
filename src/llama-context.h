@@ -470,6 +470,8 @@ private:
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
+    ggml_context_ptr ctx_cache_status;
+    ggml_backend_buffer_ptr buf_cache_status;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

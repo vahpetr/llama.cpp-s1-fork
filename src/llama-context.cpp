@@ -514,7 +514,7 @@ llama_context::llama_context(
         }
     }
 
-    std::shared_ptr<llama_dsv41_cpu> dsv41_cpu;
+    std::shared_ptr<llama_dsv41_kv> dsv41_kv;
     if (const char * name = getenv("LLAMA_DSV41_KV_CPU")) {
         const bool packed = strcmp(name, "packed") == 0;
         if ((!packed && strcmp(name, "qdq") != 0) || model.arch != LLM_ARCH_DEEPSEEK41 ||
@@ -529,9 +529,30 @@ llama_context::llama_context(
                 (hparams.n_embd_head_k() != 64 && hparams.n_embd_head_k() != 512)) {
             throw std::invalid_argument("unsupported DSV41 CPU KV experiment");
         }
-        dsv41_cpu = std::make_shared<llama_dsv41_cpu>();
-        dsv41_cpu->width = (int) hparams.n_embd_head_k();
-        dsv41_cpu->packed = packed;
+        dsv41_kv = std::make_shared<llama_dsv41_kv>();
+        dsv41_kv->width = (int) hparams.n_embd_head_k();
+        dsv41_kv->packed = packed;
+    }
+    if (const char * name = getenv("LLAMA_DSV41_KV_VULKAN")) {
+        const bool packed = strcmp(name, "packed") == 0;
+        const char * sparse = getenv("LLAMA_DSV41_SPARSE");
+        if (dsv41_kv || (!packed && strcmp(name, "qdq") != 0) ||
+                model.arch != LLM_ARCH_DEEPSEEK41 || model.no_alloc() || hparams.vocab_only ||
+                model.n_devices() != 1 || model.n_gpu_layers() < hparams.n_layer() ||
+                params.type_k != GGML_TYPE_F16 || params.type_v != GGML_TYPE_F16 ||
+                params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED || params.n_rs_seq ||
+                cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT || cparams.ctx_other ||
+                !cparams.offload_kqv || !cparams.op_offload || params.swa_full || cparams.training ||
+                !cparams.kv_offload_dir.empty() || !cparams.causal_attn || cparams.n_seq_max != 1 ||
+                params.n_ctx != 8192 || cparams.n_ctx_seq != 8192 || cparams.n_ubatch != 32 ||
+                !hparams.indexer_n_head || hparams.indexer_n_head > 64 || hparams.indexer_head_size != 128 ||
+                hparams.n_embd_head_k() != 512 || (sparse && strcmp(sparse, "1") != 0)) {
+            throw std::invalid_argument("unsupported DSV41 Vulkan KV configuration");
+        }
+        dsv41_kv = std::make_shared<llama_dsv41_kv>();
+        dsv41_kv->width = 512;
+        dsv41_kv->packed = packed;
+        dsv41_kv->vulkan = true;
     }
     if (getenv("LLAMA_MOE_CACHE_DRAIN_FD") && !model.no_alloc() &&
             (hparams.vocab_only || !cparams.moe_cache_size || cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT)) {
@@ -617,9 +638,46 @@ llama_context::llama_context(
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
-            /*.dsv41_cpu =*/ dsv41_cpu,
+            /*.dsv41_kv =*/ dsv41_kv,
         };
-        if (dsv41_cpu && (backends.size() != 1 || ggml_backend_dev_type(
+        if (dsv41_kv && dsv41_kv->vulkan) {
+            auto * backend = backends.front().get();
+            auto * dev = ggml_backend_get_device(backend);
+            auto & vk = dsv41_kv->vk;
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            if (reg) {
+                vk.op = (ggml_custom_op_t) ggml_backend_reg_get_proc_address(reg, ggml_dsv41::callback);
+            }
+            if (!vk.op || (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU &&
+                           ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+                throw std::invalid_argument("DSV41 KV needs a Vulkan device with native cache support");
+            }
+            uint32_t csa = 0, hca = 0, indexers = 0;
+            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                const uint32_t ratio = hparams.dsv4_compress_ratios[il];
+                if (hparams.dsv41_kv_src[il] == int32_t(il)) {
+                    csa += ratio == 2;
+                    hca += ratio == 1;
+                }
+                indexers += hparams.dsv41_topk_src[il] == int32_t(il);
+                if (ratio != 0 && model.dev_layer(il) != dev) {
+                    throw std::invalid_argument("DSV41 KV cannot mirror compressed layers");
+                }
+            }
+            ctx_cache_status.reset(ggml_init({ggml_tensor_overhead(), nullptr, true}));
+            if (!ctx_cache_status) throw std::bad_alloc();
+            vk.status = ggml_new_tensor_1d(ctx_cache_status.get(), GGML_TYPE_I32, ggml_dsv41::counters);
+            ggml_set_name(vk.status, "dsv41_vk_status");
+            buf_cache_status.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_cache_status.get(),
+                    ggml_backend_get_default_buffer_type(backend)));
+            if (!buf_cache_status) throw std::bad_alloc();
+            ggml_backend_buffer_clear(buf_cache_status.get(), 0);
+            LLAMA_LOG_INFO("dsv41_kv: mode=%s row_bytes=%u csa=%u hca=%u indexers=%u index_top_k=%u\n",
+                           dsv41_kv->packed ? "packed" : "qdq",
+                           4u*(dsv41_kv->packed ? ggml_dsv41::packed_words : ggml_dsv41::restored_width),
+                           csa, hca, indexers, (unsigned) hparams.indexer_top_k);
+        }
+        if (dsv41_kv && !dsv41_kv->vulkan && (backends.size() != 1 || ggml_backend_dev_type(
                 ggml_backend_get_device(backends.front().get())) != GGML_BACKEND_DEVICE_TYPE_CPU)) {
             throw std::invalid_argument("DSV41 CPU KV requires a CPU-only scheduler");
         }
@@ -732,6 +790,12 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    if (params_mem.dsv41_kv && params_mem.dsv41_kv->vulkan) {
+        const auto & kv = *params_mem.dsv41_kv;
+        LLAMA_LOG_INFO("dsv41_kv: mode=%s store=%u query=%u score=%u gather=%u cpu=%u failed=%d\n",
+                       kv.packed ? "packed" : "qdq", kv.expected[1], kv.expected[2],
+                       kv.expected[3], kv.expected[4], kv.vk.refused, (int) kv.failed);
+    }
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
 
@@ -3593,14 +3657,35 @@ ggml_status llama_context::graph_compute(
     ggml_status status;
     try {
         if (moe_cache) moe_cache->check_drain();
-        if (params_mem.dsv41_cpu && params_mem.dsv41_cpu->failed) {
+        if (params_mem.dsv41_kv && params_mem.dsv41_kv->failed) {
             return GGML_STATUS_FAILED;
         }
         status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
-        if (params_mem.dsv41_cpu) {
+        if (params_mem.dsv41_kv) {
             ggml_backend_sched_synchronize(sched.get());
-            if (status != GGML_STATUS_SUCCESS || params_mem.dsv41_cpu->failed) {
-                params_mem.dsv41_cpu->failed = true;
+            auto & kv = *params_mem.dsv41_kv;
+            if (kv.vulkan) {
+                auto & vk = kv.vk;
+                uint32_t got[ggml_dsv41::counters] = {};
+                for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                    const ggml_tensor * t = ggml_graph_node(gf, i);
+                    if (t->op == GGML_OP_CUSTOM && memcmp(t->op_params, &vk.op, sizeof(vk.op)) == 0) {
+                        const int id = t->op_params[GGML_INTERNAL_OP_PARAMS];
+                        if (id < ggml_dsv41::store || id > ggml_dsv41::gather) {
+                            kv.failed = true;
+                        } else {
+                            ++kv.expected[id];
+                        }
+                    }
+                }
+                ggml_backend_tensor_get(vk.status, got, 0, sizeof(got));
+                if (vk.refused || memcmp(kv.expected, got, sizeof(got)) != 0) {
+                    LLAMA_LOG_ERROR("dsv41_kv: invalid graph, status=%u cpu=%u\n", got[0], vk.refused);
+                    kv.failed = true;
+                }
+            }
+            if (status != GGML_STATUS_SUCCESS || params_mem.dsv41_kv->failed) {
+                params_mem.dsv41_kv->failed = true;
                 return GGML_STATUS_FAILED;
             }
         }
@@ -4353,7 +4438,7 @@ private:
 };
 
 size_t llama_context::state_get_size() {
-    if (params_mem.dsv41_cpu) {
+    if (params_mem.dsv41_kv) {
         return 0;
     }
     llama_io_write_dummy io(false);
@@ -4366,7 +4451,7 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
-    if (params_mem.dsv41_cpu) {
+    if (params_mem.dsv41_kv) {
         return 0;
     }
     llama_io_write_host io(dst, size);
@@ -4379,7 +4464,7 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 }
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
-    if (params_mem.dsv41_cpu) {
+    if (params_mem.dsv41_kv) {
         return 0;
     }
     llama_io_read_host io(src, size);
@@ -4395,7 +4480,7 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
 static constexpr uint32_t io_magic = 0xaf143cd8;
 
 size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if (params_mem.dsv41_cpu) {
+    if (params_mem.dsv41_kv) {
         return 0;
     }
     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
@@ -4411,7 +4496,7 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
-    if (params_mem.dsv41_cpu) {
+    if (params_mem.dsv41_kv) {
         return 0;
     }
     std::unique_ptr<llama_io_write_i> io;
@@ -4433,7 +4518,7 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
-    if (params_mem.dsv41_cpu) {
+    if (params_mem.dsv41_kv) {
         return 0;
     }
     std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
@@ -4476,7 +4561,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
-    if (params_mem.dsv41_cpu) {
+    if (params_mem.dsv41_kv) {
         return false;
     }
     llama_file file(filepath, "rb");
@@ -4522,7 +4607,7 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
-    if (params_mem.dsv41_cpu) {
+    if (params_mem.dsv41_kv) {
         return false;
     }
     llama_file file(filepath, "wb");
@@ -4542,7 +4627,7 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
 }
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
-    if (params_mem.dsv41_cpu) {
+    if (params_mem.dsv41_kv) {
         return 0;
     }
     llama_file file(filepath, "rb");
@@ -4599,7 +4684,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
-    if (params_mem.dsv41_cpu) {
+    if (params_mem.dsv41_kv) {
         return 0;
     }
     llama_file file(filepath, "wb");

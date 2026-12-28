@@ -216,7 +216,7 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
             cparams.n_rs_seq,
             nullptr,
             nullptr,
-            params.dsv41_cpu);
+            params.dsv41_kv);
 }
 
 std::unique_ptr<llm_graph_context> llama_model_deepseek4::build_arch_graph(const llm_graph_params & params) const {

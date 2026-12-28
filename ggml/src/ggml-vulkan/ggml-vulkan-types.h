@@ -1158,6 +1158,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
+#ifdef GGML_VULKAN_DSV41_KV
+    vk_pipeline pipeline_dsv41_cache[5];
+#endif
 #ifdef GGML_VULKAN_DSV41_KV_TEST
     vk_pipeline pipeline_dsv41_kv[4];
 #ifdef DSV41_KV_TEST_GRAPH_RADV

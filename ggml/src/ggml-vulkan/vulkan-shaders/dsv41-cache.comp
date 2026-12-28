@@ -1,0 +1,135 @@
+#version 450
+#include "dsv41-kv.glsl"
+
+// OP=1 writes compressed K and index K. OP=2 rounds index queries.
+// OP=4 decodes only the rows chosen by the model's real selector.
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer Source { uint src[]; };
+layout(binding = 1) readonly buffer Positions { uint ids[]; };
+layout(binding = 2) readonly buffer Mask { uint masks[]; };
+layout(binding = 3) writeonly buffer Result { uint dst[]; };
+layout(binding = 4) buffer Status { uint stats[]; };
+
+layout(push_constant) uniform Params {
+    uint stride; // 89 packed or 640 restored words
+    uint rows;
+    uint picks;
+};
+
+#if OP == 4
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint j = gl_WorkGroupID.x + picks*t;
+    uint id = ids[j];
+    uint tid = gl_LocalInvocationID.x;
+    if (tid == 0u && j == 0u) atomicAdd(stats[4], 1u);
+    if (id >= rows) {
+        atomicOr(stats[0], 8u);
+        return;
+    }
+    uint at = t*rows + id;
+    uint m = (masks[at >> 1] >> (16u*(at & 1u))) & 65535u;
+    if (m != 0u && m != 0xfc00u) atomicOr(stats[0], 16u);
+    for (uint i = tid; i < 512u; i += 64u) {
+        uint value = 0u;
+        if (m == 0u) {
+            uint base = id*stride;
+            if (stride == 640u) {
+                value = src[base+i];
+            } else {
+                // One 36 byte NVFP4 block per 64 values.
+                uint block_base = base + (i >> 6)*9u;
+                uint group = (i >> 4) & 3u;
+                uint scale = (src[block_base] >> (8u*group)) & 255u;
+                uint payload = src[block_base + 1u + 2u*group + ((i >> 2) & 1u)];
+                uint nibble = (payload >> ((i & 3u)*8u + ((i & 8u) >> 1))) & 15u;
+                value = dsv_value(nibble, scale, false);
+            }
+            if ((value & 0x7fffffffu) >= 0x7f800000u) atomicOr(stats[0], 32u);
+        }
+        dst[j*512u+i] = value;
+    }
+}
+#else
+#if OP == 1
+#define WIDTH 640u
+#define MAIN 512u
+#define GROUPS 36u
+#else
+#define WIDTH 128u
+#define MAIN 0u
+#define GROUPS 4u
+#endif
+shared uint scales[GROUPS];
+shared uint codes[WIDTH];
+
+#if OP == 1
+uint byte_at(uint offset) {
+    if (offset >= 288u) {
+        uint b = (offset - 288u) / 17u;
+        uint v = (offset - 288u) % 17u;
+        if (v == 0u) return scales[32u+b];
+        uint k = 512u + b*32u + v - 1u;
+        return codes[k] | (codes[k+16u] << 4);
+    }
+    uint b = offset / 36u;
+    uint v = offset % 36u;
+    if (v < 4u) return scales[b*4u+v];
+    uint k = b*64u + ((v-4u)/8u)*16u + ((v-4u) & 7u);
+    return codes[k] | (codes[k+8u] << 4);
+}
+#endif
+
+uint rounded(uint b) {
+    if ((b & 0x7fffffffu) >= 0x7f800000u ||
+            (dsv_bf16(b) & 0x7fffffffu) >= 0x7f800000u) {
+        atomicOr(stats[0], 1u);
+        return 0u;
+    }
+    return dsv_bf16(b);
+}
+
+void main() {
+    uint j = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (tid == 0u && j == 0u) atomicAdd(stats[OP], 1u);
+#if OP == 1
+    uint id = ids[2u*j];
+    if (id >= rows || ids[2u*j+1u] != 0u || (j > 0u && id <= ids[2u*j-2u])) {
+        atomicOr(stats[0], 2u);
+        return;
+    }
+#else
+    uint id = j;
+#endif
+    if (tid < GROUPS) {
+        bool mx = tid >= MAIN/16u;
+        uint n = mx ? 32u : 16u;
+        uint start = mx ? MAIN + (tid-MAIN/16u)*32u : tid*16u;
+        uint peak = 0u;
+        for (uint i = 0u; i < n; ++i) {
+            peak = max(peak, rounded(src[j*WIDTH+start+i]) & 0x7fffffffu);
+        }
+        scales[tid] = dsv_scale(peak, mx);
+    }
+    barrier();
+    for (uint i = tid; i < WIDTH; i += 64u) {
+        bool mx = i >= MAIN;
+        uint scale = scales[mx ? MAIN/16u + (i-MAIN)/32u : i/16u];
+        uint code = dsv_id(rounded(src[j*WIDTH+i]), scale, mx);
+        uint value = dsv_value(code, scale, mx);
+        if ((value & 0x7fffffffu) >= 0x7f800000u) atomicOr(stats[0], 4u);
+        codes[i] = code;
+        if (stride == WIDTH) dst[id*WIDTH+i] = value;
+    }
+#if OP == 1
+    barrier();
+    if (stride == 89u) {
+        for (uint i = tid; i < 89u; i += 64u) {
+            uint b = i*4u;
+            dst[id*89u+i] = byte_at(b) | (byte_at(b+1u) << 8) | (byte_at(b+2u) << 16) | (byte_at(b+3u) << 24);
+        }
+    }
+#endif
+}
+#endif

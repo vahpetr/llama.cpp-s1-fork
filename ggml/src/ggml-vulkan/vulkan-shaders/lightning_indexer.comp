@@ -61,11 +61,38 @@ shared FLOAT_TYPEV4 k_tile[BK * K_STRIDE];
 shared FLOAT_TYPEV4 q_tile[BT][HEAD_SIZE / 4];
 shared float        w_tile[BT];
 
+#ifdef DSV41_CACHE
+#include "dsv41-kv.glsl"
+layout(binding = 1) readonly buffer Compressed { uint key_bits[]; };
+layout(binding = 5) buffer Status { uint stats[]; };
+
+uint packed_byte(uint offset) {
+    return (key_bits[offset >> 2] >> ((offset & 3u)*8u)) & 255u;
+}
+
+float index_one(uint base, uint i) {
+    // MXFP4 index starts immediately after a 288 byte K. Each group
+    // stores a single E8M0 scale and sixteen low/high E2M1 pairs.
+    base += 288u + 17u*(i >> 5);
+    uint scale = packed_byte(base);
+    uint pair = packed_byte(base + 1u + (i & 15u));
+    uint value = dsv_value((pair >> ((i & 16u) >> 2)) & 15u, scale, true);
+    if ((value & 0x7fffffffu) >= 0x7f800000u) {
+        atomicOr(stats[0], 64u);
+        return 0.0;
+    }
+    return uintBitsToFloat(value);
+}
+#endif
+
 void main() {
     const uint tid = gl_LocalInvocationID.x;
     const uint ik0 = gl_WorkGroupID.x * BK;
     const uint t0  = gl_WorkGroupID.y * BT;
     const uint s   = gl_WorkGroupID.z;
+#ifdef DSV41_CACHE
+    if (tid == 0u && t0 == 0u && ik0 == 0u) atomicAdd(stats[3], 1u);
+#endif
 
     if (fa_type_needs_shmem(FaTypeK)) {
         init_iq_shmem(gl_WorkGroupSize);
@@ -83,6 +110,23 @@ void main() {
         vec4 v = vec4(0.0);
         if (ik0 + r < n_kv) {
             const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+#ifdef DSV41_CACHE
+            bool visible = false;
+            for (uint t = t0; t < min(t0 + BT, n_tokens); ++t) {
+                float m = float(mask[ik0 + r + t * m_nb1]);
+                if (m != 0.0 && floatBitsToUint(m) != 0xff800000u) atomicOr(stats[0], 16u);
+                visible = visible || m == 0.0;
+            }
+            if (visible) {
+                if (k_nb2 == 640u*4u) {
+                    const uint e = k_offset/4u + 512u + c4*4u;
+                    v = vec4(k_f32[e], k_f32[e+1u], k_f32[e+2u], k_f32[e+3u]);
+                } else {
+                    v = vec4(index_one(k_offset, c4*4u),    index_one(k_offset, c4*4u+1u),
+                             index_one(k_offset, c4*4u+2u), index_one(k_offset, c4*4u+3u));
+                }
+            }
+#else
             const uint e = k_offset / k_elem_bytes + c4 * 4;
 
             if (FaTypeK == GGML_TYPE_F16) {
@@ -94,6 +138,7 @@ void main() {
             } else {
                 v = dequantize4((c4 * 4) / k_block_elems, (c4 * 4) % k_block_elems, k_offset / FaBlockBytesK, BINDING_IDX_K);
             }
+#endif
         }
 
         k_tile[r * K_STRIDE + c4] = FLOAT_TYPEV4(v);

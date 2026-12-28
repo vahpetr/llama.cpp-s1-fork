@@ -104,6 +104,24 @@ else()
     set(HOST_CMAKE_TOOLCHAIN_FILE "")
 endif()
 
+# [TAG_DSV41_KV_NATIVE] Explicit opt-in. The model path is separate from the graph diagnostic.
+option(GGML_VULKAN_DSV41_KV "Enable compressed DSV4.1 KV on Vulkan" OFF)
+if (GGML_VULKAN_DSV41_KV)
+    if (GGML_BACKEND_DL OR GGML_VULKAN_CHECK_RESULTS OR GGML_VULKAN_RUN_TESTS)
+        message(FATAL_ERROR "The DSV4.1 KV experiment needs Vulkan linked directly without CPU graph checks.")
+    endif()
+    set(_dsv41_root "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+    set(_dsv41_dir "${_dsv41_root}/tests/s1")
+    set(_dsv41_shaders "${_dsv41_dir}/dsv41-kv.glsl")
+    target_compile_definitions(ggml-vulkan PRIVATE GGML_VULKAN_DSV41_KV)
+    add_executable(test-dsv41-cache EXCLUDE_FROM_ALL "${_dsv41_dir}/test-dsv41-cache.cpp")
+    target_include_directories(test-dsv41-cache PRIVATE "${_dsv41_root}/src")
+    target_compile_features(test-dsv41-cache PRIVATE cxx_std_17)
+    target_compile_definitions(test-dsv41-cache PRIVATE DSV41_CACHE_GRAPH)
+    target_compile_options(test-dsv41-cache PRIVATE -fno-fast-math -ffp-contract=off)
+    target_link_libraries(test-dsv41-cache PRIVATE ggml-vulkan ggml-base)
+endif()
+
 # [TAG_DSV41_KV_GGML] In-tree software Vulkan diagnostic, no model integration.
 option(GGML_VULKAN_DSV41_KV_TEST "Build the private DSV41 KV graph probe" OFF)
 option(GGML_VULKAN_DSV41_KV_RADV "Also build the isolated S1 RADV graph probe" OFF)
@@ -150,6 +168,7 @@ ExternalProject_Add(
     SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders
     BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/gen
     CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/$<CONFIG>
+               -DGGML_VULKAN_DSV41_KV=${GGML_VULKAN_DSV41_KV}
                -DGGML_VULKAN_DSV41_KV_TEST=${GGML_VULKAN_DSV41_KV_TEST}
                -DCMAKE_INSTALL_BINDIR=.
                -DCMAKE_BUILD_TYPE=$<CONFIG>
