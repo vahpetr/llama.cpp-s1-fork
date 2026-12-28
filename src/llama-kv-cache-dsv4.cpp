@@ -1,5 +1,6 @@
 #include "llama-kv-cache-dsv4.h"
 #include "llama-dsv41-cpu.h"
+#include "llama-dsv41-reserve.h"
 
 #include "ggml-backend.h"
 #include "llama-impl.h"
@@ -870,7 +871,8 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_reserve_comp_plan(
         uint32_t state_size,
         uint32_t kv_size,
         uint32_t n_stream,
-        uint32_t n_rs_seq) {
+        uint32_t n_rs_seq,
+        bool native = false) {
     llama_kv_cache_dsv4_context::comp_plan plan;
     plan.n_visible.resize(ubatch.n_tokens);
     plan.n_stream = dsv4_comp_graph_n_stream(ubatch, n_stream);
@@ -883,7 +885,7 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_reserve_comp_plan(
     // worst case over every seq split: sum of per-seq ceil(tokens/ratio) is at
     // most floor(n_tokens/ratio) + n_seqs
     const uint32_t n_seqs = std::max<uint32_t>(1, ubatch.n_seqs);
-    const size_t n_blocks = (size_t) ubatch.n_tokens/ratio + n_seqs;
+    const size_t n_blocks = dsv4_reserve_blocks(ubatch.n_tokens, ratio, n_seqs, n_stream, native);
 
     const uint64_t state_rows = (uint64_t) state_size*n_stream;
     const size_t n_persist = (size_t) std::min<uint64_t>(ubatch.n_tokens, state_rows);
@@ -2449,7 +2451,8 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
 
     reserve_plan_csa = dsv4_build_reserve_comp_plan(
             ubatch, csa_state->get_ratio(), csa_state->is_overlap(),
-            csa_state->get_state_size(), get_csa()->get_n_kv(), csa_state->get_n_stream(), csa_state->get_n_rs_seq());
+            csa_state->get_state_size(), get_csa()->get_n_kv(), csa_state->get_n_stream(), csa_state->get_n_rs_seq(),
+            cpu_kv() && cpu_kv()->vulkan);
 
     return reserve_plan_csa;
 }
@@ -2463,7 +2466,8 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
 
     reserve_plan_hca = dsv4_build_reserve_comp_plan(
             ubatch, hca_state->get_ratio(), hca_state->is_overlap(),
-            hca_state->get_state_size(), get_hca()->get_n_kv(), hca_state->get_n_stream(), hca_state->get_n_rs_seq());
+            hca_state->get_state_size(), get_hca()->get_n_kv(), hca_state->get_n_stream(), hca_state->get_n_rs_seq(),
+            cpu_kv() && cpu_kv()->vulkan);
 
     return reserve_plan_hca;
 }

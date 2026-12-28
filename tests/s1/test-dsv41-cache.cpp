@@ -1,6 +1,7 @@
 // [TAG_DSV41_KV_NATIVE] No checkpoint. Build once as a scalar consistency
 // test and again against the actual optional backend, isolated to Lavapipe.
 #include "llama-dsv41-cpu.h"
+#include "llama-dsv41-reserve.h"
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -11,12 +12,155 @@
 #include "ggml-cpp.h"
 #include "ggml-vulkan.h"
 #include "ggml-dsv41-kv.h"
+#ifdef DSV41_CACHE_SCHED
+#include "ggml-cpu.h"
+#endif
 #endif
 
 namespace {
 template<class T> void check(T condition, const char * label) {
     if (!condition) throw std::runtime_error(label);
 }
+
+void reserve_bounds() {
+    // All non-empty contiguous prefixes, including an odd incoming position.
+    // CSA pads the last group with a dummy write if necessary.
+    for (unsigned nt = 1; nt <= 32; ++nt) {
+        for (unsigned ratio : {1u, 2u}) {
+            const size_t legacy = size_t(nt)/ratio + 1;
+            const size_t n = dsv4_reserve_blocks(nt, ratio, 1, 1, true);
+            check(n == (ratio == 1 ? nt : legacy) && n <= 32, "native rows");
+            check(dsv4_reserve_blocks(nt, ratio, 1, 1, false) == legacy, "generic rows");
+            for (unsigned offset = 0; offset < ratio; ++offset) {
+                unsigned completed = 0;
+                for (unsigned i = 1; i <= nt; ++i) {
+                    completed += (offset + i)%ratio == 0;
+                }
+                const unsigned count = (nt + ratio-1)/ratio;
+                check(completed <= count && count - completed <= 1 && count <= n, "reserve bound");
+                check(ratio == 2 || completed == n, "HCA count");
+            }
+        }
+    }
+    check(dsv4_reserve_blocks(32, 1, 1, 1, false) == 33, "old HCA");
+    for (unsigned nt : {2u, 31u, 32u}) {
+        for (unsigned ratio : {1u, 2u}) {
+            for (unsigned left = 1; left < nt; ++left) {
+                const unsigned right = nt - left;
+                const size_t rows = (left+ratio-1)/ratio + (right+ratio-1)/ratio;
+                check(rows <= dsv4_reserve_blocks(nt, ratio, 2, 2, false), "two sequences");
+            }
+        }
+    }
+    const auto rejects = [](unsigned n, unsigned r, unsigned seq, unsigned streams) {
+        try {
+            (void) dsv4_reserve_blocks(n, r, seq, streams, true);
+            return false;
+        } catch (const std::invalid_argument &) {
+            return true;
+        }
+    };
+    for (unsigned ratio : {1u, 2u}) {
+        check(rejects(33, ratio, 1, 1), "oversize ubatch");
+        check(rejects(32, ratio, 2, 1) && rejects(32, ratio, 2, 2) &&
+              rejects(32, ratio, 1, 2), "multiple sequences");
+    }
+    check(rejects(32, 4, 1, 1), "unsupported compression");
+}
+
+#ifdef DSV41_CACHE_SCHED
+void reserve_one(ggml_backend_t vk, ggml_backend_t cpu, int nt, int ratio, bool packed) {
+    // Match graph::build_attention41. The cache and status belong to a
+    // persistent Vulkan allocation. The scheduler owns the temporary graph.
+    ggml_context_ptr storage(ggml_init({4*ggml_tensor_overhead(), nullptr, true}));
+    auto * mem = storage.get();
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(vk));
+    ggml_dsv41::graph ops;
+    ops.op = (ggml_custom_op_t) ggml_backend_reg_get_proc_address(reg, ggml_dsv41::callback);
+    check(mem && ops.op, "reserve context");
+    const int width = packed ? ggml_dsv41::packed_words : ggml_dsv41::restored_width;
+    const int cells = 8192/ratio;
+    const int stride = width*4;
+    ops.status = ggml_new_tensor_1d(mem, GGML_TYPE_I32, ggml_dsv41::counters);
+    auto * k = ggml_new_tensor_3d(mem, packed ? GGML_TYPE_I32 : GGML_TYPE_F32, width, cells, 1);
+    ggml_backend_buffer_ptr state(ggml_backend_alloc_ctx_tensors_from_buft(mem, ggml_backend_get_default_buffer_type(vk)));
+    check(state && k->buffer && ops.status->buffer, "preallocated cache");
+
+    ggml_context_ptr holder(ggml_init({96*ggml_tensor_overhead()+ggml_graph_overhead(), nullptr, true}));
+    auto * ctx = holder.get();
+    auto * g = ggml_new_graph(ctx);
+    const auto view = [&](ggml_tensor * t) {
+        return ggml_view_4d(ctx, t, width, 1, cells, 1, stride, stride, stride*cells, 0);
+    };
+    const auto writer = [&](size_t rows) {
+        auto * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 640, 1, rows);
+        auto * i = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, rows);
+        return ops.write(ctx, view(k), r, i);
+    };
+    if (ratio == 1 && nt == 32) {
+        auto * old = writer(dsv4_reserve_blocks(nt, ratio, 1, 1, false));
+        // A negative supports_op result for this preallocated view would
+        // abort the scheduler. Test that branch without invoking abort().
+        check(old->view_src == k && old->src[1]->ne[2] == 33 &&
+              !ggml_backend_supports_op(vk, old), "unsupported old reservation");
+    }
+    auto * update = writer(dsv4_reserve_blocks(nt, ratio, 1, 1, true));
+    ggml_build_forward_expand(g, update);
+    auto * cache = view(update);
+    // Exercise the indexer and the real sorted top-k path in the same graph.
+    constexpr int n_head = 64;
+    constexpr int top_k = 2048;
+    auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, n_head, nt);
+    auto * rounded = ops.round_query(ctx, q);
+    auto * iq = ggml_view_4d(ctx, rounded, 128, n_head, nt, 1, rounded->nb[1], rounded->nb[2], rounded->nb[3], 0);
+    auto * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, nt);
+    auto * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, cells, nt, 1, 1);
+    auto * scores = ops.index(ctx, iq, cache, weights, mask);
+    auto * ids = ggml_reshape_2d(ctx, ggml_top_k(ctx, scores, top_k), top_k, nt);
+    auto * ord = ggml_argsort(ctx, ggml_cast(ctx, ids, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
+    auto * sel = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, ids, 1, top_k, nt), ord), top_k, nt);
+    auto * gathered = ops.selected(ctx, cache, sel, mask);
+    ggml_build_forward_expand(g, ggml_cast(ctx, gathered, GGML_TYPE_F16));
+    auto * sel_mask = ggml_get_rows(ctx, ggml_reshape_3d(ctx, mask, 1, cells, nt), sel);
+    ggml_build_forward_expand(g, sel_mask);
+
+    for (auto * op : {update, rounded, scores, gathered}) {
+        check(ggml_backend_supports_op(vk, op), "reserve operator");
+    }
+    const auto reject = [&](ggml_tensor * t, int index, ggml_tensor * bad) {
+        auto * saved = t->src[index];
+        t->src[index] = bad;
+        check(!ggml_backend_supports_op(vk, t), "invalid reserve input");
+        t->src[index] = saved;
+    };
+    auto * wrong_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cells, nt);
+    reject(update, 2, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, update->src[1]->ne[2]));
+    reject(rounded, 0, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 127, n_head, nt));
+    reject(scores, 3, wrong_mask);
+    reject(gathered, 2, wrong_mask);
+    reject(gathered, 1, ggml_new_tensor_2d(ctx, GGML_TYPE_I64, top_k, nt));
+
+    ggml_backend_t backends[] = {vk, cpu};
+    std::unique_ptr<struct ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
+            ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true),
+            ggml_backend_sched_free);
+    check(sched && ggml_backend_sched_reserve(sched.get(), g), "scheduler reserve");
+    check(ggml_backend_sched_get_buffer_size(sched.get(), vk) > 0 && !ops.refused, "Vulkan reserve");
+}
+
+void reserve_test(ggml_backend_t vk) {
+    ggml_backend_ptr cpu(ggml_backend_cpu_init());
+    check(cpu.get(), "CPU backend");
+    for (int nt : {1, 2, 31, 32}) {
+        for (int ratio : {1, 2}) {
+            for (bool packed : {false, true}) {
+                reserve_one(vk, cpu.get(), nt, ratio, packed);
+            }
+        }
+    }
+    std::puts("reserve=lavapipe graphs=16 old_33_rejected=2 invalid_inputs=80");
+}
+#endif
 
 constexpr int heads = 32, picks = 4;
 struct sample {
@@ -178,16 +322,27 @@ void execute(ggml_backend_t backend, sample & s, int reject = 0) {
 
 int main(int argc, char ** argv) {
     try {
+        reserve_bounds();
         bool graph = false;
 #ifdef DSV41_CACHE_GRAPH
         ggml_backend_ptr backend;
         graph = argc == 2 && !std::strcmp(argv[1], "--lavapipe");
+#ifdef DSV41_CACHE_SCHED
+        const bool reserve = argc == 2 && !std::strcmp(argv[1], "--reserve");
+        graph = graph || reserve;
+#endif
         if (graph) {
             const char * driver = std::getenv("VK_DRIVER_FILES");
             check(driver && !std::strcmp(driver,"/usr/share/vulkan/icd.d/lvp_icd.json"), "driver");
             backend.reset(ggml_backend_vk_init(0));
             check(backend && std::strstr(ggml_backend_dev_description(ggml_backend_get_device(backend.get())), "llvmpipe"),
                   "device");
+#ifdef DSV41_CACHE_SCHED
+            if (reserve) {
+                reserve_test(backend.get());
+                return 0;
+            }
+#endif
         }
 #endif
         check(graph || (argc == 2 && !std::strcmp(argv[1], "--cpu")), "mode");

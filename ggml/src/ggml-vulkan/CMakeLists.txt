@@ -120,6 +120,10 @@ if (GGML_VULKAN_DSV41_KV)
     target_compile_definitions(test-dsv41-cache PRIVATE DSV41_CACHE_GRAPH)
     target_compile_options(test-dsv41-cache PRIVATE -fno-fast-math -ffp-contract=off)
     target_link_libraries(test-dsv41-cache PRIVATE ggml-vulkan ggml-base)
+    if (GGML_CPU AND NOT GGML_CPU_ALL_VARIANTS)
+        target_compile_definitions(test-dsv41-cache PRIVATE DSV41_CACHE_SCHED)
+        target_link_libraries(test-dsv41-cache PRIVATE ggml-cpu)
+    endif()
 endif()
 
 # [TAG_DSV41_KV_GGML] In-tree software Vulkan diagnostic, no model integration.
