@@ -18,7 +18,7 @@ The five Compose profiles keep the [v80 engine settings](#v80). For the separate
 
 | Setting | Default | Scope |
 |---|---|---|
-| `LLAMA_DSV41_KV_VULKAN` | Unset | LOSSY. `qdq` rounds through the low-bit format and stores the result in FP16. `packed` reads the low-bit rows directly in Vulkan. Both change numerical precision. |
+| `LLAMA_DSV41_KV_VULKAN` | Unset | LOSSY. `qdq` rounds through the low-bit format and stores 640 reconstructed FP32 values per compressed row (2,560 bytes). `packed` reads [356-byte rows](https://github.com/vahpetr/llama.cpp-s1-fork/blob/e73911744248162d8e3eb85e1a0ec695f29cc34e/docs/s1/KV_NATIVE.md) directly in Vulkan. Both change numerical precision. |
 | `LLAMA_MOE_CACHE_RETENTION` | `128` | SCHED. Experimental alternative retention intervals for fixed expert banks. See [policy limits](https://github.com/vahpetr/llama.cpp-s1-fork/blob/e73911744248162d8e3eb85e1a0ec695f29cc34e/docs/s1/MOE_POLICY.md). |
 | `LLAMA_MOE_CACHE_SHADOW_POLICY` | Unset | DIAG. Simulates alternatives on the observed accesses. Its estimates do not measure throughput. |
 
