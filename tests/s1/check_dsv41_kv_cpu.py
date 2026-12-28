@@ -116,11 +116,11 @@ def masks(data):
     return result
 
 
-def selection(ix, selected, blocks=None):
+def selection(ix, selected, blocks=None, block_size=4):
     rows = chunks(struct.unpack("<1800i", ix), 8)
     assert len(rows) == 225 and len(selected) == 300
     picked = iter(rows)
-    block_rows = iter(chunks(struct.unpack("<300i", blocks), 4)) if blocks else None
+    block_rows = iter(chunks(struct.unpack("<300i", blocks), 4)) if blocks is not None else None
     masked = iter(selected)
     sliced = 0
     for a, b in BATCHES:
@@ -137,8 +137,9 @@ def selection(ix, selected, blocks=None):
                 assert kept == retained[i] and len(kept) == min(visible, 8)
                 if block_rows and il == 5:
                     candidates = next(block_rows)
-                    assert len(set(candidates)) == 4 and min(candidates) >= 0 and max(candidates) < 64
-                    assert all(j // 4 in candidates for j in kept) and i // 4 in candidates
+                    assert len(set(candidates)) == 4 and min(candidates) >= 0 and max(candidates) < 256 // block_size
+                    assert all(j // block_size in candidates for j in kept) and i // block_size in candidates
+                    assert sum(block * block_size < visible for block in candidates) == min(i // block_size + 1, 4)
                 sliced += len(kept) < visible
     assert sliced == 250
     return sliced
@@ -162,7 +163,11 @@ def error(left, right):
                 max_abs=max(map(abs, diff)), mean_kl=math.fsum(kl) / len(kl))
 
 
-def verify(label):
+def verify(label, width):
+    assert width in (64, 512)
+    heads, block_size = (32, 8) if width == 512 else (64, 4)
+    f32_bytes = (width + 128) * 4
+    physical = (width // 64) * 36 + 68
     files = {}
 
     def read(mode, key):
@@ -177,16 +182,16 @@ def verify(label):
     assert all(v == packed[k] for k, v in qdq.items())
     m0, m1 = masks(base["mask"]), masks(packed["mask"])
     selection(base["ix"], m0)
-    sliced = selection(packed["ix"], m1, packed["block"])
+    sliced = selection(packed["ix"], m1, packed["block"], block_size)
 
     # Check every physical write, including the eight dummy writes.
-    rows = chunks(packed["rows"], 872)
-    valid = chunks(packed["valid"], 768)
+    rows = chunks(packed["rows"], f32_bytes + physical)
+    valid = chunks(packed["valid"], f32_bytes)
     assert len(rows) == 120 and len(valid) == 2860
     restored = []
     for i, row in enumerate(rows):
-        data, out = expected(get(row[:768]), 64)
-        assert data == row[768:], i
+        data, out = expected(get(row[:f32_bytes]), width)
+        assert data == row[f32_bytes:], i
         restored.append(out)
 
     # Rebuild visible rows from the absolute positions and compressor ratios.
@@ -203,7 +208,7 @@ def verify(label):
             k += len(data)
     assert j == 120 and k == 2860
     iq = chunks(packed["iq"], 1024)
-    assert len(iq) == 14400
+    assert len(iq) == 75 * 3 * heads
     for i, row in enumerate(iq):
         assert expected(get(row[:512]), 0)[1] == row[512:], i
 
@@ -213,16 +218,21 @@ def verify(label):
         name = fields[0].removeprefix(label + ".")
         assert name in ("default", "qdq", "packed") and name not in metrics
         metrics[name] = {a: int(b) for a, b in (s.split("=") for s in fields[1:])}
-    assert [v["comp"] for v in metrics.values()] == [196608, 393216, 53248]
+    assert [v["comp"] for v in metrics.values()] == [2 * 256 * n for n in (f32_bytes // 2, f32_bytes, physical)]
+    assert all(v["comp"] == v["comp_alloc"] for v in metrics.values())
+    assert all(v["raw"] == 6 * 256 * width * 2 for v in metrics.values())
+    for mode in ("qdq", "packed"):
+        assert metrics[mode]["tmp"] == 256 * f32_bytes
+        assert metrics[mode]["iqtmp"] == 32 * heads * 128 * 4
+        assert metrics[mode]["queries"] == len(iq)
     assert len({v["layout"] for v in metrics.values()}) == 3
-    assert len({v["raw"] for v in metrics.values()}) == 1
     assert metrics["packed"]["context"] < metrics["default"]["context"]
     assert not metrics["packed"]["state"] and not metrics["qdq"]["state"] and metrics["default"]["state"]
     assert metrics["packed"]["dummy"] == 8 and metrics["packed"]["hidden"] == 15572
     for key, digest in files.items():
         second = Path(key.replace(label + ".", label + "2."))
         assert hashlib.sha256(second.read_bytes()).hexdigest() == digest
-    return dict(measurements=metrics, vs_qdq=error(qdq["logits"], packed["logits"]),
+    return dict(width=width, measurements=metrics, vs_qdq=error(qdq["logits"], packed["logits"]),
                 vs_f16=error(base["logits"], packed["logits"]), effective_rows=sum(map(len, m1)),
                 overlap_with_f16=sum(len(x & y) for x, y in zip(m0, m1)),
                 changed_masks=sum(x != y for x, y in zip(m0, m1)), sliced=sliced,
@@ -234,8 +244,9 @@ if __name__ == "__main__":
         raise SystemExit("Requires assertions and a little-endian host")
     if len(sys.argv) == 3 and sys.argv[1] == "--codec":
         result = codec(sys.argv[2])
-    elif sys.argv[1:] == ["--graph"]:
-        result = {name: verify(name) for name in ("quant", "s1")}
+    elif sys.argv[1:] in (["--graph"], ["--graph", "--s1-kv-d512"]):
+        width = 512 if len(sys.argv) == 3 else 64
+        result = {name: verify(name, width) for name in ("quant", "s1")}
     else:
-        raise SystemExit("Expected --codec BINARY or --graph")
+        raise SystemExit("Expected --codec BINARY or --graph [--s1-kv-d512]")
     print(json.dumps(result, indent=2, allow_nan=False))

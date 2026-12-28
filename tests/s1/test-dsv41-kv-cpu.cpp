@@ -2,6 +2,7 @@
 #include "llama.h"
 #include "gguf.h"
 #include "llama-ext.h"
+#include "llama-model.h"
 #include "llama-kv-cache-dsv4.h"
 #include "llama-dsv41-cpu.h"
 #include <cerrno>
@@ -47,6 +48,7 @@ struct run {
     output logits, ix, mask, block, valid, rows, iq;
     size_t tmp = 0, iqtmp = 0, model = 0, ctx = 0, compute = 0;
     int dummy = 0, nw = 0, niq = 0, nv = 0, nh = 0, sliced = 0, na = 0, base = 0;
+    int width = 64;
     bool packed = false, poison = false;
     void mem(llama_context * c) {
         llama_memory_breakdown_data b;
@@ -66,44 +68,46 @@ struct run {
         if (r.poison) return true;
         if (ask) return name.find(' ') == std::string::npos && (at("kv_cpu_") || at("idx_top_k-") || at("comp_kq_mask-"));
         check(ggml_is_contiguous(t), "noncontiguous probe");
+        const int stride = r.width + 128;
+        const size_t row_size = dsv41_cpu::bytes(r.width);
         if (at("kv_cpu_write-")) {
             ggml_tensor * src = t->src[1];
             ggml_tensor * ix = t->src[2];
-            check(src->type == GGML_TYPE_F32 && ix->type == GGML_TYPE_I64 && src->ne[0] == 192, "shape");
+            check(src->type == GGML_TYPE_F32 && ix->type == GGML_TYPE_I64 && src->ne[0] == stride, "shape");
             for (int64_t j = 0; j<src->ne[2]; ++j) {
                 auto i = static_cast<int64_t *>(ix->data)[j];
                 check(i >= 0 && i<256, "slot");
                 r.dummy += i == 255;
                 ++r.nw;
                 if (r.packed) {
-                    check(t->type == GGML_TYPE_I8 && t->nb[2] == 104, "packed bytes");
-                    auto * x = static_cast<const float *>(src->data)+j*192;
-                    auto * y = static_cast<const uint8_t *>(t->data)+i*104;
-                    uint8_t raw[104];
-                    check(dsv41_cpu::encode(x, 64, raw) && !memcmp(y, raw, 104), "actual write");
-                    r.rows.append(x, 768);
-                    r.rows.append(y, 104);
+                    check(t->type == GGML_TYPE_I8 && t->nb[2] == row_size, "packed bytes");
+                    auto * x = static_cast<const float *>(src->data)+j*stride;
+                    auto * y = static_cast<const uint8_t *>(t->data)+i*row_size;
+                    uint8_t raw[356];
+                    check(dsv41_cpu::encode(x, r.width, raw) && !memcmp(y, raw, row_size), "actual write");
+                    r.rows.append(x, stride*sizeof(float));
+                    r.rows.append(y, row_size);
                 }
             }
         } else if (at("kv_cpu_read-")) {
-            check(t->type == GGML_TYPE_F32 && t->ne[0] == 192 && t->ne[2] == 256, "read shape");
+            check(t->type == GGML_TYPE_F32 && t->ne[0] == stride && t->ne[2] == 256, "read shape");
             const auto * m = static_cast<const float *>(t->src[1]->data);
             r.tmp = std::max(r.tmp, ggml_nbytes(t));
             for (int i = 0; i<256; ++i) {
                 bool live = false;
                 for (int j = 0; j<t->src[1]->ne[1]; ++j) live |= m[j*256+i] == 0;
-                const auto * vw = static_cast<const float *>(t->data)+i*192;
+                const auto * vw = static_cast<const float *>(t->data)+i*stride;
                 if (live) {
                     ++r.nv;
-                    r.valid.append(vw, 768);
+                    r.valid.append(vw, stride*sizeof(float));
                     if (r.packed) {
-                        float restored[192];
-                        check(dsv41_cpu::decode(static_cast<const uint8_t *>(t->src[0]->data)+i*104, 64, restored)
-                                && !memcmp(vw, restored, 768), "actual restore");
+                        float restored[640];
+                        check(dsv41_cpu::decode(static_cast<const uint8_t *>(t->src[0]->data)+i*row_size, r.width, restored)
+                                && !memcmp(vw, restored, stride*sizeof(float)), "actual restore");
                     }
                 } else {
                     ++r.nh;
-                    for (int k = 0; k<192; ++k) check(dsv41_cpu::bits(vw[k]) == 0, "padding");
+                    for (int k = 0; k<stride; ++k) check(dsv41_cpu::bits(vw[k]) == 0, "padding");
                 }
             }
         } else if (at("kv_cpu_iq-")) {
@@ -200,6 +204,7 @@ void exercise(llama_model * model, std::string mode, std::string name, int threa
     cp.no_perf = false;
     cp.n_seq_max = 1;
     run r;
+    r.width = int(model->hparams.n_embd_head_k());
     r.packed = mode == "packed";
     cp.cb_eval = run::eval;
     cp.cb_eval_user_data = &r;
@@ -229,7 +234,7 @@ void exercise(llama_model * model, std::string mode, std::string name, int threa
     auto * csa = kv->get_csa()->get_k_storage(2);
     auto * hca = kv->get_hca()->get_k_storage(4);
     size_t comp = ggml_nbytes(csa)+ggml_nbytes(hca);
-    size_t expected = mode == "default" ? 384:r.packed ? 104:768;
+    const size_t expected = r.packed ? dsv41_cpu::bytes(r.width) : (r.width + 128)*(mode == "default" ? 2 : 4);
     check(ggml_nbytes(csa) == 256*expected && ggml_nbytes(hca) == 256*expected, "cache bytes");
     r.mem(c.get());
     auto id = llama_state_seq_compat_id(c.get());
@@ -272,6 +277,7 @@ void exercise(llama_model * model, std::string mode, std::string name, int threa
     fflush(stdout);
     run first = std::move(r);
     r = run{};
+    r.width = first.width;
     r.packed = first.packed;
     llama_memory_clear(kv, true);
     forward();
@@ -344,7 +350,8 @@ void hybrid(const char * src, const char * dst) {
 
 int main(int argc, char ** argv) {
     try {
-        check(argc == 3, "args");
+        const bool wide = argc == 4 && !strcmp(argv[3], "--s1-kv-d512");
+        check(argc == 3 || wide, "args");
         check(!strcmp(argv[2], "1") || !strcmp(argv[2], "2"), "threads");
         const int threads = argv[2][0] - '0';
         std::string name = argv[1];
@@ -367,6 +374,14 @@ int main(int argc, char ** argv) {
         mp.kv_overrides = kv;
         std::unique_ptr<llama_model, decltype(&llama_model_free)> m(llama_model_load_from_file(path.c_str(), mp), llama_model_free);
         check(m && llama_model_n_layer(m.get()) == 6 && llama_vocab_n_tokens(llama_model_get_vocab(m.get())) == 128, "model");
+        const auto & h = m->hparams;
+        check(m->arch == LLM_ARCH_DEEPSEEK41 && h.n_swa == (wide ? 128u : 32u) && h.dsv4_o_group_count == 8 &&
+                h.indexer_n_head == (wide ? 32u : 64u) && h.indexer_head_size == 128 && h.indexer_top_k == 8 &&
+                h.dsv41_cand_block_size == (wide ? 8u : 4u) && h.dsv41_cand_topk_blocks == 4, "fixture profile");
+        for (uint32_t i = 0; i < h.n_layer(); ++i) {
+            check(h.n_head(i) == (wide ? 64u : 8u) && h.n_head_kv(i) == 1 && h.n_rot(i) == (wide ? 64u : 32u) &&
+                  h.n_embd_head_k(i) == (wide ? 512u : 64u) && h.n_embd_head_v(i) == h.n_embd_head_k(i), "head shape");
+        }
         for (auto mode : {"default", "qdq", "packed"}) {
             exercise(m.get(), mode, threads == 1 ? name : name+"2", threads);
         }

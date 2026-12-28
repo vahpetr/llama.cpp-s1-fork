@@ -46,7 +46,19 @@ python3 -IB tests/s1/check_dsv41_kv_cpu.py --codec "$work/codec"
 ## Synthetic graph check
 
 A static CPU build exposes the internal buffers to the manual test. Use a fresh build directory.
-The [six-layer Engram export](DEEPSEEK41.md#linux-cpu-checks) supplies the entire D64 fixture.
+The [six-layer Engram export](DEEPSEEK41.md#linux-cpu-checks) supplies both fixtures.
+Adding `--s1-kv-d512` selects the larger attention geometry in the generator, probe and checker.
+The probe verifies the loaded shape before running any graph.
+
+| Profile | Q heads | KV heads | K and V width | RoPE | Output groups | SWA | Index | Candidate block |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| Default D64 | 8 | 1 | 64 | 32 | 8 | 32 | 64 × 128 | 4 |
+| D512 | 64 | 1 | 512 | 64 | 8 | 128 | 32 × 128 | 8 |
+
+Both use embedding width 512, Q and output ranks 64 and 32, six layers, eight experts,
+a vocabulary of 128 and a 256-cell context. The 75 forced IDs fit inside the D512 sliding window.
+The same sequence crosses the D64 window boundary.
+
 The first F32 run derives the mixed-weight control locally by quantizing the expert and Engram tensors.
 No checkpoint or tokenizer download is required.
 
@@ -68,20 +80,25 @@ No checkpoint or tokenizer download is required.
     audit="$PWD/tests/s1/check_dsv41_kv_cpu.py"
     dir=$(mktemp -d)
     printf 'Synthetic outputs in %s\n' "$dir"
-    cd "$dir"
-    mkdir s1 quant
-    env -i PATH="$PATH" LC_ALL=C OMP_NUM_THREADS=1 TEST_ARG_HARDWARE_CONCURRENCY=1 \
-        "$bin/test-llama-archs" -a deepseek41 -s 1 --s1-engram -o s1
-    for threads in 1 2; do
-        for model in s1 quant; do
-            label=$model
-            if [ "$threads" = 2 ]; then label=${model}2; fi
-            env -i PATH="$PATH" LC_ALL=C LLAMA_DSV41_SPARSE=0 OMP_NUM_THREADS="$threads" \
-                OMP_THREAD_LIMIT="$threads" "$bin/test-dsv41-kv-cpu" "$model" "$threads" \
-                >"$label.report" 2>"$label.log"
+    for width in 64 512; do
+        options=()
+        if [ "$width" = 512 ]; then options=(--s1-kv-d512); fi
+        mkdir "$dir/$width"
+        cd "$dir/$width"
+        mkdir s1 quant
+        env -i PATH="$PATH" LC_ALL=C OMP_NUM_THREADS=1 TEST_ARG_HARDWARE_CONCURRENCY=1 \
+            "$bin/test-llama-archs" -a deepseek41 -s 1 --s1-engram "${options[@]}" -o s1
+        for threads in 1 2; do
+            for model in s1 quant; do
+                label=$model
+                if [ "$threads" = 2 ]; then label=${model}2; fi
+                env -i PATH="$PATH" LC_ALL=C LLAMA_DSV41_SPARSE=0 OMP_NUM_THREADS="$threads" \
+                    OMP_THREAD_LIMIT="$threads" "$bin/test-dsv41-kv-cpu" "$model" "$threads" "${options[@]}" \
+                    >"$label.report" 2>"$label.log"
+            done
         done
+        python3 -IB "$audit" --graph "${options[@]}" | tee results.json
     done
-    python3 -IB "$audit" --graph
 )
 ```
 
@@ -97,7 +114,12 @@ checks index queries, top-k positions, candidate blocks and masks, and requires 
 QDQ and packed storage. The cross-thread comparison is a strict regression check for this fixture.
 It makes no guarantee about other builds or backends.
 
-## Measured scope
+For D512, two 256-cell compressed buffers require 655360 bytes for F16, 1310720 for QDQ
+and 182272 for packed storage. Raw F16 SWA takes 1572864 bytes across six layers.
+These are expected tensor sizes. The checker verifies them separately from the reported
+whole cache and compute allocations. The largest test batch has 32 queries.
+
+## Earlier D64 measurements
 
 In an AVX2 CPU check of these runtime sources on the two synthetic fixtures, both modes agreed
 bit for bit on all 2,304 logits per fixture. Each had 250 of 300 masks discard visible positions.
@@ -113,5 +135,5 @@ The default and packed top token agreed at 16 of 18 positions in each fixture.
 The graph includes a reconstruction tensor of up to 196608 bytes per observed node and an index query
 conversion of up to 1048576 bytes. These temporaries belong to the compute allocation. The values above
 exclude model weights, process overhead, stack scratch, instrumented dumps and workspaces outside those
-GGML buffers. Scheduling and reuse affect the compute allocation. Only the row check exercised D512.
+GGML buffers. Scheduling and reuse affect the compute allocation. Only the row check exercised D512 in that run.
 This evidence covers neither full checkpoint quality nor long-context memory, GPU inference or speed.

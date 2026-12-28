@@ -189,6 +189,7 @@ static void usage(char ** argv) {
     LOG("  -d, --stdev <stdev>      Set the standard deviation of the tensor initialization distribution (default: 0.1f)\n");
     LOG("  -o, --out <dir>          Save generated test models to <dir> instead of running backend tests\n");
     LOG("  --s1-engram              -a deepseek41 -o only: 4-grams, 8 heads/order, top 6 of 8 experts\n");
+    LOG("  --s1-kv-d512             --s1-engram only: Q64, KV1, D512, RoPE64, SWA128, index 32x128\n");
     LOG("  --s1-skipped-rows        -a deepseek41 -o only: 7 layers with top-k reuse after the last KV source\n");
     LOG("  -v <N>                   Set log verbosity level\n");
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
@@ -1499,8 +1500,19 @@ static bool arch_supported(const llm_arch arch) {
 // [TAG_DSV41_ENGRAM_FIXTURE] Limit the fixture to synthetic GGUF export.
 // Exercise the number of hash columns and the routing width without a full model.
 // The six-layer test topology, vocabulary and all parameters remain synthetic.
-static void set_s1_engram_fixture(gguf_context * ctx) {
+static void set_s1_engram_fixture(gguf_context * ctx, const bool s1_kv_d512) {
     kv_writer ms(LLM_ARCH_DEEPSEEK41, ctx);
+    if (s1_kv_d512) {
+        // Keep the small model width, LoRA ranks, one KV head and eight output groups.
+        // Set RoPE separately: both the 512-wide main head and 128-wide index use it.
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,                   uint32_t(64));
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,                   uint32_t(512));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,                 uint32_t(512));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,                   uint32_t(64));
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,               uint32_t(128));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,           uint32_t(32));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE, uint32_t(8));
+    }
     ms.add_kv(LLM_KV_EXPERT_COUNT, uint32_t(8));
     ms.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(6));
     ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, uint32_t(256));
@@ -1520,7 +1532,7 @@ static void set_s1_engram_fixture(gguf_context * ctx) {
 }
 
 static int save_models(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity,
-                       const std::string & dir, const bool s1_engram, const bool s1_skipped_rows) {
+                       const std::string & dir, const bool s1_engram, const bool s1_skipped_rows, const bool s1_kv_d512) {
     struct user_data_t {
         struct {
             ggml_log_callback callback;
@@ -1567,7 +1579,7 @@ static int save_models(const std::string & arch_filter, const size_t seed, const
             gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, s1_skipped_rows ? 7 : 0);
             if (s1_engram) {
                 GGML_ASSERT(arch == LLM_ARCH_DEEPSEEK41 && moe);
-                set_s1_engram_fixture(gguf_ctx.get());
+                set_s1_engram_fixture(gguf_ctx.get(), s1_kv_d512);
             }
             llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
             const std::string path = dir + "/" + llama_arch_name(arch) + (moe ? "-moe.gguf" : "-dense.gguf");
@@ -2345,6 +2357,7 @@ int main(int argc, char ** argv) {
     float stdev = 0.1f;
     std::string out;
     bool s1_engram = false;
+    bool s1_kv_d512 = false;
     bool s1_skipped_rows = false;
     const char * target_backend = nullptr;
     bool kv_shift = false;
@@ -2427,6 +2440,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--s1-engram") == 0) {
             s1_engram = true;
+        } else if (strcmp(argv[i], "--s1-kv-d512") == 0) {
+            s1_kv_d512 = true;
         } else if (strcmp(argv[i], "--s1-skipped-rows") == 0) {
             s1_skipped_rows = true;
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
@@ -2446,6 +2461,10 @@ int main(int argc, char ** argv) {
     init_normal_pool(seed, stdev);
 
     try {
+        if (s1_kv_d512 && (!s1_engram || kv_shift || s1_skipped_rows)) {
+            LOG_ERR("--s1-kv-d512 requires --s1-engram without --kv-shift or --s1-skipped-rows\n");
+            return 1;
+        }
         if (s1_engram && (arch_filter != "^deepseek41$" || out.empty())) {
             LOG_ERR("--s1-engram requires -a deepseek41 -o <directory>\n");
             return 1;
@@ -2455,7 +2474,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
         if (!out.empty()) {
-            return save_models(arch_filter, seed, stdev, verbosity, out, s1_engram, s1_skipped_rows);
+            return save_models(arch_filter, seed, stdev, verbosity, out, s1_engram, s1_skipped_rows, s1_kv_d512);
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
