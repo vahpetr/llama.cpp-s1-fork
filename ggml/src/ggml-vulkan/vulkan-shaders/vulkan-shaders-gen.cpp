@@ -924,6 +924,12 @@ void process_shaders() {
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
+#ifdef GGML_VULKAN_DSV41_KV_TEST
+    string_to_spv("dsv41_kv_pack",   "dsv41-kv.comp", {{"OP", "0"}});
+    string_to_spv("dsv41_kv_score",  "dsv41-kv.comp", {{"OP", "1"}});
+    string_to_spv("dsv41_kv_gather", "dsv41-kv.comp", {{"OP", "2"}});
+    string_to_spv("dsv41_kv_rank",   "dsv41-kv.comp", {{"OP", "3"}});
+#endif
     string_to_spv("top_k_rows_i32", "top_k_rows.comp", {{"OUT_TYPE", "int"}, {"IS_LIST", "1"}});
     string_to_spv("top_k_rows_f16", "top_k_rows.comp", {{"OUT_TYPE", "uint16_t"}, {"IS_LIST", "0"}});
     string_to_spv("top_k_rows_f32", "top_k_rows.comp", {{"OUT_TYPE", "uint"}, {"IS_LIST", "0"}});

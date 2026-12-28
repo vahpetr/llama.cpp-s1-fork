@@ -3,5 +3,8 @@ project("vulkan-shaders-gen" C CXX)
 
 set(TARGET vulkan-shaders-gen)
 add_executable(${TARGET} vulkan-shaders-gen.cpp)
+if (GGML_VULKAN_DSV41_KV_TEST)
+    target_compile_definitions(${TARGET} PRIVATE GGML_VULKAN_DSV41_KV_TEST)
+endif()
 install(TARGETS ${TARGET} RUNTIME)
 target_compile_features(${TARGET} PRIVATE cxx_std_17)

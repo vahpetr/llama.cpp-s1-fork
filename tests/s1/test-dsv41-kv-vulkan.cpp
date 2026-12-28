@@ -1,5 +1,5 @@
 // [TAG_DSV41_KV_SHADER] Standalone CPU oracle and optional software Vulkan test.
-// No model, network, GGML graph or real device. See docs/s1/KV_SHADER.md.
+// No model, network or real device. See docs/s1/KV_SHADER.md.
 #include "llama-dsv41-cpu.h"
 #include <array>
 #include <chrono>
@@ -149,8 +149,13 @@ struct example {
     }
 };
 
-#ifdef S1_LVP
+#if defined(S1_KV_GGML)
+#include "dsv41-kv-ggml.h"
+#elif defined(S1_LVP)
 #include "dsv41-kv-lvp.h"
+#endif
+
+#if defined(S1_LVP) || defined(S1_KV_GGML)
 
 static void check_case(runner & vk, const example & e) {
     const auto & p = e.p;
@@ -251,7 +256,10 @@ int main(int argc, char ** argv) {
     const uint one = 1u;
     REQUIRE(argc == 2 && bits(1.0f) == 0x3f800000u && *reinterpret_cast<const unsigned char *>(&one)==1);
     verify_math();
-#ifdef S1_LVP
+#if defined(S1_KV_GGML)
+    REQUIRE(!std::strcmp(argv[1],"--ggml-lavapipe"));
+    runner vk;
+#elif defined(S1_LVP)
     REQUIRE(!std::strcmp(argv[1],"--lavapipe"));
     runner vk;
 #else
@@ -259,14 +267,17 @@ int main(int argc, char ** argv) {
 #endif
     for (uint w : {64u,512u}) for (uint pad : {0u,3u}) {
         example e(w,pad);
-#ifdef S1_LVP
+#if defined(S1_LVP) || defined(S1_KV_GGML)
         check_case(vk,e);
+#endif
+#ifdef S1_KV_GGML
+        vk.integrated(e);
 #endif
         std::printf("width=%u pad=%u keys=%u queries=%u scores=%u selected=%u cache=%zu result=%zu\n",
                     w,pad,e.p.rows,e.p.tokens*e.p.heads,e.mask_words,e.p.tokens*e.p.picks,
                     e.b.cache.size()*4,e.b.dst.size()*4);
     }
-#ifdef S1_LVP
+#if defined(S1_LVP) || defined(S1_KV_GGML)
     vk.finish();
 #endif
     std::puts("verified");

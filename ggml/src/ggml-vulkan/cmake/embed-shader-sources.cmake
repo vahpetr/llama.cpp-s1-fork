@@ -3,6 +3,9 @@
 # Usage: cmake -DINPUT_DIR=<vulkan-shaders dir> -DOUTPUT=<cpp file> -P embed-shader-sources.cmake
 
 file(GLOB files "${INPUT_DIR}/*.comp" "${INPUT_DIR}/*.glsl")
+if (DSV41_TEST_DIR)
+    list(APPEND files "${DSV41_TEST_DIR}/dsv41-kv.comp" "${DSV41_TEST_DIR}/dsv41-kv.glsl")
+endif()
 list(SORT files)
 
 set(arrays "")

@@ -1,5 +1,9 @@
 #include "ggml-vulkan-common.h"
 
+#ifdef GGML_VULKAN_DSV41_KV_TEST
+#include "ggml-vulkan-dsv41.h"
+#endif
+
 #include <numeric>
 
 #define GGML_COMMON_DECL_CPP
@@ -4985,6 +4989,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
+#ifdef GGML_VULKAN_DSV41_KV_TEST
+    if (device->properties.deviceType == vk::PhysicalDeviceType::eCpu && device->driver_id == static_cast<vk::DriverId>(VK_DRIVER_ID_MESA_LLVMPIPE)) {
+        auto register_kv = [&](dsv41_vk::stage id, const char * name, size_t size, const char * data) {
+            ggml_vk_create_pipeline(device, device->pipeline_dsv41_kv[id], name, size, data,
+                                    "main", 4, sizeof(dsv41_vk::push), {1, 1, 1}, {}, 1);
+        };
+        register_kv(dsv41_vk::pack,   "dsv41_kv_pack",   dsv41_kv_pack_len,   dsv41_kv_pack_data);
+        register_kv(dsv41_vk::score,  "dsv41_kv_score",  dsv41_kv_score_len,  dsv41_kv_score_data);
+        register_kv(dsv41_vk::gather, "dsv41_kv_gather", dsv41_kv_gather_len, dsv41_kv_gather_data);
+        register_kv(dsv41_vk::rank64, "dsv41_kv_rank",   dsv41_kv_rank_len,   dsv41_kv_rank_data);
+    }
+#endif
+
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
@@ -9737,6 +9754,109 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { m_buf, k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
+
+#ifdef GGML_VULKAN_DSV41_KV_TEST
+// [TAG_DSV41_KV_GGML] Only the private builder can supply this callback.
+static void ggml_vk_dsv41_refuse_cpu(ggml_tensor *, int ith, int, void * data) {
+    if (ith == 0 && data != nullptr) {
+        *static_cast<uint32_t *>(data) = 1;
+    }
+}
+
+ggml_tensor * dsv41_vk::make_probe(ggml_context * ctx, ggml_tensor * work, ggml_tensor * input,
+                                    const probe & p, uint32_t * cpu_refused) {
+    if (!ctx || !work || !input || !cpu_refused || !p.valid()) {
+        return nullptr;
+    }
+    ggml_tensor * node = ggml_custom_inplace(ctx, work, &input, 1, ggml_vk_dsv41_refuse_cpu, 1, cpu_refused);
+    memcpy(node->op_params + GGML_INTERNAL_OP_PARAMS, &p, sizeof(p));
+    return node;
+}
+
+static bool ggml_vk_is_dsv41_probe(const ggml_tensor * node) {
+    ggml_custom_op_params op;
+    memcpy(&op, node->op_params, sizeof(op));
+    return node->op == GGML_OP_CUSTOM && op.fun == ggml_vk_dsv41_refuse_cpu && op.n_tasks == 1 && op.userdata;
+}
+
+static bool ggml_vk_dsv41_supported(const vk_device & device, const ggml_tensor * node, dsv41_vk::probe & p) {
+    const ggml_tensor * work = node->src[0];
+    const ggml_tensor * src = node->src[1];
+    const auto & limits = device->properties.limits;
+    memcpy(&p, node->op_params + GGML_INTERNAL_OP_PARAMS, sizeof(p));
+    if (!p.valid() || !work || !src || !ggml_vk_is_dsv41_probe(node) ||
+        device->properties.deviceType != vk::PhysicalDeviceType::eCpu ||
+        device->driver_id != static_cast<vk::DriverId>(VK_DRIVER_ID_MESA_LLVMPIPE) ||
+        !device->pipeline_dsv41_kv[0] || limits.maxComputeWorkGroupInvocations < 64 ||
+        limits.maxComputeWorkGroupSize[0] < 64 || limits.minStorageBufferOffsetAlignment > 256 ||
+        limits.maxComputeWorkGroupCount[0] <= uint32_t(p.rows) + p.tokens*p.heads ||
+        limits.maxComputeWorkGroupCount[1] <= p.tokens || !work->data || !src->data ||
+        work->view_src || src->view_src || work->view_offs || src->view_offs ||
+        work->op != GGML_OP_NONE || src->op != GGML_OP_NONE ||
+        node->view_src != work || node->view_offs || node->data != work->data ||
+        work->type != GGML_TYPE_I32 || node->type != GGML_TYPE_I32 || src->type != GGML_TYPE_F32 ||
+        work->ne[0] != p.work_words() || node->ne[0] != p.work_words() || src->ne[0] != p.input_words()) {
+        return false;
+    }
+    for (int i = 2; i < GGML_MAX_SRC; ++i) {
+        if (node->src[i]) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * t : { node, work, src }) {
+        if (!ggml_is_vector(t) || !ggml_is_contiguous(t) || !t->buffer ||
+            t->buffer->buft != &device->buffer_type || t->buffer != work->buffer) {
+            return false;
+        }
+        const auto offset = reinterpret_cast<uintptr_t>(t->data) - reinterpret_cast<uintptr_t>(vk_ptr_base);
+        if (offset > t->buffer->size || ggml_nbytes(t) > t->buffer->size - offset ||
+            offset % limits.minStorageBufferOffsetAlignment != 0) {
+            return false;
+        }
+    }
+    const auto a = reinterpret_cast<uintptr_t>(work->data);
+    const auto b = reinterpret_cast<uintptr_t>(src->data);
+    return a < b ? b - a >= ggml_nbytes(work) : a - b >= ggml_nbytes(src);
+}
+
+static vk_subbuffer ggml_vk_dsv41_range(const vk_subbuffer & storage, uint32_t first, uint32_t words) {
+    GGML_ASSERT(4ull*(first+words) <= storage.size);
+    return {storage.buffer, storage.offset+4ull*first, 4ull*words};
+}
+
+// A diagnostic can run an isolated stage or record the four stages in the same compute context.
+static void ggml_vk_dsv41_dispatch(ggml_backend_vk_context * ctx, vk_context & compute, const ggml_tensor * node) {
+    using namespace dsv41_vk;
+    probe p;
+    GGML_ASSERT(ggml_vk_dsv41_supported(ctx->device, node, p));
+    const auto work = ggml_vk_tensor_subbuffer(ctx, node, false);
+    const auto src = ggml_vk_dsv41_range(ggml_vk_tensor_subbuffer(ctx, node->src[1], false), margin, p.input);
+    const auto cache = ggml_vk_dsv41_range(work, p.cache_begin(), p.cache);
+    const auto aux = ggml_vk_dsv41_range(work, p.aux_begin(), p.aux);
+    const auto dst = ggml_vk_dsv41_range(work, p.result_begin(), p.result);
+    const push args = p.params();
+    auto dispatch = [&](stage op) {
+        vk_pipeline & pipeline = ctx->device->pipeline_dsv41_kv[op];
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        // As in the standalone test, deliberately dispatch one spare workgroup.
+        const uint32_t x = op == pack ? args.rows + args.tokens*args.heads :
+                           op == score ? args.rows : op == rank64 ? 1u : args.picks;
+        ggml_vk_dispatch_pipeline(ctx, compute, pipeline, {src, cache, aux, dst}, args,
+                                  {x+1, op == pack ? 1u : args.tokens+1, 1});
+    };
+    if (p.mode != chain) {
+        dispatch(static_cast<stage>(p.mode));
+        return;
+    }
+    dispatch(pack);
+    ggml_vk_sync_buffers(ctx, compute);
+    dispatch(score);
+    ggml_vk_sync_buffers(ctx, compute);
+    dispatch(rank64);
+    ggml_vk_sync_buffers(ctx, compute);
+    dispatch(gather);
+}
+#endif
 
 static bool ggml_vk_is_top_k_rows(const ggml_tensor * op) {
     const char * id = ggml_internal_op_id(op);
@@ -17035,6 +17155,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
 
     case GGML_OP_CUSTOM:
+#ifdef GGML_VULKAN_DSV41_KV_TEST
+        if (ggml_vk_is_dsv41_probe(node)) {
+            ggml_vk_dsv41_dispatch(ctx, compute_ctx, node);
+            break;
+        }
+#endif
         GGML_ASSERT(ggml_vk_is_top_k_rows(node));
         ggml_vk_top_k_rows(ctx, compute_ctx, node);
 
@@ -20864,6 +20990,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_CUSTOM:
             {
+#ifdef GGML_VULKAN_DSV41_KV_TEST
+                if (ggml_vk_is_dsv41_probe(op)) {
+                    dsv41_vk::probe p;
+                    return ggml_vk_dsv41_supported(device, op, p);
+                }
+#endif
                 // Only the internal op ggml_internal_top_k_rows. Its builder checks the types, n_group and the grouped
                 // list size.
                 if (!ggml_vk_is_top_k_rows(op) || device->pipeline_top_k_rows[0] == nullptr) {

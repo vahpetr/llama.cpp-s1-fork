@@ -1,8 +1,9 @@
 # Packed post-RoPE rows on software Vulkan
 
-This isolated experiment tests conversion, scoring, selection and selective decoding
-against the scalar [CPU reference](KV_CPU.md). It requires no weights. It has no
-model switch, Vulkan backend registration, cache state API or physical device test.
+The standalone test checks conversion, scoring, selection and selective decoding
+against the scalar [CPU reference](KV_CPU.md). It requires no weights. The optional
+[GGML test](#optional-ggml-graph-test-on-lavapipe) adds graph execution. Neither
+test has a model switch, cache state API or physical device test.
 
 ## Reproduce
 
@@ -72,3 +73,50 @@ costs. They do not measure throughput in a model or memory savings of a full
 context. A backend implementation still needs GPU-resident dependencies, actual
 block selection and masks, graph integration and a comparison using the target
 driver.
+
+## Optional GGML graph test on Lavapipe
+
+`GGML_VULKAN_DSV41_KV_TEST` defaults to OFF. The test target links only to
+`ggml-base` and `ggml-vulkan`. Build from a full source checkout in a fresh
+directory. Use an isolated Linux environment with only the Mesa Lavapipe ICD,
+no physical device nodes, Vulkan build headers and a local Shaderc checkout
+including its dependencies.
+
+```sh
+cmake -S . -B build-kv-graph -DCMAKE_BUILD_TYPE=Release \
+    -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF \
+    -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+    -DGGML_VULKAN=ON -DGGML_VULKAN_DSV41_KV_TEST=ON \
+    -DGGML_VULKAN_SHADERC_SOURCE_DIR="${SHADERC_SRC:?set the local Shaderc source path}" \
+    -DGGML_BACKEND_DL=OFF -DGGML_CPU=OFF -DGGML_NATIVE=OFF \
+    -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
+cmake --build build-kv-graph -j1 --target test-dsv41-kv-ggml
+env -i PATH=/usr/bin:/bin HOME="$PWD/build-kv-graph" LP_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+    VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json GGML_VK_VISIBLE_DEVICES=0 \
+    build-kv-graph/bin/test-dsv41-kv-ggml --ggml-lavapipe
+```
+
+The backend embeds the two standalone GLSL files and registers four Shaderc
+recipes. They compile on demand. The private builder creates a single
+`GGML_OP_CUSTOM` view on an I32 workspace with an F32 input. A distinct non-null
+CPU callback marks the run invalid. The harness requires an allocated graph
+on llvmpipe and calls the Vulkan backend directly. It also checks refusal of
+a different callback and malformed descriptors. There is no model flag or
+CPU scheduler path.
+
+The test repeats all 100 individual cases above. Four more graphs execute
+pack, score, diagnostic rank and gather with three Vulkan memory barriers.
+Each graph must reconstruct every expected cache, query, score, ID and selected
+value without intermediate host reads or a dense K reconstruction. Four
+further graphs inject a nonfinite input over a previously valid cache. Later
+workgroups can finish and write memory after an error. The host rejects the
+whole result when the sticky status is nonzero. This test has no persistent
+cache or rollback.
+
+For each graph, the host initializes two tensors, then reads the workspace
+and checks that the original input stayed intact. The timing covers
+`ggml_backend_graph_compute` only and may include first-use compilation.
+The `rank64` stage uses the standalone selector and its -1 sentinel. It
+cannot implement the model's block selection or attention ordering. No
+production cache, sparse attention, model logits, physical GPU timings or
+long-context limits are tested here.
