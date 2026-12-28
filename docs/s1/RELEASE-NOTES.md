@@ -17,6 +17,40 @@ and the measured build share tree `259215dbb53b985c3df5bc55e36cbcc92c9defc6`.
 See [how to check the binaries and build from source](../../deploy/image/README.md).
 The two servers need separate storage. Load one model at a time on a shared GPU.
 
+### Pin the shared image
+
+The `v81` and `v81k` tags share one Linux amd64 manifest.
+Pin the digest for repeatable deployments.
+
+```sh
+docker pull vahpetr/llama-cpp-s1-fork@sha256:0a258f64918abab074c6055f6c3310c5a9340ce5af3f8aa1ce2e0e148e17ad08
+```
+
+Image config
+`sha256:4ec809ca90c2b981be86111d7550771e6b11bad9a2aed62da1d6bf0cc13e192f`
+retains the 15 uncompressed layer digests of v80 and adds one for
+`/opt/deepseek41`. The image version label is `ffb9df672-s1-v81`.
+
+### Main server checks
+
+The same amd64 image passed three single-slot tests on a Radeon 8060S
+with a configured capacity of 1,048,576 positions. Qwen3.8 used MTP with
+a locally trimmed draft vocabulary, Qwen4 used no speculative model and
+Muse Glimmer 1.5 used DFlash. The tests used isolated storage and local
+requests, with the Qwen4 log level raised to show device placement.
+
+Each model completed five chat requests with two simulated lookups.
+Each restored a snapshot at 2,079 positions. The 64 output token IDs
+and token trace matched the continuation from the live slot.
+Restoring into an occupied slot returned HTTP 409. The deepest slot held
+2,654 positions. These checks cover short text requests. They do not
+measure full-context throughput, validate image inputs or qualify every
+public deployment configuration.
+
+The packaged DeepSeek launcher enumerated both software Vulkan and the
+Radeon 8060S with RADV in separate checks. No DeepSeek weights were
+loaded in the assembled image.
+
 ### DeepSeek validation scope
 
 A short Vulkan test on the Radeon 8060S used the packaged DeepSeek binaries
