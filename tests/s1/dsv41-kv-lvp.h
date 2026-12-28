@@ -1,10 +1,14 @@
 #pragma once
-// [TAG_DSV41_KV_SHADER] Require an isolated software ICD and one CPU device.
+// [TAG_DSV41_KV_SHADER] Require an isolated software ICD unless built for S1_DSV41_KV_RADV.
 // Each invocation is a standalone submission with host-visible coherent buffers.
 #include <vulkan/vulkan.h>
 #include <unistd.h>
 
 #define VK_OK(call) do { VkResult result = (call); REQUIRE(result == VK_SUCCESS); } while (0)
+#ifdef S1_DSV41_KV_RADV
+#include "dsv41-kv-radv.h"
+#endif
+#line 8
 struct runner {
     VkInstance instance{};
     VkDevice device{};
@@ -28,10 +32,16 @@ struct runner {
     uint count[4]{};
 
     runner() {
+#ifdef S1_DSV41_KV_RADV
+        kv_radv::require_environment();
+#else
+#line 31
         const char * icd=std::getenv("VK_DRIVER_FILES");
         REQUIRE(icd && !std::strcmp(icd,"/usr/share/vulkan/icd.d/lvp_icd.json"));
         REQUIRE(!std::getenv("VK_ICD_FILENAMES") && !std::getenv("VK_ADD_DRIVER_FILES"));
         REQUIRE(access("/dev/dri", F_OK) != 0 && access("/dev/kfd", F_OK) != 0 && access("/dev/nvidiactl", F_OK) != 0);
+#endif
+#line 35
         VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         app.apiVersion=VK_API_VERSION_1_2;
         VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -46,11 +56,17 @@ struct runner {
         props.pNext=&driver;
         vkGetPhysicalDeviceProperties2(gpu,&props);
         const auto & dev=props.properties;
+#ifdef S1_DSV41_KV_RADV
+        kv_radv::identify(gpu, driver.driverID, dev, bytes, sizeof(uint)*margin);
+#else
+#line 49
         REQUIRE(driver.driverID==VK_DRIVER_ID_MESA_LLVMPIPE && dev.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU);
         REQUIRE(dev.apiVersion>=VK_API_VERSION_1_2 && dev.limits.maxStorageBufferRange>=bytes &&
                 dev.limits.maxComputeWorkGroupInvocations>=64 && dev.limits.maxComputeWorkGroupSize[0]>=64 &&
                 sizeof(uint)*margin % dev.limits.minStorageBufferOffsetAlignment == 0);
         std::printf("software=llvmpipe api=%u driver=%u\n",dev.apiVersion,dev.driverVersion);
+#endif
+#line 54
         vkGetPhysicalDeviceQueueFamilyProperties(gpu,&n,nullptr);
         std::vector<VkQueueFamilyProperties> families(n);
         vkGetPhysicalDeviceQueueFamilyProperties(gpu,&n,families.data());
@@ -75,11 +91,17 @@ struct runner {
             VK_OK(vkCreateBuffer(device,&bc,nullptr,&m.buffer));
             VkMemoryRequirements req{};
             vkGetBufferMemoryRequirements(device,m.buffer,&req);
+#ifdef S1_DSV41_KV_RADV
+            const uint idx=kv_radv::memory_type(types, req, bytes);
+#else
+#line 78
             uint idx=0;
             constexpr uint flags=VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             while (idx<types.memoryTypeCount && (!(req.memoryTypeBits & (1u<<idx)) ||
                    (types.memoryTypes[idx].propertyFlags & flags)!=flags)) ++idx;
             REQUIRE(idx<types.memoryTypeCount && req.size<=2*bytes);
+#endif
+#line 83
             VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             ai.allocationSize=req.size; ai.memoryTypeIndex=idx;
             VK_OK(vkAllocateMemory(device,&ai,nullptr,&m.memory));
@@ -87,6 +109,12 @@ struct runner {
             void * ptr=nullptr;
             VK_OK(vkMapMemory(device,m.memory,0,bytes,0,&ptr));
             m.ptr=static_cast<uint *>(ptr);
+#ifdef S1_DSV41_KV_RADV
+            REQUIRE(m.ptr);
+            std::printf("buffer=%u bytes=%zu req=%llu mask=%u type=%u flags=%u\n", j, bytes,
+                        (unsigned long long) req.size, req.memoryTypeBits, idx, types.memoryTypes[idx].propertyFlags);
+#endif
+#line 90
         }
         VkDescriptorSetLayoutCreateInfo sc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         sc.bindingCount=4; sc.pBindings=bindings;
@@ -102,8 +130,15 @@ struct runner {
         VkPipelineLayoutCreateInfo lc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         lc.setLayoutCount=1; lc.pSetLayouts=&sets; lc.pushConstantRangeCount=1; lc.pPushConstantRanges=&range;
         VK_OK(vkCreatePipelineLayout(device,&lc,nullptr,&layout));
+#ifndef S1_DSV41_KV_RADV
         const char * names[]={"pack.spv","score.spv","gather.spv","topk.spv"};
+#endif
         for (uint j=0; j<4; ++j) {
+#ifdef S1_DSV41_KV_RADV
+            VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            mc.codeSize=kv_radv::modules[j].bytes; mc.pCode=kv_radv::modules[j].code;
+#else
+#line 107
             FILE * f=std::fopen(names[j],"rb");
             REQUIRE(f && !std::fseek(f,0,SEEK_END));
             const long len=std::ftell(f);
@@ -112,6 +147,8 @@ struct runner {
             REQUIRE(std::fread(spv.data(),4,spv.size(),f)==spv.size() && !std::fclose(f) && spv[0]==0x07230203u);
             VkShaderModuleCreateInfo mc{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             mc.codeSize=len; mc.pCode=spv.data();
+#endif
+#line 115
             VkShaderModule module{};
             VK_OK(vkCreateShaderModule(device,&mc,nullptr,&module));
             VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};

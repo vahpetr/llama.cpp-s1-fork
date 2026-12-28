@@ -1,5 +1,5 @@
 // [TAG_DSV41_KV_SHADER] Standalone CPU oracle and optional software Vulkan test.
-// No model, network or real device. See docs/s1/KV_SHADER.md.
+// The separate [TAG_DSV41_KV_RADV] build requires an explicit physical-device argument.
 #include "llama-dsv41-cpu.h"
 #include <array>
 #include <chrono>
@@ -149,13 +149,18 @@ struct example {
     }
 };
 
+#if defined(S1_DSV41_KV_RADV) && (S1_DSV41_KV_RADV != 1 || defined(S1_KV_GGML) || defined(S1_LVP))
+#error "The physical diagnostic requires its own build"
+#endif
+// Keep existing refusal diagnostics stable for the software builds.
+#line 152
 #if defined(S1_KV_GGML)
 #include "dsv41-kv-ggml.h"
-#elif defined(S1_LVP)
+#elif defined(S1_LVP) || defined(S1_DSV41_KV_RADV)
 #include "dsv41-kv-lvp.h"
 #endif
 
-#if defined(S1_LVP) || defined(S1_KV_GGML)
+#if defined(S1_LVP) || defined(S1_KV_GGML) || defined(S1_DSV41_KV_RADV)
 
 static void check_case(runner & vk, const example & e) {
     const auto & p = e.p;
@@ -259,15 +264,20 @@ int main(int argc, char ** argv) {
 #if defined(S1_KV_GGML)
     REQUIRE(!std::strcmp(argv[1],"--ggml-lavapipe"));
     runner vk;
+#elif defined(S1_DSV41_KV_RADV)
+    REQUIRE(!std::strcmp(argv[1],"--physical"));
+    runner vk;
 #elif defined(S1_LVP)
+#line 263
     REQUIRE(!std::strcmp(argv[1],"--lavapipe"));
     runner vk;
 #else
+#line 266
     REQUIRE(!std::strcmp(argv[1],"--cpu"));
 #endif
     for (uint w : {64u,512u}) for (uint pad : {0u,3u}) {
         example e(w,pad);
-#if defined(S1_LVP) || defined(S1_KV_GGML)
+#if defined(S1_LVP) || defined(S1_KV_GGML) || defined(S1_DSV41_KV_RADV)
         check_case(vk,e);
 #endif
 #ifdef S1_KV_GGML
@@ -277,7 +287,7 @@ int main(int argc, char ** argv) {
                     w,pad,e.p.rows,e.p.tokens*e.p.heads,e.mask_words,e.p.tokens*e.p.picks,
                     e.b.cache.size()*4,e.b.dst.size()*4);
     }
-#if defined(S1_LVP) || defined(S1_KV_GGML)
+#if defined(S1_LVP) || defined(S1_KV_GGML) || defined(S1_DSV41_KV_RADV)
     vk.finish();
 #endif
     std::puts("verified");
