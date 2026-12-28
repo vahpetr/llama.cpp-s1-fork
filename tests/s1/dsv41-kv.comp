@@ -1,0 +1,218 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "dsv41-kv.glsl"
+#ifndef OP
+#error "specify OP"
+#endif
+
+// [TAG_DSV41_KV_SHADER] Standalone post-RoPE prototype, 32-bit storage only.
+// Compile four variants (-DOP=0, 1, 2, 3). Strides count 32-bit words.
+// No whole-cache unpack. One workgroup handles a row, a score or a selected key.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer F32 { uint src[]; };
+layout(binding = 1, std430) buffer Cache { uint data[]; };
+#if OP == 3
+layout(binding = 2, std430) buffer Metadata { uint aux[]; };
+#else
+layout(binding = 2, std430) readonly buffer Metadata { uint aux[]; };
+#endif
+layout(binding = 3, std430) buffer Result { uint dst[]; };
+layout(push_constant) uniform Params {
+    uint width, rows, heads, tokens;
+    uint in_k, in_q, out_k, out_q;
+    uint picks, step_k, step_score;
+} p;
+
+// Source and cache: combined K and IK rows, then token-major IQ heads.
+// Metadata: mask bits (tokens x rows), weights (tokens x heads), then row IDs.
+// Result: sticky failure bits, score rows, gathered K with one padded stride per ID.
+const uint SHAPE = 1u, INPUT_BAD = 2u, SCALE_BAD = 4u, MASK_BAD = 8u, ID_BAD = 16u, MATH_BAD = 32u;
+const uint NEG_INF = 0xff800000u;
+shared uint failure;
+uint tid;
+bool finite_bits(uint value) { return (value & 0x7f800000u) != 0x7f800000u; }
+bool shape_ok() {
+    if ((p.width != 64u && p.width != 512u) || p.rows == 0u || p.rows > 1048576u ||
+        p.heads == 0u || p.heads > 64u || p.tokens == 0u || p.tokens > 64u ||
+        p.in_k < p.width+128u || p.in_k > 1024u || p.in_q < 128u || p.in_q > 256u ||
+        p.out_k < p.width/64u*9u+17u || p.out_k > 128u || p.out_q < 17u || p.out_q > 32u ||
+        p.picks == 0u || p.picks > min(p.rows,512u) || p.step_k < p.width || p.step_k > 1024u ||
+        p.step_score < p.rows || p.step_score > p.rows+64u) return false;
+    return p.rows*p.in_k+p.tokens*p.heads*p.in_q <= uint(src.length()) &&
+           p.rows*p.out_k+p.tokens*p.heads*p.out_q <= uint(data.length()) &&
+           p.tokens*(p.rows+p.heads+p.picks) <= uint(aux.length()) &&
+           1u+p.tokens*(p.step_score+p.picks*p.step_k) <= uint(dst.length());
+}
+
+#if OP == 0
+// Workers compute independent scale groups. Pack the 17-byte MX blocks in
+// shared memory first, so neighboring invocations never update the same word.
+shared uint stage[356];
+void encode_row(uint i) {
+    bool query = i >= p.rows;
+    if (query && i-p.rows >= p.tokens*p.heads) return;
+    uint width = query ? 0u : p.width;
+    uint base = query ? p.rows*p.in_k+(i-p.rows)*p.in_q : i*p.in_k;
+    uint dest = query ? p.rows*p.out_k+(i-p.rows)*p.out_q : i*p.out_k;
+    uint groups = width/16u;
+    if (tid < groups+4u) {
+        bool mx = tid >= groups;
+        uint g = mx ? tid-groups : tid;
+        uint n = mx ? 32u : 16u;
+        uint source = base + (mx ? width : 0u) + g*n;
+        uint pos = mx ? width/64u*36u+g*17u : g/4u*36u;
+        uint bytes = pos+(mx ? 1u : 4u+(g%4u)*8u);
+        uint peak = 0u;
+        for (uint j=0u; j<n; ++j) {
+            uint x = src[source+j];
+            uint b = dsv_bf16(x);
+            if (!finite_bits(x) || !finite_bits(b)) atomicOr(failure, INPUT_BAD);
+            else peak = max(peak,b & 0x7fffffffu);
+        }
+        uint scale = dsv_scale(peak,mx);
+        stage[pos+(mx ? 0u : g%4u)] = scale;
+        for (uint j=0u; j<n/2u; ++j) {
+            uint lo = dsv_id(dsv_bf16(src[source+j]),scale,mx);
+            uint hi = dsv_id(dsv_bf16(src[source+j+n/2u]),scale,mx);
+            if (!finite_bits(dsv_value(lo,scale,mx)) || !finite_bits(dsv_value(hi,scale,mx)))
+                atomicOr(failure, INPUT_BAD);
+            stage[bytes+j] = lo | (hi << 4);
+        }
+    }
+    barrier();
+    if (failure != 0u) return;
+    for (uint w=tid; w<width/64u*9u+17u; w+=64u) {
+        uint j = w*4u;
+        data[dest+w] = stage[j] | (stage[j+1u] << 8) | (stage[j+2u] << 16) | (stage[j+3u] << 24);
+    }
+}
+#else
+uint octet(uint base, uint offset) {
+    return (data[base+offset/4u] >> ((offset%4u)*8u)) & 255u;
+}
+uint read_value(uint base, uint i, bool mx) {
+    uint k = mx ? (i%32u) : (i%16u);
+    uint pos = mx ? i/32u*17u : i/64u*36u;
+    uint scale = octet(base,pos+(mx ? 0u : i/16u%4u));
+    uint n = mx ? 16u : 8u;
+    uint payload = octet(base,pos+(mx ? 1u : 4u+(i/16u%4u)*8u)+k%n);
+    uint v = dsv_value((payload >> (k/n*4u)) & 15u,scale,mx);
+    if (!finite_bits(v)) {
+        atomicOr(failure,SCALE_BAD);
+        return 0u;
+    }
+    return v;
+}
+
+#if OP == 1
+shared float terms[64];
+void score(uint i, uint t) {
+    if (i >= p.rows || t >= p.tokens) return;
+    uint mask_bits = aux[t*p.rows+i];
+    uint dest = 1u+t*p.step_score+i;
+    if (mask_bits != 0u) {
+        if (tid == 0u) {
+            if (mask_bits == NEG_INF) dst[dest] = NEG_INF;
+            else atomicOr(failure,MASK_BAD);
+        }
+        return;
+    }
+    if (tid < p.heads) {
+        uint key = i*p.out_k + p.width/64u*9u;
+        uint head = t*p.heads+tid;
+        uint query = p.rows*p.out_k+head*p.out_q;
+        precise float product_sum = 0.0;
+        for (uint j=0u; j<128u; ++j) {
+            float k = uintBitsToFloat(read_value(key,j,true));
+            float q = uintBitsToFloat(read_value(query,j,true));
+            product_sum += k*q;
+        }
+        float weight = uintBitsToFloat(aux[p.tokens*p.rows+head]);
+        precise float term = max(product_sum,0.0)*weight;
+        if (!finite_bits(floatBitsToUint(product_sum)) || !finite_bits(floatBitsToUint(weight)) ||
+            !finite_bits(floatBitsToUint(term))) atomicOr(failure,MATH_BAD);
+        terms[tid] = term;
+    }
+    barrier();
+    if (tid == 0u && failure == 0u) {
+        precise float total = 0.0;
+        for (uint h=0u; h<p.heads; ++h) total += terms[h];
+        if (finite_bits(floatBitsToUint(total))) dst[dest] = floatBitsToUint(total);
+        else atomicOr(failure,MATH_BAD);
+    }
+}
+#elif OP == 2
+void gather_key(uint j, uint t) {
+    if (j >= p.picks || t >= p.tokens) return;
+    uint slot = t*p.picks+j;
+    uint id = aux[p.tokens*(p.rows+p.heads)+slot];
+    uint dest = 1u+p.tokens*p.step_score+slot*p.step_k;
+    bool pad = id == 0xffffffffu;
+    if (!pad) {
+        if (id >= p.rows) { atomicOr(failure,ID_BAD); return; }
+        if (aux[t*p.rows+id] != 0u) { atomicOr(failure,MASK_BAD); return; }
+    }
+    uint values[8];
+    for (uint k=0u; k<p.width/64u; ++k)
+        values[k] = pad ? 0u : read_value(id*p.out_k,k*64u+tid,false);
+    barrier();
+    if (failure != 0u) return;
+    for (uint k=0u; k<p.width/64u; ++k) dst[dest+k*64u+tid] = values[k];
+}
+#elif OP == 3
+// Small reference selection, up to 64 rows. Larger graphs should use GGML TOP_K.
+// Resolve exact score ties in increasing row order and fill unused slots with -1.
+shared float ranked[64];
+shared uint choice[64];
+void rank_rows(uint t) {
+    if (t >= p.tokens) return;
+    if (p.rows > 64u) { atomicOr(failure,SHAPE); return; }
+    choice[tid] = 0xffffffffu;
+    if (tid < p.rows) {
+        uint mask_bits = aux[t*p.rows+tid];
+        uint score_bits = dst[1u+t*p.step_score+tid];
+        if (mask_bits == 0u) {
+            if (!finite_bits(score_bits)) atomicOr(failure,MATH_BAD);
+        } else if (mask_bits != NEG_INF || score_bits != NEG_INF) {
+            atomicOr(failure,MASK_BAD);
+        }
+        ranked[tid] = uintBitsToFloat(score_bits);
+    }
+    barrier();
+    if (failure != 0u) return;
+    if (tid < p.rows && floatBitsToUint(ranked[tid]) != NEG_INF) {
+        uint rank = 0u;
+        for (uint j=0u; j<p.rows; ++j) {
+            if (ranked[j] > ranked[tid] || (ranked[j] == ranked[tid] && j < tid)) ++rank;
+        }
+        if (rank < p.picks) choice[rank] = tid;
+    }
+    barrier();
+    if (tid < p.picks) aux[p.tokens*(p.rows+p.heads)+t*p.picks+tid] = choice[tid];
+}
+#else
+#error "invalid OP"
+#endif
+#endif
+
+void main() {
+    tid = gl_LocalInvocationID.x;
+    if (tid == 0u) failure = 0u;
+    barrier();
+    if (!shape_ok()) {
+        if (tid == 0u && dst.length() > 0) atomicOr(dst[0],SHAPE);
+        return;
+    }
+    uint i = gl_WorkGroupID.x + gl_WorkGroupID.z*gl_NumWorkGroups.x;
+#if OP == 0
+    if (gl_WorkGroupID.y == 0u) encode_row(i);
+#elif OP == 1
+    score(i,gl_WorkGroupID.y);
+#elif OP == 2
+    gather_key(i,gl_WorkGroupID.y);
+#else
+    if (i == 0u) rank_rows(gl_WorkGroupID.y);
+#endif
+    barrier();
+    if (tid == 0u && failure != 0u) atomicOr(dst[0],failure);
+}
