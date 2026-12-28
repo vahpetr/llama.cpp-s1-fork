@@ -5,6 +5,7 @@
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
+#include "ggml-vulkan-options.h"
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
@@ -11538,19 +11539,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const ggml_type k_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : k->type;
     const ggml_type v_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : v->type;
 
-    // [TAG_VK_S1_FA_SCALAR] Masked V can affect the CM1 result on Strix Halo. Select before GQA retunes N.
-    static const bool s1_fa_scalar = [] {
-        const char * value = getenv("GGML_VK_S1_FA_SCALAR");
-        return value && strcmp(value, "1") == 0;
-    }();
-    const bool use_s1_scalar = s1_fa_scalar &&
+    // [TAG_VK_FA_FORCE_SCALAR] Masked V can affect the CM1 result on Strix Halo. Select before GQA retunes N.
+    static const bool force_scalar = ggml_vk_options::force_scalar_fa();
+    const bool use_scalar_fa = force_scalar &&
         ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->properties.deviceID == 0x1586 &&
         ctx->device->driver_id == vk::DriverId::eMesaRadv && ctx->device->coopmat1_fa_support && !ctx->device->coopmat2 &&
         HSK == 512 && HSV == 512 && neq1 == 1 && neq2 == 64 && nek2 == 1 && nev2 == 1 &&
         q->type == GGML_TYPE_F32 && f32acc && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
         mask && mask->type == GGML_TYPE_F16 && !kv_rows && !bias_indexed;
     const auto tune = [&](uint32_t rows, bool allow_flip = true) {
-        if (use_s1_scalar) {
+        if (use_scalar_fa) {
             return get_fa_tuning_params_scalar(ctx->device, HSK, HSV, rows, KV, k_type_eff, v_type_eff, f32acc, use_kv_rows);
         }
         return get_fa_tuning_params(ctx->device, HSK, HSV, rows, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows, allow_flip);
@@ -21205,7 +21203,7 @@ static uint64_t ggml_backend_vk_device_get_tensor_limit(ggml_backend_dev_t dev) 
 }
 
 // [TAG_MOE_UMA_UPLOAD] Query the actual allocation after the caller fences its backend.
-static uint32_t ggml_backend_vk_s1_bank_flags(ggml_backend_t backend, const ggml_tensor * bank) {
+static uint32_t ggml_backend_vk_get_mapped_weight_flags(ggml_backend_t backend, const ggml_tensor * bank) {
     if (!ggml_backend_is_vk(backend) || !backend->context || !bank || !bank->buffer || !bank->buffer->context ||
         bank->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend) ||
         bank->buffer->iface.set_tensor != ggml_backend_vk_buffer_set_tensor ||
@@ -21235,8 +21233,9 @@ static uint32_t ggml_backend_vk_s1_bank_flags(ggml_backend_t backend, const ggml
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
-    if (strcmp(name, "ggml_backend_vk_s1_bank_flags") == 0) {
-        return (void *) ggml_backend_vk_s1_bank_flags;
+    if (strcmp(name, "ggml_backend_vk_get_mapped_weight_flags") == 0 ||
+        strcmp(name, "ggml_backend_vk_s1_bank_flags") == 0) {
+        return (void *) ggml_backend_vk_get_mapped_weight_flags;
     }
     if (strcmp(name, "ggml_backend_dev_get_tensor_limit") == 0) {
         return (void *) ggml_backend_vk_device_get_tensor_limit;

@@ -387,6 +387,9 @@ llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
 unset(LLAMA_TEST_NAME)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
+# [TAG_VK_FA_FORCE_SCALAR] Manual masked attention check. Keep the legacy target below.
+llama_build(test-vk-fa-mask.cpp LINK ggml)
+
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-moe-banks.cpp LINK ggml)

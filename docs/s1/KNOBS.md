@@ -11,7 +11,7 @@ See the [patch list](PATCHES.md) for scope and validation. The settings below ar
 | #34914 | `--s1-skipped-rows` | off | Export a seven-layer fixture with `test-llama-archs -a deepseek41 -o <dir>`. Incompatible with `--s1-engram` and `--kv-shift`. The runtime fix has no switch. |
 | 0567 / 0569 | `test-moe-cost --synthetic-trace`, `--multi-trace` | off | [Check synthetic cache decisions](#synthetic-traces) with Python 3.10+ on Linux. |
 | 0577 | `LLAMA_MOE_CACHE_DIRECT_HOST` | unset | Only `1` selects aligned CPU staging for Linux Vulkan fixed banks. Request direct reads separately with `LLAMA_MOE_CACHE_DIRECT_IO=1`. Check the [stage and final read total](DEEPSEEK41.md#linux-vulkan-direct-reads) to rule out fallback. |
-| 0578 | `GGML_VK_S1_FA_SCALAR` | unset | Only `1` selects scalar Flash Attention for [one masked D512 query on RADV](DEEPSEEK41.md#masked-vulkan-attention), device `1002:1586`, cooperative matrix version 1. Set it before startup. The Vulkan backend reads it once. |
+| 0578 / 0596 | `GGML_VK_FA_FORCE_SCALAR` | unset | Only `1` selects scalar Flash Attention for [one masked D512 query on RADV](DEEPSEEK41.md#masked-vulkan-attention), device `1002:1586`, cooperative matrix version 1. See [older spellings and conflicts](DEEPSEEK41.md#vulkan-option-names). |
 | 0580 | `LLAMA_MOE_CACHE_PREAD_FD` | unset | [Record direct reads](#direct-read-observations) in a private anonymous file supplied by the controller. Linux x86-64 only. |
 | 0581 | `LLAMA_MOE_CACHE_UMA_UPLOAD` | unset | Only `1` requests [mapped bank uploads](#mapped-bank-uploads) after CPU staging. |
 | 0582 | `LLAMA_MOE_CACHE_PREAD_VERSION` | unset | Requires `LLAMA_MOE_CACHE_PREAD_FD`. Unset or `1` keeps version 1. Only `2` enables [file boundary records](#version-2-file-boundaries). |
@@ -78,9 +78,10 @@ Compare hit and miss counts, token IDs and logits on identical synthetic inputs 
 
 ## Vulkan buffer placement on RADV
 
-Leave `GGML_VK_S1_STRICT_GTT` unset for ordinary operation. **Use a disposable process for this diagnostic.**
+Leave `GGML_VK_STRICT_UMA_HEAP_SPLIT` and [its alias](DEEPSEEK41.md#vulkan-option-names) unset for ordinary operation.
+**Use a disposable process for this diagnostic.**
 The first Vulkan device buffer request reads the variable once. Only `1` enables it.
-A different value, even `0` or the empty string, causes `s1_gtt denied=option` and exits the process.
+A different value, even `0` or the empty string, causes `denied=option` and exits the process.
 The [allocator](../../ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp) handles diagnostic failures
 with `std::_Exit(3)`. This skips destructors and exit handlers throughout the process.
 
@@ -94,7 +95,8 @@ Unset `GGML_VK_PREFER_HOST_MEMORY`, `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM`, `GGML
 | Above 2 GiB, including large model chunks | Flags 7, device local, host visible and coherent | Heap 1, device local |
 
 The first eligible type must satisfy the buffer's memory mask. Allocation gets one attempt.
-For every nonempty buffer check stderr for consecutive `s1_gtt n=` lines with `bda=1 map=1`.
+For every nonempty buffer check stderr for consecutive `vk_uma_heap_split n=` lines with `bda=1 map=1`.
+The compatibility alias keeps `s1_gtt n=` for existing controllers.
 The process limit is 4,096 records. The rule covers device buffers including weights, KV and work space.
 Host buffers, imports, staging and driver-private allocations have separate paths.
 Check total live memory independently. Summing advertised heaps on an integrated GPU can double-count shared capacity.

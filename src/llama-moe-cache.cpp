@@ -1792,7 +1792,11 @@ struct llama_moe_cache::impl {
             ggml_backend_buffer_get_type(reader->stages.at(backend).buf.get()) != ggml_backend_cpu_buffer_type()) {
             return false;
         }
-        auto query = (bank_query) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_s1_bank_flags");
+        auto query = (bank_query) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_get_mapped_weight_flags");
+        if (!query) {
+            // Vulkan backends predating the capability name export only the original key.
+            query = (bank_query) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_s1_bank_flags");
+        }
         if (!query) return false;
         ggml_backend_synchronize(backend);
         std::vector<const ggml_tensor *> checked;

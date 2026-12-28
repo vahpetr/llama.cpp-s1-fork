@@ -100,6 +100,22 @@ cmake --build build-vulkan -j1 --target llama-server
 build-vulkan/bin/llama-server --list-devices
 ```
 
+## Vulkan option names
+
+Use the new names with a Vulkan library built from patch 0596 or later. Set each option in a fresh process.
+Keep the old names with earlier libraries. Those libraries ignore the new names.
+
+| Older spelling | Current spelling | Accepted values |
+| --- | --- | --- |
+| `GGML_VK_S1_FA_SCALAR` | `GGML_VK_FA_FORCE_SCALAR` | Unset or `0` for the default, `1` for the targeted path below |
+| `GGML_VK_S1_STRICT_GTT` | `GGML_VK_STRICT_UMA_HEAP_SPLIT` | Unset for the default, `1` for the [placement diagnostic](KNOBS.md#vulkan-buffer-placement-on-radv) |
+
+Both old names still work. If both spellings of an option are set, their values must be identical.
+The backend exits with status 3 on first use for conflicting values or invalid new values, including an empty string.
+With only the old attention spelling set, any value other than `1` still leaves the default in place.
+The old placement spelling still selects the `s1_gtt` journal prefix. The new spelling alone selects `vk_uma_heap_split`.
+The hardware and tensor checks are unchanged. The measured configurations below retain the original names.
+
 ## Masked Vulkan attention
 
 On a Radeon 8060S with RADV and `KHR_coopmat`, changing masked values from +0 to −0 affected **477 of 32768** outputs
@@ -108,7 +124,7 @@ The default path reproduced the same result on `1f207dd81` and `beb887b03`, both
 With the 0578 switch enabled, the count fell to **zero**. The one-query output matched the older
 `GGML_VK_DISABLE_COOPMAT=1` control bit for bit. The eight-query output stayed identical to the default.
 
-`GGML_VK_S1_FA_SCALAR=1` selects scalar Flash Attention on RADV device `1002:1586` with cooperative matrix version 1
+`GGML_VK_FA_FORCE_SCALAR=1` selects scalar Flash Attention on RADV device `1002:1586` with cooperative matrix version 1
 support for attention and no version 2 support.
 It requires one query per stream, 64 query heads sharing one KV head, native F16 keys and values of width 512,
 F32 queries, the `f32acc` pipeline flag, an F16 mask and no KV row list or indexed bias.
@@ -118,20 +134,22 @@ KV lengths, stream count, sinks and shared K/V storage are unrestricted. A direc
 A gathered batch can still match if it presents one query per stream. Other matrix operations keep their usual settings.
 
 Use the Vulkan build above. Check that `Vulkan0` is the intended RADV device with FP16 and `KHR_coopmat`.
-The [manual test](../../tests/test-s1-fa-mask.cpp) needs no model. Run each comparison in a fresh process.
+The [manual test](../../tests/test-vk-fa-mask.cpp) needs no model. The earlier target `test-s1-fa-mask` uses the same source.
+Run each comparison in a fresh process.
 
 ```bash
 cmake -S . -B build-vulkan -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TESTS=ON
-cmake --build build-vulkan -j1 --target test-s1-fa-mask
-unset GGML_VK_DISABLE_F16 GGML_VK_DISABLE_COOPMAT GGML_VK_S1_FA_SCALAR
-build-vulkan/bin/test-s1-fa-mask CPU
-GGML_VK_PIPELINE_STATS=flash_attn GGML_VK_S1_FA_SCALAR=1 build-vulkan/bin/test-s1-fa-mask Vulkan0
+cmake --build build-vulkan -j1 --target test-vk-fa-mask
+unset GGML_VK_DISABLE_F16 GGML_VK_DISABLE_COOPMAT GGML_VK_S1_FA_SCALAR GGML_VK_FA_FORCE_SCALAR
+unset GGML_VK_S1_STRICT_GTT GGML_VK_STRICT_UMA_HEAP_SPLIT
+build-vulkan/bin/test-vk-fa-mask CPU
+GGML_VK_PIPELINE_STATS=flash_attn GGML_VK_FA_FORCE_SCALAR=1 build-vulkan/bin/test-vk-fa-mask Vulkan0
 ```
 
 Require `PASS` with `cases=4 checks=20` for the CPU and targeted runs. The test checks 16 changes to masked rows
 and four changes to a visible row. Only the visible changes should affect the output.
 
-Run `GGML_VK_PIPELINE_STATS=flash_attn build-vulkan/bin/test-s1-fa-mask Vulkan0` for the default comparison.
+Run `GGML_VK_PIPELINE_STATS=flash_attn build-vulkan/bin/test-vk-fa-mask Vulkan0` for the default comparison.
 On the affected configuration expect exit 1 and `changed=477` on both `queries=1` lines with `tail=8000`.
 The targeted run should show `changed=0`. Counts can depend on the driver and hardware.
 The numerical comparison above used a separate probe with the same inputs. The public test passed all 20 checks on CPU
@@ -180,10 +198,11 @@ The test used one server process and a clean environment with these settings.
     umask 077
     unset LLAMA_MOE_CACHE_TRACE LLAMA_MOE_CACHE_COST_TRACE
     unset LLAMA_MOE_CACHE_PREAD_FD LLAMA_MOE_CACHE_PREAD_VERSION LLAMA_MOE_CACHE_UMA_UPLOAD
-    unset LLAMA_MOE_CACHE_DRAIN_FD GGML_VK_S1_STRICT_GTT
+    unset LLAMA_MOE_CACHE_DRAIN_FD GGML_VK_S1_STRICT_GTT GGML_VK_STRICT_UMA_HEAP_SPLIT
+    unset GGML_VK_S1_FA_SCALAR
     unset GGML_VK_DISABLE_F16 GGML_VK_DISABLE_COOPMAT GGML_VK_PIPELINE_STATS
     export VK_DRIVER_FILES="${RADV_ICD:?}"
-    export GGML_VK_VISIBLE_DEVICES=0 GGML_VK_S1_FA_SCALAR=1 LLAMA_DSV41_SPARSE=1 OMP_NUM_THREADS=4
+    export GGML_VK_VISIBLE_DEVICES=0 GGML_VK_FA_FORCE_SCALAR=1 LLAMA_DSV41_SPARSE=1 OMP_NUM_THREADS=4
     export GGML_VK_SUBALLOCATION_BLOCK_SIZE=4293918720 LLAMA_MOE_CACHE_BANK_BYTES=4293918720
     export LLAMA_MOE_CACHE_IN_GRAPH=0 LLAMA_MOE_CACHE_WARMUP=0 LLAMA_MOE_CACHE_COST=off
     export LLAMA_MOE_CACHE_DIRECT_IO=1 LLAMA_MOE_CACHE_DIRECT_HOST=1
@@ -257,7 +276,7 @@ The [standalone example](#1214-repeatability-test) uses the ordinary Vulkan allo
 Keep `LLAMA_MOE_CACHE_PREAD_FD`, `LLAMA_MOE_CACHE_PREAD_VERSION` and `LLAMA_MOE_CACHE_DRAIN_FD` unset.
 This disables the read journal and controlled pauses. To check placement alone on a compatible system,
 follow the [device requirements and exit rules](KNOBS.md#vulkan-buffer-placement-on-radv) and add
-`export GGML_VK_S1_STRICT_GTT=1` inside that subshell immediately before starting the server.
+`export GGML_VK_STRICT_UMA_HEAP_SPLIT=1` inside that subshell immediately before starting the server.
 The controller's inherited descriptors and memory safeguards are separate from this option.
 
 ### Measured configuration
