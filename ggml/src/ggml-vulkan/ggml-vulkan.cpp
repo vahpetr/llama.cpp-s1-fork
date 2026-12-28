@@ -3,6 +3,9 @@
 #ifdef GGML_VULKAN_DSV41_KV_TEST
 #include "ggml-vulkan-dsv41.h"
 #endif
+#ifdef S1_KV_GGML_RADV
+#include "ggml-vulkan-dsv41-radv.h"
+#endif
 
 #include <numeric>
 
@@ -2447,6 +2450,57 @@ static bool ggml_vk_moe_vec_shader(const vk_device & device, ggml_type type, siz
 }
 
 static constexpr uint32_t matmul_fp16_vector_width = 8;
+
+#ifdef S1_KV_GGML_RADV
+// [TAG_DSV41_KV_GGML_RADV] Validate the actual physical device before vkCreateDevice.
+static bool ggml_vk_dsv41_radv(const vk_device & device, size_t index, size_t number, size_t count,
+                               const std::vector<vk::ExtensionProperties> & extensions) {
+    const auto & dev = device->properties;
+    const auto & l = dev.limits;
+    if (index != 0 || number != 0 || count != 1 || vk_instance.multi_device ||
+        vk_instance.device_indices.size() != 1 || vk_instance.device_indices[0] != 0 ||
+        !device->uma || dev.deviceType != vk::PhysicalDeviceType::eIntegratedGpu ||
+        device->driver_id != vk::DriverId::eMesaRadv || dev.vendorID != 0x1002 || dev.deviceID != 0x1586 ||
+        dev.apiVersion < VK_API_VERSION_1_2 || !device->buffer_device_address ||
+        l.maxStorageBufferRange < 4*dsv41_vk::max_words || !l.minStorageBufferOffsetAlignment ||
+        (4*dsv41_vk::margin) % l.minStorageBufferOffsetAlignment ||
+        l.maxPerStageDescriptorStorageBuffers < 4 || l.maxDescriptorSetStorageBuffers < 4 ||
+        l.maxPerStageResources < 4 || l.maxBoundDescriptorSets < 1 || l.maxMemoryAllocationCount < 16 ||
+        l.maxPushConstantsSize < sizeof(dsv41_vk::push) || l.maxComputeSharedMemorySize < 4096 ||
+        l.maxComputeWorkGroupInvocations < 64 || l.maxComputeWorkGroupSize[0] < 64 ||
+        l.maxComputeWorkGroupCount[0] < 78 || l.maxComputeWorkGroupCount[1] < 3 || l.maxComputeWorkGroupCount[2] < 1 ||
+        std::none_of(extensions.begin(), extensions.end(), [](const auto & e) {
+            return !std::strcmp(e.extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
+        })) {
+        return false;
+    }
+    VkPhysicalDeviceDrmPropertiesEXT drm {};
+    drm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 props {};
+    props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props.pNext = &drm;
+    vkGetPhysicalDeviceProperties2(device->physical_device, &props);
+    return drm.hasRender && drm.renderMajor == 226 && drm.renderMinor == 128;
+}
+
+bool dsv41_vk::radv_counts(ggml_backend_t backend, uint32_t (&counts)[5]) {
+    if (!backend || !ggml_backend_is_vk(backend) || !backend->context) return false;
+    const auto & dev = static_cast<const ggml_backend_vk_context *>(backend->context)->device;
+    if (!dev || !dev->dsv41_radv || dev->device_lost.load() || !radv_environment()) return false;
+    for (unsigned i = 0; i < 5; ++i) counts[i] = dev->dsv41_counts[i].load();
+    return true;
+}
+#endif
+
+#ifdef GGML_VULKAN_DSV41_KV_TEST
+static bool ggml_vk_dsv41_device(const vk_device & device) {
+#ifdef S1_KV_GGML_RADV
+    if (device->dsv41_radv) return !device->device_lost.load();
+#endif
+    return device->properties.deviceType == vk::PhysicalDeviceType::eCpu &&
+           device->driver_id == static_cast<vk::DriverId>(VK_DRIVER_ID_MESA_LLVMPIPE);
+}
+#endif
 
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
@@ -4990,7 +5044,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
 #ifdef GGML_VULKAN_DSV41_KV_TEST
-    if (device->properties.deviceType == vk::PhysicalDeviceType::eCpu && device->driver_id == static_cast<vk::DriverId>(VK_DRIVER_ID_MESA_LLVMPIPE)) {
+    if (ggml_vk_dsv41_device(device)) {
         auto register_kv = [&](dsv41_vk::stage id, const char * name, size_t size, const char * data) {
             ggml_vk_create_pipeline(device, device->pipeline_dsv41_kv[id], name, size, data,
                                     "main", 4, sizeof(dsv41_vk::push), {1, 1, 1}, {}, 1);
@@ -6184,6 +6238,14 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->shader_int64 = device_features2.features.shaderInt64;
         // Disable BDA on MoltenVK due to https://github.com/KhronosGroup/MoltenVK/issues/2876
         device->buffer_device_address = vk12_features.bufferDeviceAddress && device->driver_id != vk::DriverId::eMoltenvk;
+#ifdef S1_KV_GGML_RADV
+        if (dsv41_vk::radv_environment()) {
+            if (!ggml_vk_dsv41_radv(device, idx, dev_num, physical_devices.size(), ext_props)) {
+                dsv41_vk::refuse_radv("device");
+            }
+            device->dsv41_radv = true;
+        }
+#endif
         device->vulkan_memory_model = vk12_features.vulkanMemoryModel;
         device->shader_clock = shader_clock_support && shader_clock_features.shaderDeviceClock;
 
@@ -9785,8 +9847,7 @@ static bool ggml_vk_dsv41_supported(const vk_device & device, const ggml_tensor 
     const auto & limits = device->properties.limits;
     memcpy(&p, node->op_params + GGML_INTERNAL_OP_PARAMS, sizeof(p));
     if (!p.valid() || !work || !src || !ggml_vk_is_dsv41_probe(node) ||
-        device->properties.deviceType != vk::PhysicalDeviceType::eCpu ||
-        device->driver_id != static_cast<vk::DriverId>(VK_DRIVER_ID_MESA_LLVMPIPE) ||
+        !ggml_vk_dsv41_device(device) ||
         !device->pipeline_dsv41_kv[0] || limits.maxComputeWorkGroupInvocations < 64 ||
         limits.maxComputeWorkGroupSize[0] < 64 || limits.minStorageBufferOffsetAlignment > 256 ||
         limits.maxComputeWorkGroupCount[0] <= uint32_t(p.rows) + p.tokens*p.heads ||
@@ -9814,6 +9875,14 @@ static bool ggml_vk_dsv41_supported(const vk_device & device, const ggml_tensor 
             return false;
         }
     }
+#ifdef S1_KV_GGML_RADV
+    if (device->dsv41_radv) {
+        if (!work->buffer->context) return false;
+        const auto & buf = static_cast<const ggml_backend_vk_buffer_context *>(work->buffer->context)->dev_buffer;
+        if (!buf || buf->device != device || !buf->ptr || !buf->bda_addr || buf->size < work->buffer->size ||
+            static_cast<VkMemoryPropertyFlags>(buf->memory_property_flags) != 14) return false;
+    }
+#endif
     const auto a = reinterpret_cast<uintptr_t>(work->data);
     const auto b = reinterpret_cast<uintptr_t>(src->data);
     return a < b ? b - a >= ggml_nbytes(work) : a - b >= ggml_nbytes(src);
@@ -9843,17 +9912,26 @@ static void ggml_vk_dsv41_dispatch(ggml_backend_vk_context * ctx, vk_context & c
                            op == score ? args.rows : op == rank64 ? 1u : args.picks;
         ggml_vk_dispatch_pipeline(ctx, compute, pipeline, {src, cache, aux, dst}, args,
                                   {x+1, op == pack ? 1u : args.tokens+1, 1});
+#ifdef S1_KV_GGML_RADV
+        if (ctx->device->dsv41_radv) ++ctx->device->dsv41_counts[op];
+#endif
     };
     if (p.mode != chain) {
         dispatch(static_cast<stage>(p.mode));
         return;
     }
+    auto barrier = [&]() {
+        ggml_vk_sync_buffers(ctx, compute);
+#ifdef S1_KV_GGML_RADV
+        if (ctx->device->dsv41_radv) ++ctx->device->dsv41_counts[4];
+#endif
+    };
     dispatch(pack);
-    ggml_vk_sync_buffers(ctx, compute);
+    barrier();
     dispatch(score);
-    ggml_vk_sync_buffers(ctx, compute);
+    barrier();
     dispatch(rank64);
-    ggml_vk_sync_buffers(ctx, compute);
+    barrier();
     dispatch(gather);
 }
 #endif

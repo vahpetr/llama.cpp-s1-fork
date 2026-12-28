@@ -152,6 +152,9 @@ struct example {
 #if defined(S1_DSV41_KV_RADV) && (S1_DSV41_KV_RADV != 1 || defined(S1_KV_GGML) || defined(S1_LVP))
 #error "The physical diagnostic requires its own build"
 #endif
+#if defined(S1_KV_GGML_RADV) && (S1_KV_GGML_RADV != 1 || !defined(S1_KV_GGML) || defined(S1_LVP))
+#error "The RADV graph diagnostic requires its own GGML runner"
+#endif
 // Keep existing refusal diagnostics stable for the software builds.
 #line 152
 #if defined(S1_KV_GGML)
@@ -261,10 +264,15 @@ int main(int argc, char ** argv) {
     const uint one = 1u;
     REQUIRE(argc == 2 && bits(1.0f) == 0x3f800000u && *reinterpret_cast<const unsigned char *>(&one)==1);
     verify_math();
-#if defined(S1_KV_GGML)
+#if defined(S1_KV_GGML_RADV)
+    REQUIRE(!std::strcmp(argv[1],"--ggml-radv"));
+    runner vk;
+#elif defined(S1_KV_GGML)
+#line 260
     REQUIRE(!std::strcmp(argv[1],"--ggml-lavapipe"));
     runner vk;
 #elif defined(S1_DSV41_KV_RADV)
+#line 263
     REQUIRE(!std::strcmp(argv[1],"--physical"));
     runner vk;
 #elif defined(S1_LVP)

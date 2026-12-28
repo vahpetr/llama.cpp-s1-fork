@@ -1148,6 +1148,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_mask_f32;
 #ifdef GGML_VULKAN_DSV41_KV_TEST
     vk_pipeline pipeline_dsv41_kv[4];
+#ifdef S1_KV_GGML_RADV
+    bool dsv41_radv = false;
+    std::atomic<uint32_t> dsv41_counts[5] {};
+#endif
 #endif
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;

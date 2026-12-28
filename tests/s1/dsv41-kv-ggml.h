@@ -7,6 +7,10 @@
 #include <cerrno>
 #include <unistd.h>
 
+#ifdef S1_KV_GGML_RADV
+#include "ggml-vulkan-dsv41-radv.h"
+#endif
+
 struct runner {
     ggml_backend_t backend = nullptr;
     uint calls[5]{}, rejected[5]{};
@@ -14,6 +18,16 @@ struct runner {
     uint cpu_refused = 0;
 
     runner() {
+#ifdef S1_KV_GGML_RADV
+        if (!dsv41_vk::radv_environment()) dsv41_vk::refuse_radv("environment");
+        REQUIRE(ggml_backend_vk_get_device_count() == 1);
+        backend = ggml_backend_vk_init(0);
+        uint32_t counts[5];
+        REQUIRE(dsv41_vk::radv_counts(backend,counts));
+        for (auto v : counts) REQUIRE(v == 0);
+        std::puts("backend=ggml-vulkan hardware=radv");
+#else
+#line 17
         const auto env_is = [](const char * name, const char * value) {
             const char * p = std::getenv(name);
             return p && std::strcmp(p,value) == 0;
@@ -31,8 +45,10 @@ struct runner {
         backend = ggml_backend_vk_init(0);
         REQUIRE(backend && ggml_backend_is_vk(backend));
         std::puts("backend=ggml-vulkan software=llvmpipe");
+#endif
     }
 
+#line 36
     static uint16_t checked(size_t size) {
         REQUIRE(size <= capacity);
         return static_cast<uint16_t>(size);
@@ -167,6 +183,18 @@ struct runner {
         }
         REQUIRE(cpu_refused == 0);
         std::puts("single=100 chain=8 cpu_fallback=0");
+#ifdef S1_KV_GGML_RADV
+        uint32_t counts[5];
+        REQUIRE(dsv41_vk::radv_counts(backend,counts));
+        uint32_t total = 0;
+        for (unsigned j = 0; j < 4; ++j) {
+            REQUIRE(counts[j] == expected[j] + expected[4]);
+            total += counts[j];
+        }
+        REQUIRE(total == 132 && counts[4] == 24);
+        std::printf("dispatch=%u pack=%u score=%u gather=%u rank=%u barriers=%u\n",
+                    total,counts[0],counts[1],counts[2],counts[3],counts[4]);
+#endif
         ggml_backend_free(backend);
     }
 };

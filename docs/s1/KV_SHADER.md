@@ -1,9 +1,10 @@
-# Packed post-RoPE rows on software Vulkan
+# Packed post-RoPE rows on Vulkan
 
 The standalone test checks conversion, scoring, selection and selective decoding
 against the scalar [CPU reference](KV_CPU.md). It requires no weights. The optional
-[GGML test](#optional-ggml-graph-test-on-lavapipe) adds graph execution. Neither
-test has a model switch, cache state API or physical device test.
+[GGML test](#optional-ggml-graph-test-on-lavapipe) adds graph execution.
+Both use generated data only. The physical graph test requires a separate
+[RADV build](#optional-ggml-graph-test-on-radv).
 
 ## Reproduce
 
@@ -120,6 +121,41 @@ The `rank64` stage uses the standalone selector and its -1 sentinel. It
 cannot implement the model's block selection or attention ordering. No
 production cache, sparse attention, model logits, physical GPU timings or
 long-context limits are tested here.
+
+## Optional GGML graph test on RADV
+
+The experimental S1 target is off by default. Keep the software test options
+above and add `-DGGML_VULKAN_DSV41_KV_RADV=ON` in a fresh build directory.
+Keep `GGML_CPU=OFF` and `GGML_VULKAN_DSV41_KV_TEST=ON`. Build both targets.
+
+```sh
+cmake --build build-kv-graph -j1 --target test-dsv41-kv-ggml test-dsv41-kv-ggml-radv
+```
+
+Run the software control first. In that same isolated software environment,
+`test-dsv41-kv-ggml-radv --ggml-radv` must exit 3 with
+`kv_ggml_radv denied=environment` before initializing a Vulkan device.
+
+For the physical test use a separate, non-root sandbox with only the render
+node 226:128, no KFD, no network and no models. A supervisor must enforce
+resource limits, a process timeout and exclusive access to the device.
+Use `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json`,
+`GGML_VK_VISIBLE_DEVICES=0` and `GGML_VK_S1_STRICT_GTT=1`.
+The hardware executable accepts only `--ggml-radv`. It requires one
+integrated RADV 1002:1586 device with matching DRM identity, Vulkan 1.2
+or higher and buffer device address support.
+
+Each graph places the input and guarded workspace in one mapped device
+buffer with memory property flags 14. The backend checks alignment,
+ranges and descriptor limits. Its private counters must report 132 dispatches
+(40 pack, 36 score, 32 gather and 24 rank) and 24 inter-stage barriers.
+The same scalar oracle checks all 108 graphs, including 80 expected
+rejections. Any CPU callback during execution fails the run.
+
+The GGML path compiles its four embedded GLSL recipes with Shaderc on
+demand. The standalone `--physical` runner uses separately compiled modules.
+No binary identity between the two SPIR-V sets is assumed. The graph probe
+measures neither model quality nor persistent KV cache behavior.
 
 ## Recorded software checks
 
