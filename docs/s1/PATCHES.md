@@ -504,6 +504,13 @@ tier of the oracle (its release gate record, not in this tree; the deep tripwire
 kernel's byte classifier against the v63 build and its op tests; 0252's probabilistic mode is on in the v64 composes but was
 not part of the gated (greedy) configuration.
 
+## v82
+
+| Patch | Change | Class and checks |
+|---|---|---|
+| 0601 | `[TAG_SPARSE_IDLE_RECLAIM]` checks the interrupted single slot, prices a full cold replacement, unbinds eligible pages once and rechecks headroom. It also releases idle disk staging under pressure and reports [memory refusal details and counters](RELEASE-NOTES.md#v82). | SCHED and DIAG. `test-memory-admission`, `test-device-lost`, `test-cache-compat-key` and HTTP recovery with simulated pressure. |
+| v82 image | `[TAG_V82_IMAGE]` keeps the separate DeepSeek engine and updates seven main server files. | Packaging only. Verified the measured payload, dynamic linking, 38 inherited files and five Compose configurations. |
+
 ## v81 packaging
 
 The main engine is [the v80 snapshot](#v80-integrated-source). The

@@ -1,5 +1,142 @@
 # Release notes
 
+## v82
+
+**Automatic recovery after a sparse KV refusal (release candidate)**
+
+The main server in the measured Linux amd64 build reports `b11402-ffb9df672-s1-v82`.
+Patch 0601 extends the [v81 public checkout](https://github.com/vahpetr/llama.cpp-s1-fork/commit/9801101cb428df50ffd771d73ded45ca7ec00be4).
+The separate DeepSeek server and CPU backends come from [v81](#v81).
+**Availability is local only.** The Compose defaults `:v82` and `:v82k` are planned
+tags. The [source build](../../deploy/image/README.md) produces a separate
+`ffb9df672-s1-v82-source` build with its own WebUI and revision metadata.
+Use fresh `v82/` directories and
+keep the previous checkout, image and slot files for [rollback](DEPLOY.md#5-rollback).
+
+### What happens after a refusal
+
+A prompt can fail its headroom check even with zero KV growth. For example, an
+interrupted prefill can leave enough physical KV resident to block the next short
+request. The server first releases unused disk-cache staging and other optional
+state, then retries three times at 100 ms intervals. If the prompt fits, the
+normal prefix and checkpoint reuse rules still apply.
+
+If those retries fail, a single-slot server can try one more recovery for an
+ordinary text completion. It checks that the idle slot still belongs to the
+interrupted request. A live or pinned slot, conflicting operations or a cancelled
+request prevent eviction. The fallback excludes media, LoRA, child or grouped
+requests, tool confirmation and the separate RAM prompt cache.
+
+Only a smaller physical KV allocation can justify a release. The projection
+counts the old pages once, charges the full cold bind and allows for temporary
+storage, including measured checkpoint size where available. Host and GTT limits
+apply independently to the shared pool. The server validates the sampler before
+release, unbinds the pages, clears the associated prompt and speculative state,
+then checks actual memory again. A successful replacement starts with a cold
+prefill. Existing files on disk remain intact.
+
+The request that hit the original memory limit still gets a refusal. A later
+request can recover without a manual slot erase. If the recheck fails, the new
+request also receives HTTP 503. See [the existing client guidance](#v80) for
+handling interrupted streams. Low swap, PSI pressure, missing telemetry and
+allocator failures cannot justify eviction. Device-loss handling is unchanged.
+
+### Diagnostics
+
+Memory errors retain their existing HTTP status and add `reason=memory_unavailable`,
+`stage` and `constraint`. The guard reports its actual sample, including
+`resident_kv_mib`, `required_growth_mib` and `temporary_mib`. With valid memory
+counters it also reports `available_mib` and `reserve_mib`. The field
+`deficit_mib` is null when no byte deficit is known. A failed recovery includes
+the previous sample under `before` and distinguishes `release_failed` from
+`recheck_failed`. The separate GTT admission timeout identifies its own gate.
+
+On servers with metrics enabled, `/metrics` exposes the following counters.
+
+| Counter | Meaning |
+|---|---|
+| `llamacpp:sparse_kv_refusals_total{stage,constraint}` | Terminal refusals by stage and cause, excluding retry probes |
+| `llamacpp:sparse_kv_reclaim_attempts_total` | Attempts to unbind the interrupted slot |
+| `llamacpp:sparse_kv_reclaim_admitted_total` | New requests admitted after release and recheck |
+| `llamacpp:sparse_kv_reclaimed_bytes_total` | Physical KV bytes unbound |
+| `llamacpp:sparse_kv_staging_released_bytes_total` | Unused staging capacity released under pressure |
+
+The four stages are `admission`, `prefill`, `decode` and `restore`. The causes are
+`MemAvailable`, `FREEPLUS`, `SwapFree`, `GTT`, `PSI`, `allocator` and `telemetry`.
+
+### Validation scope
+
+The candidate passed 16 CPU tests and a Muse architecture check. The image
+checks covered dynamic linking, both server versions and 38 inherited files.
+A CPU HTTP test with simulated memory pressure reproduced a live 503 followed
+by two successful short requests. Invalid samplers failed before any release.
+
+### Paired Vulkan checks
+
+The comparison used one local v81 and v82 run per model on a Radeon 8060S
+with RADV, 128 GB of shared memory and one slot configured for 1,048,576
+positions. The v81 package still runs the v80 main server. Each run used a
+fresh cache and synthetic input. All three models completed a five-step
+conversation with two simulated lookups. The responses, tool arguments and
+stop reasons matched between builds. Qwen3.8 also matched on an image request.
+
+Each run saved 2,079 positions, processed 512 more and generated 64 tokens.
+Restoring the snapshot and repeating the continuation gave the same 64 token
+IDs and speculative trace as the live slot. Restoring into an occupied slot
+returned HTTP 409. Save and restore times below are single observations.
+
+| Model | Snapshot bytes | Save ms v81 / v82 | Restore ms v81 / v82 | Peak GTT MiB, both |
+|---|---:|---:|---:|---:|
+| Qwen3.8 Flash-Next | 271,421,664 | 41.149 / 42.813 | 47.768 / 47.448 | 96,037 |
+| Qwen4, no draft | 157,874,696 | 26.875 / 25.649 | 18.921 / 19.107 | 36,017 |
+| Muse Glimmer 1.5, DFlash | 369,546,748 | 66.678 / 68.659 | 80.481 / 80.509 | 35,009 |
+
+### Qwen3.8 context growth and branching
+
+Both runs used Q8_0 keys and values, sparse KV, QSA from 65,536 positions,
+MTP with up to five draft tokens and an 8,192 MiB host reserve. The
+[measured draft head](WEIGHTS.md) has 65,536 output rows. The public setup
+downloads a full-vocabulary head, so its decode speed can differ.
+
+The table gives server-reported tokens per second for newly processed
+positions and for generation. Each request generated 32 tokens at temperature
+zero. The 128-token row gives medians of three cold requests. The 32,768-token
+request started a new prompt. Each subsequent row is one continuation or
+branch. The KV column shows physical allocation after generation.
+
+| Input | Reused | Processed | Prefill v81 / v82 | Decode v81 / v82 | KV MiB, both |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 0 | 128 | 335.248 / 335.219 | 79.000 / 78.340 | 102 |
+| 32,768 | 0 | 32,768 | 670.698 / 672.587 | 60.735 / 60.631 | 510 |
+| 131,072 | 32,799 | 98,273 | 599.512 / 599.979 | 46.975 / 47.063 | 1,734 |
+| 224,881 | 131,103 | 93,778 | 748.578 / 748.546 | 52.877 / 53.300 | 2,856 |
+| 262,144 | 224,912 | 37,232 | 731.375 / 733.326 | 64.557 / 65.350 | 3,366 |
+| 319,012 | 262,175 | 56,837 | 725.382 / 727.334 | 65.811 / 65.457 | 3,978 |
+| 344,293 | 319,043 | 25,250 | 711.334 / 713.985 | 65.571 / 65.874 | 4,386 |
+| 346,099 | 222,833 | 123,266 | 726.132 / 728.203 | 64.378 / 64.583 | 4,386 |
+
+The last prompt shared 225,907 token IDs with a 344,324-position slot.
+Both builds restored position 222,833 and replayed 3,074 matched tokens.
+Physical KV shrank from 4,386 to 2,856 MiB before growing to 4,386 MiB
+again. A short replacement succeeded and its continuation reused 159 positions.
+Both builds retained five deep checkpoints and committed saves at 346,130
+and 4,127 positions. Across all 13 measured text requests, including the
+short controls, all 416 generated IDs, stop reasons and draft traces matched.
+
+**Limits of the comparison.** The differences in the table fall within the
+historical timing variation of about ±1.5%. A single pair cannot establish a
+speed change or general generation quality. Minimum available RAM was 11,054
+MiB on v81 and 11,704 MiB on v82. Neither run hit a live memory refusal.
+The GPU tests exercised normal cache reuse and replacement. The CPU test
+above exercised emergency recovery under simulated pressure. Two preliminary
+v81 runs were excluded. One tripped the startup pressure guard and the other
+restored a different checkpoint and failed the shutdown log check.
+
+The deepest slot held 346,130 positions. The tests did not fill the configured
+1M window. Qwen4 and Muse had short checks only. The 524k and Radeon 780M
+profiles, the separate DeepSeek engine with weights and the public source
+rebuild were outside this GPU comparison.
+
 ## v81
 
 **A separate DeepSeek V4.1 server alongside the v80 engine**

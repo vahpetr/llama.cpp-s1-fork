@@ -11,6 +11,14 @@ The historical tables describe v77 (fork revision `ba604efa9`, `p16f-tool-limits
 (`deploy/s1/`, v77); "-" = unset (the default). Rows marked (?) I have not re-checked
 against the code for this table.
 
+## v82
+
+No new switches. The 1M Flash-Next example keeps `LLAMA_SPARSE_KV_RESERVE_MIB=8192`
+and checks headroom even when the next operation needs no more KV pages.
+The [idle-slot recovery path](RELEASE-NOTES.md#v82) uses the existing RAM, GTT,
+swap and pressure limits. On servers with `--metrics`, look for the
+`llamacpp:sparse_kv_` counters. Their labels contain only fixed stages and constraints.
+
 ## v81
 
 The five Compose profiles keep the [v80 engine settings](#v80). For the separate

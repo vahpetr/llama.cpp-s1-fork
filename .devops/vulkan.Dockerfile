@@ -148,6 +148,44 @@ WORKDIR /app
 HEALTHCHECK CMD [ "curl", "-f", "http://localhost:8080/health" ]
 ENTRYPOINT [ "/app/llama-server" ]
 
+### [TAG_V82_IMAGE] Refresh the main engine on the v81 amd64 image only with --target s1-v82.
+FROM build-src AS s1-v82-build
+ARG S1_BUILD_JOBS=2
+COPY --from=s1-web /app/tools/ui/dist tools/ui/dist
+RUN --network=none set -eu; \
+    test "$(dpkg --print-architecture)" = amd64; \
+    test "$S1_BUILD_JOBS" -gt 0; \
+    test -s tools/ui/dist/index.html; \
+    cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+        -DGGML_VULKAN=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=OFF \
+        -DCMAKE_PROJECT_INCLUDE=/app/deploy/image/s1-v82.cmake \
+        -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_UI_GZIP=ON \
+        -DLLAMA_BUILD_TESTS=ON -DLLAMA_SUBPROCESS=ON -DMTMD_VIDEO=ON \
+        -DLLAMA_BUILD_NUMBER=11402 -DLLAMA_BUILD_COMMIT=ffb9df672-s1-v82-source; \
+    cmake --build build --target ggml-vulkan -j1; \
+    cmake --build build -j "$S1_BUILD_JOBS" --target llama-server llama-tokenize \
+        test-memory-admission test-device-lost test-cache-compat-key; \
+    ctest --test-dir build --output-on-failure --no-tests=error \
+        -R '^test-(memory-admission|device-lost|cache-compat-key)$'; \
+    mkdir /out; \
+    cd build/bin; \
+    cp libllama.so.0.3.0 libllama-common.so.0.3.0 libmtmd.so.0.3.0 \
+        libllama-server-impl.so llama-server llama-tokenize libggml-vulkan.so /out/
+
+FROM docker.io/vahpetr/llama-cpp-s1-fork@sha256:0a258f64918abab074c6055f6c3310c5a9340ce5af3f8aa1ce2e0e148e17ad08 AS s1-v82
+COPY --from=s1-v82-build /out/ /app/
+RUN --network=none set -eu; \
+    cd /app; \
+    deps="$(ldd -r ./llama-server ./llama-tokenize ./*.so* 2>&1)"; \
+    if printf '%s\n' "$deps" | grep -Eq 'not found|undefined symbol|relocation error'; then \
+        printf '%s\n' "$deps" >&2; exit 1; \
+    fi; \
+    version="$(./llama-server --version 2>&1)"; \
+    printf '%s\n' "$version" | grep -F 'build 11402, commit ffb9df672-s1-v82-source)'; \
+    deepseek="$(/opt/deepseek41/llama-server --version 2>&1)"; \
+    printf '%s\n' "$deepseek" | grep -F 'build 0, commit 41a7f3c68c01af07d5be88a5887908484c647523)'
+LABEL org.opencontainers.image.version=ffb9df672-s1-v82-source
+
 ### Server, Server only
 FROM base AS server
 

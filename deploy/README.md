@@ -2,10 +2,10 @@
 
 On s1, `deploy/s1/setup-brain.sh` starts **Qwen3.8 Flash-Next at 1M** by default. Use
 `BRAIN_CTX=524k` for its smaller context. To select the optional native Qwen4 profile in setup, use
-`BRAIN_MODEL=qwen4`. All three profiles run with image `vahpetr/llama-cpp-s1-fork:v81`
-(engine `9ee558671`). Flash-Next uses this checkout's templates and a separate MTP head.
+`BRAIN_MODEL=qwen4`. All three profiles target `vahpetr/llama-cpp-s1-fork:v82`
+(candidate `ffb9df672-s1-v82`). Flash-Next uses this checkout's templates and a separate MTP head.
 Native Qwen4 reads the template and sparse-attention metadata from its target GGUF.
-The optional Muse profile uses v81 with three user-supplied GGUFs. The Radeon 780M hands use `:v81k`.
+The optional Muse profile uses v82 with three user-supplied GGUFs. The Radeon 780M hands use `:v82k`.
 
 **Network change.** The host port now defaults to `127.0.0.1:8000` for Flash-Next and the hands.
 Set `LLAMA_S1_BIND` to a specific host IP to reach it on a protected network. The old `0.0.0.0`
@@ -14,11 +14,11 @@ The examples have no authentication. Treat `/slots` and `/disk-cache` as privile
 
 | file | box | context | image | GTT after load | needs GTT |
 |---|---|---|---|---|---|
-| `s1/docker-compose.brain-1m.yml` | Ryzen AI Max+ 395, 128 GB | 1 048 576, 1 slot | `:v81` | 104 538 MiB (v73 deploy smoke) | 108 GiB |
-| `s1/docker-compose.brain-524k.yml` | Ryzen AI Max+ 395, 128 GB | 525 312, 1 slot | `:v81` | not measured on v73 | less than the 1M profile |
-| `s1/docker-compose.brain-qwen4-1m.yml` | Ryzen AI Max+ 395, 128 GB | 1 048 576 native, 1 slot | `:v81` | — | tested with 108 GiB |
-| `s1/docker-compose.brain-muse-1m.yml` | Ryzen AI Max+ 395, 128 GB | 1 048 576, 1 slot | `:v81` | — | tested with 108 GiB |
-| `balkon/docker-compose.hands.yml` | Ryzen 9 7940HS + 780M, 96 GB | 917 504 pool, 5 slots | `:v81k` | not measured on v73 | 78 GiB |
+| `s1/docker-compose.brain-1m.yml` | Ryzen AI Max+ 395, 128 GB | 1 048 576, 1 slot | `:v82` | 104 538 MiB (v73 deploy smoke) | 108 GiB |
+| `s1/docker-compose.brain-524k.yml` | Ryzen AI Max+ 395, 128 GB | 525 312, 1 slot | `:v82` | not measured on v73 | less than the 1M profile |
+| `s1/docker-compose.brain-qwen4-1m.yml` | Ryzen AI Max+ 395, 128 GB | 1 048 576 native, 1 slot | `:v82` | — | tested with 108 GiB |
+| `s1/docker-compose.brain-muse-1m.yml` | Ryzen AI Max+ 395, 128 GB | 1 048 576, 1 slot | `:v82` | — | tested with 108 GiB |
+| `balkon/docker-compose.hands.yml` | Ryzen 9 7940HS + 780M, 96 GB | 917 504 pool, 5 slots | `:v82k` | not measured on v73 | 78 GiB |
 
 Check the host's GTT capacity before use ([HOST-TUNING.md](../docs/s1/HOST-TUNING.md)).
 For upgrades and rollback see
@@ -57,7 +57,7 @@ Both are idempotent and resumable (re-run after an interrupted download; finishe
 3. **Re-encode (hands only, CPU, a few minutes):** `tools/s1/gguf_hc_q8.py` turns the 290 BF16 `hc_*` tensors into Q8_0 and
    copies `output.weight` + `token_embd.weight` from the Q8_0 head, in one pass. The script checks that exactly those 292
    tensors changed type, compares the result with my file's sha256, and hardlinks the untouched PLE shard (no 29 GB copy).
-4. **Image:** `docker pull vahpetr/llama-cpp-s1-fork:v81` (s1) or `:v81k` (balkon). For local builds, see [the image recipes](#the-image).
+4. **Image.** Before the v82 tags are published, [build locally](#the-image) and export `LLAMA_S1_IMAGE=llama-s1:v82-local`.
 5. **Start** the compose file, wait for `/health` (up to 15-20 min; the brain's first start pre-reads the 33 GiB PLE range),
    print the expected GTT and fill time, and smoke-test: `/props` n_ctx, one short completion, `/disk-cache` own key and entries.
 
@@ -70,11 +70,11 @@ it before starting. Each container sees only its own subdirectory as `/slots`.
 
 | Profile | Host path relative to `SLOTS_DIR` |
 |---|---|
-| Qwen3.8 Flash-Next 1M | `v81/brain-1m` |
-| Qwen3.8 Flash-Next 524k | `v81/brain-524k` |
-| Native Qwen4 | `v81/qwen4-<ctx>-v<vision>-mtp<mtp>` (default `v81/qwen4-1048576-v1-mtp0`) |
-| Muse | `v81/muse-1m` |
-| Hands | `v81/hands` |
+| Qwen3.8 Flash-Next 1M | `v82/brain-1m` |
+| Qwen3.8 Flash-Next 524k | `v82/brain-524k` |
+| Native Qwen4 | `v82/qwen4-<ctx>-v<vision>-mtp<mtp>` (default `v82/qwen4-1048576-v1-mtp0`) |
+| Muse | `v82/muse-1m` |
+| Hands | `v82/hands` |
 
 Use an operator-owned directory with mode 0700 and a trusted parent. Existing directories keep their
 permissions. Allow space for manual snapshots in addition to the disk cache. The cache quota is
@@ -106,15 +106,15 @@ After projected growth, `MemAvailable` must cover both the reserve and one more 
 `SReclaimable` must still cover 6 GiB. GTT measures addressable GPU memory and shares the
 physical host pool on this APU. The GTT and host limits cannot be added together.
 Check the counter, `/proc/meminfo` and pressure inside the container before accepting traffic.
-An unreadable counter or low headroom can stop a request. See the [503 handling notes](../docs/s1/RELEASE-NOTES.md#v80).
+An unreadable counter or low headroom can stop a request. See the [503 handling notes](../docs/s1/RELEASE-NOTES.md#v82).
 The dense 524k profile is an alternative for requests that fit the smaller context.
 
 ## The image
 
-For the distributed Linux amd64 binaries, use the [v81 image](../docs/s1/RELEASE-NOTES.md#v81)
-with this version of the deployment files. The default server, its libraries and WebUI come
-from v80. To add the separate DeepSeek V4.1 server to that base, follow the
-[public build and verification steps](image/README.md).
+For a local Linux amd64 build with both servers, use the [`s1-v82` recipe](image/README.md).
+It updates the main engine on the [pinned v81 image](../docs/s1/RELEASE-NOTES.md#v81)
+and retains the separate DeepSeek V4.1 server. The Compose defaults `:v82` and `:v82k`
+are intended for use after publication.
 
 For a standalone Qwen and Muse build, use [the Vulkan Dockerfile](../.devops/vulkan.Dockerfile)
 with BuildKit and the `s1-server` target. This builds the checked-out WebUI with Node 24
@@ -132,14 +132,14 @@ docker run --rm --network none --read-only llama-s1:local --version
 # Install weights first and use a separate slot root for a local build.
 export SLOTS_DIR="$HOME/.local/share/llama-s1/slots-local"
 # Export LLAMA_GTT_USED_PATH as above for this profile.
-(umask 077 && mkdir -p "$SLOTS_DIR/v81/brain-1m")
+(umask 077 && mkdir -p "$SLOTS_DIR/v82/brain-1m")
 LLAMA_S1_IMAGE=llama-s1:local docker compose -f deploy/s1/docker-compose.brain-1m.yml up -d --no-build --pull never
 ```
 
 Use `LLAMA_S1_IMAGE` to select a tag or digest. The setup scripts also accept `BUILD=1`,
 which defaults to `llama-s1:local` and sends the working tree to Docker.
 This builds only the main engine. To use the dual-server image you built above, leave `BUILD` unset
-and set `LLAMA_S1_IMAGE=llama-s1:v81-local`.
+and set `LLAMA_S1_IMAGE=llama-s1:v82-local`.
 Prefer the `git archive` recipe above to exclude untracked files. Network access is needed
 for public base images, npm and Ubuntu packages. Toolchain, dependencies, revision metadata,
 UI bytes and layer history can differ. This procedure does not reproduce the Hub digest.
@@ -157,7 +157,7 @@ Set `VIDEO_GID` and `RENDER_GID` if `getent group video render` shows different 
 For Qwen4, place the files under `deploy/s1/models/qwen4-35b-a3b/` and run from the repository root
 
 ```sh
-(umask 077 && mkdir -p deploy/s1/slots/v81/qwen4-1048576-v1-mtp0)
+(umask 077 && mkdir -p deploy/s1/slots/v82/qwen4-1048576-v1-mtp0)
 docker compose -f deploy/s1/docker-compose.brain-qwen4-1m.yml up -d
 ```
 
@@ -179,7 +179,7 @@ and `LLAMA_MUSE_SLOT_EXACT=1`. It supports manual save and conditional restore.
 There is no automatic disk prompt cache and no setup-script download for Muse.
 
 ```sh
-(umask 077 && mkdir -p deploy/s1/slots/v81/muse-1m)
+(umask 077 && mkdir -p deploy/s1/slots/v82/muse-1m)
 docker compose -f deploy/s1/docker-compose.brain-muse-1m.yml up -d --wait
 docker logs llama-s1-brain-muse 2>&1 | grep -F 'muse_slot_exact: enabled=1'
 curl -fsS http://127.0.0.1:8000/health
@@ -201,6 +201,6 @@ model, draft or KV configuration, give it a separate `SLOTS_DIR`.
 - **Host RAM:** the PLE table lives in the page cache, so `MemAvailable` sits at a few GiB on s1 with the brain loaded. That is
   normal. Do not start a second model or a big build on the same box.
 - **Disk prompt cache** (`/slots/prompt-cache/<profile>`): ~15 KB per cached token (the v73 1M slot file is 17.09 GiB). One
-  directory per profile. Each build key has its own `ns-<key>` subdirectory. Start v81 with an empty directory.
+  directory per profile. Each build key has its own `ns-<key>` subdirectory. Start v82 with an empty directory.
   Unrelated namespaces in a shared directory can be removed by cache cleanup.
 - **Endpoints:** `/health`, `/metrics` (Prometheus; `disk_cache_*`), `/slots`, `GET /disk-cache`, the webui at `/`.

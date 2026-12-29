@@ -29,7 +29,7 @@ if [ "${BUILD:-0}" = 1 ]; then
     # Keep local builds separate from the published image tag.
     LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-llama-s1:local}"
 fi
-export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v81k}"
+export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v82k}"
 PORT=8000
 TOOL="$ROOT/tools/s1/gguf_hc_q8.py"
 
@@ -170,7 +170,7 @@ if want up; then
         [ "$DRY_RUN" = 1 ] || [ -e "$MODELS_DIR/$f" ] || die "missing $MODELS_DIR/$f (run without --only up first)"
     done
     log "start ($COMPOSE)"
-    (umask 077; run mkdir -p "$SLOTS_DIR/v81/hands")
+    (umask 077; run mkdir -p "$SLOTS_DIR/v82/hands")
     if [ "$DRY_RUN" = 0 ] && docker ps --format '{{.Names}}' | grep -qE '^llama-s1-(brain|hands)' \
         && ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
         die "another llama-s1 container is running; stop it first (docker ps)"

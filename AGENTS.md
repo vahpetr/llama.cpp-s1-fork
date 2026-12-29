@@ -5,11 +5,12 @@ contributor rules for llama.cpp itself are in
 [upstream AGENTS.md](https://github.com/ggml-org/llama.cpp/blob/master/AGENTS.md); they apply to anything sent upstream from here.
 Read README.md first, then docs/s1/KNOBS.md (every flag and env knob) and docs/s1/PATCHES.md (every change, numbered).
 
-The v81 image retains the v80 runtime. Engine commit `9ee558671` is based on `ffb9df672`. Docker Hub `vahpetr/llama-cpp-s1-fork:v81`
-serves the single-slot brain profiles and `:v81k` serves the hands profile. Use the public branch for
-the Compose files and setup scripts. Keep slot files private and separate by profile and release.
-The [DeepSeek V4.1 build](deploy/image/README.md) fetches a pinned commit from the separate
-`s1-deepseek41` branch and uses its own launcher and libraries.
+The v82 candidate adds sparse KV recovery to engine `9ee558671` (based on `ffb9df672`).
+The single-slot brain examples target `:v82` and the hands example targets `:v82k`.
+Use `LLAMA_S1_IMAGE` to select a [local build](deploy/image/README.md) before publication.
+Keep slot files private and separate by profile and release. The `s1-v82` target inherits
+the DeepSeek V4.1 launcher and libraries from the pinned v81 image. The separate
+`s1-deepseek41` branch and its build recipe stay unchanged.
 [Deploy steps](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
 
 ## Where the fork's code lives

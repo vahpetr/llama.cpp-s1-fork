@@ -1,3 +1,47 @@
+# Build and verify the v82 candidate
+
+The `s1-v82` target in the [Vulkan Dockerfile](../../.devops/vulkan.Dockerfile)
+builds the main server from this checkout for Linux amd64. It replaces seven
+files in `/app` on the [v81 image pinned by digest](../../docs/s1/RELEASE-NOTES.md#v81).
+The CPU backends and the independent DeepSeek V4.1 installation come from v81.
+The existing `s1-server` target still builds a [standalone image](../README.md#the-image).
+
+Run these commands from a clean checkout containing v82. BuildKit needs network
+access for the pinned base image, Ubuntu and Node images, packages and npm.
+Compilation and tests run offline. No weights or GPU are required.
+
+```sh
+git archive HEAD | docker build --platform linux/amd64 --target s1-v82 \
+  -f .devops/vulkan.Dockerfile -t llama-s1:v82-local -
+docker run --rm --network none --no-healthcheck llama-s1:v82-local --version
+docker run --rm --network none --no-healthcheck --entrypoint /opt/deepseek41/llama-server \
+  llama-s1:v82-local --version
+export LLAMA_S1_IMAGE=llama-s1:v82-local
+```
+
+Leave `BUILD` unset for [setup](../README.md). Use a separate `SLOTS_DIR` for the local
+build. The compiler builds Vulkan with one job. Add `--build-arg S1_BUILD_JOBS=1`
+to use one job for the rest as well. The build runs `test-memory-admission`,
+`test-device-lost` and `test-cache-compat-key` before checking the linked libraries.
+
+The local server reports `ffb9df672-s1-v82-source`. This recipe rebuilds the same
+engine sources with a locally generated WebUI. Revision metadata, UI bytes and
+compiler packages can differ from the measured build, so the binaries and
+image digest can differ too.
+
+## Verify the measured candidate
+
+Use [the seven-file manifest](v82.sha256) only with the measured candidate
+(`ffb9df672-s1-v82`). Set `image` to its trusted local reference. The inherited
+DeepSeek files have their own [v81 manifest](measured.sha256).
+
+```sh
+docker run --rm --network none --no-healthcheck -i --workdir /app \
+  --entrypoint sha256sum "$image" -c - < deploy/image/v82.sha256
+docker run --rm --network none --no-healthcheck -i --workdir /opt/deepseek41/bin \
+  --entrypoint sha256sum "$image" -c - < deploy/image/measured.sha256
+```
+
 # Running DeepSeek V4.1 from the v81 image
 
 The default entry point remains `/app/llama-server` for Qwen and Muse. The

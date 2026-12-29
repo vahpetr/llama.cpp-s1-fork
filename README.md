@@ -3,18 +3,19 @@
 The default s1 brain runs **Qwen3.8-Flash-Next Uncensored i1-Q4_K_M** in one 1,048,576-token slot on an
 AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151, 128 GB) with Vulkan/RADV. Run `deploy/s1/setup-brain.sh`
 for this profile. Choose `BRAIN_CTX=524k` for the smaller Flash-Next context. The same engine image,
-`vahpetr/llama-cpp-s1-fork:v81`, also supports **Qwen4-35B-A3B** and **Muse Glimmer 1.5 30B**.
+`vahpetr/llama-cpp-s1-fork:v82`, also supports **Qwen4-35B-A3B** and **Muse Glimmer 1.5 30B**.
 
-**Upgrading to v81.** The default server and WebUI are unchanged from v80.
-The Linux amd64 image adds a [separate DeepSeek V4.1 server](deploy/image/README.md)
-at `/opt/deepseek41/llama-server`. Start it explicitly in its own container.
-All five Compose profiles keep using `/app/llama-server`.
-[Release notes](docs/s1/RELEASE-NOTES.md#v81) · [Recovery guidance](docs/s1/RELEASE-NOTES.md#v80)
+**v82 release candidate.** A shorter text request can now recover the idle slot after
+a live sparse KV memory refusal. The server checks actual headroom before proceeding.
+All five Compose profiles use `/app/llama-server`. The [separate DeepSeek server](deploy/image/README.md)
+is unchanged from v81. The examples target `:v82` and `:v82k` once published.
+For a [local build](deploy/image/README.md), set `LLAMA_S1_IMAGE=llama-s1:v82-local` before setup.
+[Release notes and recovery guidance](docs/s1/RELEASE-NOTES.md#v82)
 
 Qwen3.8 and the 780M hands publish port 8000 on `127.0.0.1`.
 For a trusted LAN, set `LLAMA_S1_BIND` to the host's private IP before running setup.
 The previous `0.0.0.0` binding exposes all interfaces, including privileged slot operations.
-Keep those endpoints behind access controls. Use a fresh `slots/v81/` directory for this release
+Keep those endpoints behind access controls. Use a fresh `slots/v82/` directory for this release
 and keep your earlier checkout and slot files for [rollback](docs/s1/DEPLOY.md#5-rollback).
 The 1M Flash-Next profile requires [sparse KV headroom](deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
 including at least 8 GiB of available host memory after growth and 8 GiB of free swap.
@@ -28,12 +29,12 @@ explicitly for direct Compose use.
 | Qwen4-35B-A3B Q4_K_M (optional) | 1,048,576 native | `BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh` |
 | Muse Glimmer 1.5 30B INT4 (optional) | 1,048,576 | [Local weights and Compose](deploy/README.md#muse-glimmer-15-30b) |
 
-The [v80 engine](https://github.com/vahpetr/llama.cpp-s1-fork/commit/9ee5586717d7d7e971a58291ebb73b4a75faaccf)
-supports atomic restore into an empty slot, structured chat with literal media markers, and optional
+The v82 engine builds on the [v80 engine](https://github.com/vahpetr/llama.cpp-s1-fork/commit/9ee5586717d7d7e971a58291ebb73b4a75faaccf)
+and supports atomic restore into an empty slot, structured chat with literal media markers, and optional
 sparse KV allocation. The 1M Flash-Next profile allocates target KV in 8,192-token steps.
 Both Flash-Next profiles use the Flash-Next template and MTP head. Qwen4 uses its embedded
 template and defaults to vision on and MTP off. Muse uses host DFlash2 and stores the local
-attention rings with a manual slot save. The 780M hands use `:v81k`.
+attention rings with a manual slot save. The 780M hands use `:v82k`.
 
 [Deployment and rollback](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
 
@@ -142,7 +143,7 @@ Choose one brain profile per GPU. Qwen4 can also be started directly with its
 5. Hardware for the 1M brain: Strix Halo with 128 GB and GTT 108 GiB (`ttm.pages_limit=28311552`). For the hands: a Radeon
    780M-class box with 96 GB and GTT 78 GiB.
 6. Weights and sha256: [docs/s1/WEIGHTS.md](docs/s1/WEIGHTS.md). About 160 GB free disk for Flash-Next brain downloads and 150 GB for the hands. Qwen4 sizes and the separate Muse files are listed with the weights.
-7. Pin Docker Hub `:v81` for the s1 brain or `:v81k` for the hands. For an s1 source build, use the [tracked-source build recipe](deploy/README.md#the-image).
+7. Choose the v82 candidate with `LLAMA_S1_IMAGE`. For an s1 source build, use the [tracked-source build recipe](deploy/README.md#the-image).
 8. Verify: `curl -sf http://127.0.0.1:8000/health`, `/props` shows `n_ctx` 1048576, then one chat request
    ([docs/s1/DEPLOY.md](docs/s1/DEPLOY.md), "Smoke checks").
 9. Flags and environment knobs with defaults and classes: [docs/s1/KNOBS.md](docs/s1/KNOBS.md).
@@ -155,10 +156,10 @@ Choose one brain profile per GPU. Qwen4 can also be started directly with its
 - Two slots give no extra total throughput on these boxes; a second slot is for concurrency only.
 - After a checkpoint rewind the continuation can differ from a fresh prefill at near-tie tokens (same math, different batch
   shape). The restored state is verified; the text is not guaranteed byte-identical.
-- Disk-cache entries are tied to a cache key. Keep v81 storage separate from earlier releases. [docs/s1/DEPLOY.md](docs/s1/DEPLOY.md) has the details.
+- Disk-cache entries are tied to a cache key. Keep v82 storage separate from earlier releases. [docs/s1/DEPLOY.md](docs/s1/DEPLOY.md) has the details.
 - One model load per GPU at a time: a build or a second load next to a loaded 1M model has run the 128 GB box out of memory.
 - Single-user setups; no multi-tenant hardening beyond upstream's.
-- The 524k profile has no v73 measurements; the 780M chat number comes from v77k. See the [v81 validation scope](docs/s1/RELEASE-NOTES.md#v81) for single-slot results.
+- The 524k profile has no v73 measurements; the 780M chat number comes from v77k. See the [v81 validation scope](docs/s1/RELEASE-NOTES.md#v81) for earlier single-slot results.
 
 ## Upstream and license
 
