@@ -592,6 +592,20 @@ struct server_slot_stats {
     json to_json() const;
 };
 
+struct ggml_vk_sparse_kv_report;
+
+struct server_sparse_metrics {
+    enum stage { admission, prefill, decode, restore, n_stages };
+    enum constraint { available, freeplus, swap_free, gtt, psi, allocator, telemetry, n_constraints };
+
+    uint64_t refusals[n_stages][n_constraints] = {};
+    uint64_t attempts = 0, admitted = 0, released_bytes = 0, staging_bytes = 0;
+
+    json record(stage where, const ggml_vk_sparse_kv_report & sample, uint64_t staging = 0,
+                const ggml_vk_sparse_kv_report * before = nullptr, uint64_t released = 0, bool recovered = false);
+    json record_gtt_timeout(double used_mib, double projected_mib, double limit_mib);
+};
+
 // shared between server_context_impl and server_task_result_*
 // unlike server_slot_stats, server_metrics is server-global and cumulative, not tied to a slot
 struct server_metrics {
@@ -625,6 +639,8 @@ struct server_metrics {
 
     // tokens reused from the cache need no decode, so they only have a count
     uint64_t n_prompt_cached = 0;
+
+    server_sparse_metrics sparse;
 
     // [TAG_DISK_PROMPT_CACHE] disk tier of the prompt cache (cumulative counters + current gauges)
     struct {

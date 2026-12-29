@@ -131,6 +131,8 @@ struct server_disk_cache {
     // [TAG_DISK_ASYNC_SAVE] --cache-disk-async: host staging budget of the asynchronous save (0 = the synchronous v63
     //   path); set before the first save
     void set_async(uint64_t budget_bytes);
+    // Drop unused staging buffers under pressure. Returns allocation capacity, not measured RSS.
+    uint64_t release_idle_staging();
     // [TAG_DISK_ASYNC_SAVE] read LLAMA_DISK_ASYNC_TEST (keys in server-disk-cache.cpp) when enabled (--cache-disk-test),
     //   else warn and ignore it; call before set_async() and init()
     void set_test_hooks(bool enabled);

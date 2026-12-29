@@ -1564,6 +1564,7 @@ struct vk_sparse_kv {
     size_t row_bytes = 0;
     size_t resident = 0;
     uint32_t memory_type = UINT32_MAX;
+    ggml_vk_sparse_kv_report report; // protected by device->mutex, like the bindings
 
     ~vk_sparse_kv() {
         // The last vk_buffer owner destroys its VkBuffer before dropping us.
@@ -22268,7 +22269,8 @@ static ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backe
     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
 }
 
-static bool ggml_vk_sparse_kv_headroom(uint64_t bytes, uint64_t step) noexcept;
+static bool ggml_vk_sparse_kv_headroom(uint64_t bytes, uint64_t step,
+                                       ggml_vk_sparse_kv_report * out = nullptr, uint64_t requested = 0) noexcept;
 
 // [TAG_SPARSE_KV] Private registry calls keep the C ABI and ordinary Vulkan
 // allocations unchanged. One fixed VkBuffer per K/V tensor keeps offsets stable
@@ -22394,15 +22396,43 @@ static ggml_backend_buffer_t ggml_vk_sparse_kv_alloc(ggml_backend_buffer_type_t 
 
 // The existing server admission is prompt-oriented. Recheck actual incremental
 // residency, including decode and state restore, against the same configured bar.
-static bool ggml_vk_sparse_kv_headroom(uint64_t bytes, uint64_t step) noexcept try {
+static bool ggml_vk_sparse_kv_headroom(uint64_t bytes, uint64_t step,
+                                       ggml_vk_sparse_kv_report * out, uint64_t requested) noexcept try {
     const auto * path = getenv("LLAMA_GTT_USED_PATH");
     std::ifstream mem("/proc/meminfo"), psi("/proc/pressure/memory"), gtt(path ? path : "");
     const char * reason = ggml_vk_sparse_kv_admission(mem, psi, gtt, getenv("LLAMA_GTT_ADMISSION_MIB"), bytes, step,
-            getenv("LLAMA_SPARSE_KV_RESERVE_MIB"));
+            getenv("LLAMA_SPARSE_KV_RESERVE_MIB"), 0, out);
+    if (out) { out->requested = requested; }
     if (reason) {
+        // The installed journal parser predates the separate invalid-reading
+        // diagnostic. Preserve its GTT event while reporting the precise cause.
+        if (strcmp(reason, "invalid GTT") == 0) { reason = "GTT"; }
         GGML_LOG_ERROR("kv_sparse: admission refused growth of %llu MiB (%s)\n", (unsigned long long) (bytes >> 20), reason);
         return false;
     }
+    return true;
+} catch (...) {
+    if (out) {
+        *out = {};
+        out->reason = "invalid telemetry";
+    }
+    return false;
+}
+
+// Read the last sample without sampling the OS again. Each block backs all n
+// tensors, so the physical footprint is n times the bound per-tensor prefix.
+static bool ggml_vk_sparse_kv_get_report(ggml_backend_buffer_t first, ggml_vk_sparse_kv_report * out) try {
+    if (!first || !out) { return false; }
+    const auto & pool = *static_cast<ggml_backend_vk_buffer_context *>(first->context)->dev_buffer->sparse_kv;
+    std::lock_guard<std::recursive_mutex> lock(pool.device->mutex);
+    *out = pool.report;
+    const size_t n = pool.tensors.size();
+    out->step = n*pool.step;
+    out->resident = n*pool.resident;
+    // The trim and the subsequent cold bind each destroy their scratch before
+    // the other operation. Count only the larger set of ranges.
+    const size_t pages = std::max(out->resident, out->requested)/out->step;
+    out->scratch = n*(sizeof(VkSparseBufferMemoryBindInfo) + pages*sizeof(VkSparseMemoryBind));
     return true;
 } catch (...) {
     return false;
@@ -22415,8 +22445,12 @@ static bool ggml_vk_sparse_kv_check(ggml_backend_buffer_t first, size_t bytes) t
     // [TAG_LIVE_ADMISSION] Existing bindings are not evidence of present
     // system headroom. Charge only actual growth, including zero.
     const size_t growth = bytes > pool.resident ? bytes - pool.resident : 0;
-    return bytes <= first->size && bytes % pool.step == 0 &&
-            ggml_vk_sparse_kv_headroom(n*growth, n*pool.step);
+    if (bytes > first->size || bytes % pool.step) {
+        pool.report = {};
+        pool.report.reason = "invalid request";
+        return false;
+    }
+    return ggml_vk_sparse_kv_headroom(n*growth, n*pool.step, &pool.report, n*bytes);
 } catch (...) {
     return false;
 }
@@ -22430,6 +22464,8 @@ static bool ggml_vk_sparse_kv_resize(ggml_backend_buffer_t first, size_t bytes) 
         return true;
     }
     if (bytes > first->size || bytes % pool.step) {
+        pool.report = {};
+        pool.report.reason = "invalid request";
         return false;
     }
     const int64_t start = ggml_vk_now_us();
@@ -22438,9 +22474,13 @@ static bool ggml_vk_sparse_kv_resize(ggml_backend_buffer_t first, size_t bytes) 
     const size_t lo = std::min(bytes, pool.resident)/pool.step;
     const size_t hi = std::max(bytes, pool.resident)/pool.step;
     const size_t delta = hi - lo;
-    if (grow && !ggml_vk_sparse_kv_headroom(n*pool.step*delta, n*pool.step)) {
+    if (grow && !ggml_vk_sparse_kv_headroom(n*pool.step*delta, n*pool.step, &pool.report, n*bytes)) {
         return false;
     }
+    // The guard passed. Failures until the binding commits (including host
+    // scratch allocation exceptions) must not be attributed to an old veto.
+    if (!grow) { pool.report = {}; }
+    pool.report.reason = "allocator";
     // Allocate every replacement and all host scratch before touching a live
     // binding. Free only after the bind completes. No previous row is copied.
     std::vector<VkSparseMemoryBind> ranges(n*delta);
@@ -22471,9 +22511,12 @@ static bool ggml_vk_sparse_kv_resize(ggml_backend_buffer_t first, size_t bytes) 
         for (size_t j = lo; j < hi; ++j) {
             // Recheck each additional physical step, accounting for pages
             // already charged to the heap. Roll back all unbound allocations.
-            if (j != lo && !ggml_vk_sparse_kv_headroom(n*pool.step, n*pool.step)) {
-                release();
-                return false;
+            if (j != lo) {
+                if (!ggml_vk_sparse_kv_headroom(n*pool.step, n*pool.step, &pool.report, n*bytes)) {
+                    release();
+                    return false;
+                }
+                pool.report.reason = "allocator";
             }
             VkDeviceMemory mem = VK_NULL_HANDLE;
             void * zero = nullptr;
@@ -22536,6 +22579,7 @@ static bool ggml_vk_sparse_kv_resize(ggml_backend_buffer_t first, size_t bytes) 
     GGML_LOG_INFO("kv_sparse: commit old_MiB=%zu new_MiB=%zu cells=%zu elapsed_us=%lld\n",
             n*pool.resident >> 20, n*bytes >> 20, bytes/pool.row_bytes, (long long) (ggml_vk_now_us() - start));
     pool.resident = bytes;
+    pool.report.reason = nullptr;
     return true;
 } catch (const vk::SystemError & e) {
     ggml_vk_check_loss(e);
@@ -27959,6 +28003,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_vk_sparse_kv_check") == 0) {
         return (void *) ggml_vk_sparse_kv_check;
+    }
+    if (strcmp(name, "ggml_vk_sparse_kv_get_report") == 0) {
+        return (void *) ggml_vk_sparse_kv_get_report;
     }
     if (strcmp(name, "ggml_vk_sparse_kv_resize") == 0) {
         return (void *) ggml_vk_sparse_kv_resize;

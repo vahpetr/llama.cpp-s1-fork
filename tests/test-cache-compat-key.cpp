@@ -265,6 +265,9 @@ struct server_disk_read_test {
             CHECK(!p.deep.empty());
             if (!p.deep.empty()) {
                 const auto key = p.deep.front().key;
+                const auto bytes_written = s.bytes_written;
+                s.deep_put(p, c, server_deep_ref::DEEP_KIND_ANCHOR);
+                CHECK(s.bytes_written == bytes_written && p.deep.size() == 1 && p.deep.front().key == key);
                 CHECK(s.deep_get(key, restored) && restored.data_tgt == c.data_tgt &&
                       restored.data_dft == c.data_dft && restored.data_spec == c.data_spec);
                 fs::resize_file(s.ckpt_path(key), first.size());

@@ -311,6 +311,12 @@ public:
 
     bool sparse_prepare(const slot_info * sinfos, size_t count);
     uint32_t sparse_resident() const { return sparse.committed; }
+    ggml_backend_buffer_t sparse_buffer() const { return sparse.first; }
+    bool sparse_unbind_idle(uint64_t expected_bytes) {
+        return n_seq_max == 1 && n_stream == 1 && sparse.resize && sparse.committed &&
+               expected_bytes == uint64_t(sparse.committed)*sparse.row_bytes*2*layers.size() &&
+               sparse.ensure(0, get_size(), n_pad);
+    }
     bool sparse_enabled() const { return sparse.resize != nullptr; }
     bool sparse_growth_failed() const { return sparse.growth_failed; }
     void sparse_begin_decode() { sparse.growth_failed = false; }

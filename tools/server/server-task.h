@@ -525,6 +525,7 @@ struct server_task_result_rerank : server_task_result {
 struct server_task_result_error : server_task_result {
     error_type err_type = ERROR_TYPE_SERVER;
     std::string err_msg;
+    json memory_details; // immutable snapshot from the failing operation
 
     // for ERROR_TYPE_EXCEED_CONTEXT_SIZE
     int32_t n_prompt_tokens = 0;

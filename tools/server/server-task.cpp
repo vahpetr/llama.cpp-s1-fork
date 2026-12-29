@@ -9,6 +9,7 @@
 #include "sampling.h"
 #include "speculative.h"
 #include "server-common.h"
+#include "server-memory-admission.h"
 
 #include <sstream>
 
@@ -1521,8 +1522,89 @@ json server_task_result_error::to_json() {
     if (err_type == ERROR_TYPE_EXCEED_CONTEXT_SIZE) {
         res["n_prompt_tokens"] = n_prompt_tokens;
         res["n_ctx"]           = n_ctx;
+    } else if ((err_type == ERROR_TYPE_MEMORY_UNAVAILABLE || err_type == ERROR_TYPE_UNAVAILABLE) && memory_details.is_object()) {
+        for (const auto & [key, value] : memory_details.items()) { res[key] = value; }
     }
     return res;
+}
+
+// Fixed labels only. Count terminal refusals, never individual retry probes.
+static const char * const sparse_stages[] = { "admission", "prefill", "decode", "restore" };
+static const char * const sparse_constraints[] = {
+    "MemAvailable", "FREEPLUS", "SwapFree", "GTT", "PSI", "allocator", "telemetry"
+};
+static_assert(sizeof(sparse_stages)/sizeof(*sparse_stages) == server_sparse_metrics::n_stages);
+static_assert(sizeof(sparse_constraints)/sizeof(*sparse_constraints) == server_sparse_metrics::n_constraints);
+
+static int sparse_constraint(const char * reason) {
+    for (int i = 0; reason && i < server_sparse_metrics::telemetry; ++i) {
+        if (std::strcmp(reason, sparse_constraints[i]) == 0) { return i; }
+    }
+    return server_sparse_metrics::telemetry;
+}
+
+static json sparse_snapshot(const ggml_vk_sparse_kv_report & r, bool recovered) {
+    constexpr double mib = 1048576.0;
+    const int cause = sparse_constraint(r.reason);
+    json d = {
+        { "constraint", recovered ? "none" : sparse_constraints[cause] },
+        { "resident_kv_mib", r.resident / mib }, { "required_growth_mib", r.growth / mib },
+        { "requested_kv_mib", r.requested / mib }, { "temporary_mib", r.temporary / mib },
+        { "deficit_mib", nullptr }, { "sample_valid", r.valid },
+    };
+    if (!recovered && cause == server_sparse_metrics::telemetry) {
+        d["measurement_error"] = r.reason ? r.reason : "missing report";
+    }
+    if (!r.valid) { return d; }
+    d["available_mib"] = r.available / mib;
+    d["reserve_mib"] = r.reserve / mib;
+    d["freeplus_mib"] = r.freeplus / mib;
+    d["swap_free_mib"] = r.swap / mib;
+    d["gtt_used_mib"] = r.used / mib;
+    d["gtt_limit_mib"] = r.limit / mib;
+    d["psi_full_avg10"] = r.psi;
+    // A pressure percentage or a failed allocation has no known byte deficit.
+    const double host = r.growth / mib + r.temporary / mib;
+    switch (cause) {
+        case server_sparse_metrics::available: d["deficit_mib"] = r.reserve / mib + host - r.available / mib; break;
+        case server_sparse_metrics::freeplus:  d["deficit_mib"] = 6144 + host - r.freeplus / mib;             break;
+        case server_sparse_metrics::swap_free: d["deficit_mib"] = 8192 - r.swap / mib;                        break;
+        case server_sparse_metrics::gtt:       d["deficit_mib"] = r.growth / mib + r.used / mib - r.limit / mib; break;
+    }
+    return d;
+}
+
+json server_sparse_metrics::record(stage where, const ggml_vk_sparse_kv_report & sample, uint64_t staging,
+                                   const ggml_vk_sparse_kv_report * before, uint64_t released, bool recovered) {
+    json d = sparse_snapshot(sample, recovered);
+    d["stage"] = sparse_stages[where];
+    d["released_kv_mib"] = released / 1048576.0;
+    d["released_staging_mib"] = staging / 1048576.0;
+    d["recovery"] = "not_attempted";
+    if (before) {
+        ++attempts;
+        released_bytes += released;
+        if (recovered) { ++admitted; }
+        d["before"] = sparse_snapshot(*before, false);
+        d["recovery"] = recovered ? "admitted" : (released ? "recheck_failed" : "release_failed");
+    }
+    if (!recovered) {
+        d["reason"] = "memory_unavailable";
+        ++refusals[where][sparse_constraint(sample.reason)];
+    }
+    return d;
+}
+
+// The prompt GTT gate has its own sample. Its projection includes staging and reserves.
+json server_sparse_metrics::record_gtt_timeout(double used_mib, double projected_mib, double limit_mib) {
+    ++refusals[prefill][gtt];
+    return json {
+        { "reason", "memory_unavailable" }, { "retryable", true },
+        { "stage", sparse_stages[prefill] }, { "constraint", sparse_constraints[gtt] },
+        { "gate", "gtt_admission_timeout" }, { "sample_valid", true }, { "recovery", "not_attempted" },
+        { "gtt_used_mib", used_mib }, { "gtt_projected_mib", projected_mib },
+        { "gtt_limit_mib", limit_mib }, { "deficit_mib", projected_mib - limit_mib },
+    };
 }
 
 //
@@ -1874,6 +1956,25 @@ std::string server_task_result_metrics::to_metrics() {
 
     add_items("counter", counters);
     add_items("gauge",   gauges);
+
+    // Keep byte counters exact even above the default stream precision.
+    const auto sparse_counter = [&](const char * name, const char * help, uint64_t count) {
+        prometheus << "# HELP llamacpp:sparse_kv_" << name << " " << help << "\n"
+                   << "# TYPE llamacpp:sparse_kv_" << name << " counter\n"
+                   << "llamacpp:sparse_kv_" << name << " " << count << "\n";
+    };
+    sparse_counter("reclaim_attempts_total", "Idle sparse KV unbind attempts", metrics.sparse.attempts);
+    sparse_counter("reclaim_admitted_total", "Requests admitted after unbind and recheck", metrics.sparse.admitted);
+    sparse_counter("reclaimed_bytes_total", "Physical KV bytes unbound under pressure", metrics.sparse.released_bytes);
+    sparse_counter("staging_released_bytes_total", "Unused disk staging capacity freed under pressure", metrics.sparse.staging_bytes);
+    prometheus << "# HELP llamacpp:sparse_kv_refusals_total Requests refused by sparse KV admission or allocation\n"
+               << "# TYPE llamacpp:sparse_kv_refusals_total counter\n";
+    for (int i = 0; i < server_sparse_metrics::n_stages; ++i) {
+        for (int j = 0; j < server_sparse_metrics::n_constraints; ++j) {
+            prometheus << "llamacpp:sparse_kv_refusals_total{stage=\"" << sparse_stages[i]
+                       << "\",constraint=\"" << sparse_constraints[j] << "\"} " << metrics.sparse.refusals[i][j] << "\n";
+        }
+    }
 
     // labeled counter: one time series per draft position
     if (!metrics.n_accepted_per_pos.empty()) {

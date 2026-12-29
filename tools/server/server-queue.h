@@ -58,6 +58,50 @@ public:
                queue_tasks_deferred.empty() && queue_tasks_unhandled.empty();
     }
 
+    // [TAG_SPARSE_IDLE_RECLAIM] Only the scheduler can claim the idle slot.
+    // A poll or an unrelated queued prompt must not starve recovery.
+    static bool conflicts_with_reclaim(const server_task & t, int request) {
+        switch (t.type) {
+            case SERVER_TASK_TYPE_CANCEL: return t.id_target == request;
+            case SERVER_TASK_TYPE_METRICS:
+            case SERVER_TASK_TYPE_SLOT_GET:
+            case SERVER_TASK_TYPE_NEXT_RESPONSE: return false;
+            case SERVER_TASK_TYPE_COMPLETION: return t.id_slot != -1 || !t.params.tool_confirm.empty();
+            default: return true; // includes save, restore, erase and control operations
+        }
+    }
+
+    bool can_reclaim_idle(int request) {
+        std::lock_guard<std::mutex> lock(mutex_tasks);
+        if (!running || worker.busy || !queue_tasks_deferred.empty() || !queue_tasks_unhandled.empty()) { return false; }
+        for (const auto & t : queue_tasks) {
+            if (conflicts_with_reclaim(t, request)) { return false; }
+        }
+        return true;
+    }
+
+    // A pre-launch refusal or cancellation does not release a slot. Wake
+    // every waiter once after the only sparse slot aborts, or a rejected
+    // first waiter can strand the rest forever. Keep explicit slot tasks
+    // first, with FIFO order in both groups. A busy slot defers as usual.
+    void resume_sparse_waiters(int id_slot) {
+        std::lock_guard<std::mutex> lock(mutex_tasks);
+        if (queue_tasks_deferred.empty()) { return; }
+        std::deque<server_task> bound;
+        while (!queue_tasks_deferred.empty()) {
+            auto & task = queue_tasks_deferred.back();
+            auto & dest = task.id_slot == id_slot ? bound : queue_tasks;
+            dest.emplace_front(std::move(task));
+            queue_tasks_deferred.pop_back();
+        }
+        while (!bound.empty()) {
+            queue_tasks.emplace_front(std::move(bound.back()));
+            bound.pop_back();
+        }
+        time_last_task = ggml_time_ms();
+        condition_tasks.notify_one();
+    }
+
     // Add a new task to the end of the queue
     int post(server_task && task, bool front = false);
 
@@ -198,6 +242,12 @@ public:
 
     // remove multiple tasks from waiting list
     void remove_waiting_task_ids(const std::unordered_set<int> & id_tasks);
+
+    // A disconnect removes the reader before its CANCEL reaches the task queue.
+    bool waiting(int id_task) {
+        std::lock_guard<std::mutex> lock(mutex_results);
+        return running && waiting_task_ids.count(id_task) != 0;
+    }
 
     // This function blocks the thread until there is a response for one of the id_tasks
     server_task_result_ptr recv(const std::unordered_set<int> & id_tasks);

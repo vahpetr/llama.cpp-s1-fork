@@ -5655,6 +5655,26 @@ bool llama_sparse_kv_growth_failed(llama_context * ctx) {
     return kv && kv->sparse_growth_failed();
 }
 
+// [TAG_SPARSE_IDLE_RECLAIM] Ask the pool that actually owns the bindings.
+// Older backends have no report and can never authorize a speculative trim.
+bool llama_sparse_kv_report(llama_context * ctx, ggml_vk_sparse_kv_report * out) {
+    auto * kv = llama_sparse_target(ctx);
+    if (!kv || !kv->sparse_enabled() || !out) { return false; }
+    auto * first = kv->sparse_buffer();
+    auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(first));
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using report_fn = bool (*)(ggml_backend_buffer_t, ggml_vk_sparse_kv_report *);
+    auto report = reg ? (report_fn) ggml_backend_reg_get_proc_address(reg, "ggml_vk_sparse_kv_get_report") : nullptr;
+    return report && report(first, out);
+}
+
+bool llama_sparse_kv_unbind_idle(llama_context * ctx, uint64_t expected_bytes) {
+    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(ctx->get_memory());
+    auto * kv = mem ? mem->get_mem_attn() : nullptr;
+    return kv && kv->type_k() == GGML_TYPE_Q8_0 && kv->type_v() == GGML_TYPE_Q8_0 &&
+           kv->sparse_unbind_idle(expected_bytes);
+}
+
 bool llama_sparse_kv_stage_slot(llama_context * ctx, const char * path, size_t metadata_offset, bool * allocation) try {
     auto * kv = llama_sparse_target(ctx);
     if (!kv || !kv->sparse_enabled()) {

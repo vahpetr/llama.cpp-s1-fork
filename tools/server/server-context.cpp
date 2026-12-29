@@ -696,6 +696,7 @@ struct server_slot {
     std::unique_ptr<const server_task> task;
     std::unique_ptr<const server_task> task_prev; // used for debugging
     uint64_t tool_generation = 1;
+    server_memory_admission::interrupted sparse_abort;
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
@@ -822,7 +823,14 @@ struct server_slot {
         return res;
     }
 
-    void prompt_clear() {
+    bool prompt_clear(uint64_t reclaim_bytes = 0) {
+        // [TAG_SPARSE_IDLE_RECLAIM] A normal seq_rm is allowed to leave
+        // bindings behind on a failed trim. For recovery, try the physical
+        // unbind first so failure leaves the entire logical prompt intact.
+        // Full Qwen seq_rm below only clears metadata and deferred GDN
+        // state. No reads of the old rows, no yield and no second unbind.
+        if (reclaim_bytes && !llama_sparse_kv_unbind_idle(ctx_tgt, reclaim_bytes)) { return false; }
+        sparse_abort = {};
         if (compatible) { compatible->release(false); }
         if (cost) { cost->retained = {}; }
         prefix_other = {};
@@ -840,6 +848,7 @@ struct server_slot {
         }
 
         prompt.clear();
+        return true;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -994,7 +1003,7 @@ struct server_slot {
         return std::max(1, d);
     }
 
-    std::function<void(int /* id_slot */)>   callback_on_release;
+    std::function<void(int /* id_slot */, bool /* sparse_refused */)> callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
     // this is for printing timings with slot progress, not part of metrics
@@ -1005,6 +1014,7 @@ struct server_slot {
     uint64_t spec_trace_round = 0;
 
     void reset() {
+        sparse_abort = {};
         spec_trace_round = 0;
         SLT_DBG(*this, "%s", "\n");
 
@@ -1270,7 +1280,7 @@ struct server_slot {
         cost->run = {};
     }
 
-    void release() {
+    void release(bool sparse_refused = false) {
         if (is_processing()) {
             GGML_ASSERT(task);
 
@@ -1326,11 +1336,16 @@ struct server_slot {
                 prompt_clear();
             }
 
+            // A cancellation or a refusal before any progress must never
+            // make the previous request's useful prefix a victim.
+            const int interrupted = sparse_refused && task->type == SERVER_TASK_TYPE_COMPLETION &&
+                    (stats.n_prompt_processed || stats.n_gen) ? task->id : -1;
             callback_on_reset(*this);
-
             reset();
-
-            callback_on_release(id);
+            if (interrupted >= 0 && !prompt.tokens.empty()) {
+                sparse_abort = {interrupted, tool_generation};
+            }
+            callback_on_release(id, sparse_refused);
         }
     }
 
@@ -2093,21 +2108,121 @@ private:
 
     enum admission_result { ADM_ADMIT, ADM_DEFER, ADM_REJECT };
     server_memory_admission sparse_pressure;
+    uint64_t last_sparse_shed = 0; // read only after sparse_admission exhausts its retries
 
-    void shed_optional_memory() {
+    uint64_t shed_optional_memory() {
         // A provisional hint and the single 0560 node are never part of
         // a committed prompt. Never shrink live KV or the checkpoint list.
         pending_qwen.reset();
         for (auto & slot : slots) {
             if (slot.compatible) { slot.compatible->discard(); }
         }
+        const uint64_t released = disk_cache ? disk_cache->release_idle_staging() : 0;
+        metrics.sparse.staging_bytes += released;
+        return released;
     }
 
     bool sparse_admission(bool request, uint64_t cells) {
         return sparse_pressure.check(ggml_time_us(), request, cells,
             [&](uint64_t n) { return llama_sparse_kv_admit(ctx_tgt, n); },
-            [&] { shed_optional_memory(); },
+            [&] { last_sparse_shed = shed_optional_memory(); },
             [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
+    }
+
+    // Snapshot the guard that failed. Reading system counters again here could hide the original cause.
+    json sparse_event(server_sparse_metrics::stage where, uint64_t staging = 0,
+                      const server_memory_admission::recovery * recovery = nullptr) {
+        ggml_vk_sparse_kv_report sample;
+        const bool attempted = recovery && recovery->attempted;
+        if (recovery) {
+            sample = attempted ? recovery->after : recovery->before;
+        } else if (!llama_sparse_kv_report(ctx_tgt, &sample)) {
+            sample = {};
+        }
+        json details = metrics.sparse.record(where, sample, staging, attempted ? &recovery->before : nullptr,
+                                            attempted ? recovery->released : 0, attempted && recovery->admitted);
+        SRV_WRN("sparse_memory %s\n", details.dump().c_str());
+        return details;
+    }
+
+    bool prepare_sampler(server_task & task, common_sampler_ptr & sampler) {
+        try {
+            sampler.reset(common_sampler_init(model_tgt, task.params.sampling));
+        } catch (const std::exception & e) {
+            send_error(task, std::string("Failed to initialize samplers: ") + e.what(), ERROR_TYPE_INVALID_REQUEST);
+            return false;
+        }
+        return true;
+    }
+
+    // Called only on the model thread, after the normal shed and retries.
+    // No disk or RAM cache load here: a saved suffix can be much larger than
+    // the incoming prompt. Preserve all existing files for later lookups.
+    bool recover_sparse_prompt(server_task & task, uint64_t cells, server_memory_admission::recovery & r,
+                               common_sampler_ptr & prepared) {
+        const auto refuse = [&] {
+            json details = sparse_event(server_sparse_metrics::admission, last_sparse_shed, &r);
+            if (!pending_tool.ticket.empty()) { finish_tool_prefill(task); }
+            send_error(task.id, "Sparse KV prompt admission refused", ERROR_TYPE_MEMORY_UNAVAILABLE,
+                       0, 0, std::move(details));
+            return false;
+        };
+        if (!llama_sparse_kv_report(ctx_tgt, &r.before) || slots.size() != 1 || prompt_cache ||
+                task.type != SERVER_TASK_TYPE_COMPLETION || task.is_parent() || task.is_child() ||
+                (task.id_slot != -1 && task.id_slot != 0) || !task.params.tool_confirm.empty() ||
+                !task.params.lora.empty() || !params_base.lora_adapters.empty() || task.tokens.empty() ||
+                task.tokens.has_media() || !task.tokens.validate(ctx_tgt)) {
+            return refuse();
+        }
+        auto & slot = slots.front();
+        // The text input is already resident. The prompt vector retains
+        // its capacity. Allow for a full sampler candidate array in addition
+        // to the backend's rebind scratch. An image encoder peak is unknown.
+        const uint64_t sampler = task.need_sampling() ? uint64_t(llama_vocab_n_tokens(vocab))*sizeof(llama_token_data) : 0;
+        // The last measured recurrent copy is lost on prompt_clear. Use
+        // it for both projections when a cold prefill can checkpoint.
+        const bool checkpoint = params_base.n_ctx_checkpoints > 0 && task.n_tokens() > 1 &&
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0);
+        const uint64_t copy = checkpoint ? server_memory_admission::checkpoint_charge(slot.prompt.checkpoints) : 0;
+        if (copy > UINT64_MAX - sampler) { return refuse(); }
+        const uint64_t host = sampler + copy;
+        const auto owns = [&] {
+            if (slot.id != 0 || !slot.task_prev || slot.prompt.tokens.empty() || server_device_lost()) { return false; }
+            const bool pinned = slot.task_prev->params.cache_pin_tokens > 0 || slot.ckpt_pin_pos > 0 ||
+                std::any_of(slot.prompt.deep.begin(), slot.prompt.deep.end(),
+                            [](const auto & d) { return d.kind == server_deep_ref::DEEP_KIND_PIN; });
+            const bool pending = pending_qwen || !pending_tool.ticket.empty() || !slots_invalidated.empty() ||
+                slot.spec_defer_send || !slot.spec_deferred.empty() ||
+                (disk_cache && (disk_cache->n_pending() || !disk_cache->protect_id.empty()));
+            // The queue check orders this claim against slot operations.
+            // A disconnected reader can already be gone before CANCEL posts.
+            return slot.sparse_abort.matches(slot.task_prev->id, slot.tool_generation,
+                    slot.is_processing() || slot.task, pinned, pending) &&
+                queue_tasks.can_reclaim_idle(task.id) && queue_results.waiting(task.id);
+        };
+        const auto drop = [&](uint64_t resident) {
+            if (!slot.prompt_clear(resident)) { return false; }
+            cache_align_memo.id_task = -1;
+            return true;
+        };
+        const auto recheck = [&](ggml_vk_sparse_kv_report & after) {
+            const bool ok = llama_sparse_kv_admit(ctx_tgt, cells);
+            return llama_sparse_kv_report(ctx_tgt, &after) && ok && !server_device_lost();
+        };
+        if (!r.fits(host) || !owns()) { return refuse(); }
+        // Malformed grammars and penalties must fail before any eviction.
+        // Reuse this sampler on launch. Its chain is now resident, the
+        // token_data array above is still allocated lazily on first use.
+        if (task.need_sampling() && !prepare_sampler(task, prepared)) { return false; }
+        if (!llama_sparse_kv_admit(ctx_tgt, cells)) {
+            if (!llama_sparse_kv_report(ctx_tgt, &r.before) || !r.try_once(host, owns, drop, recheck)) { return refuse(); }
+            sparse_event(server_sparse_metrics::admission, last_sparse_shed, &r);
+        } else if (!owns()) {
+            return refuse();
+        }
+        sparse_pressure.last_us = ggml_time_us();
+        return true;
     }
 
     common_speculative_ptr spec;
@@ -3111,8 +3226,12 @@ private:
 
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
-            slot.callback_on_release = [this](int id_slot) {
-                queue_tasks.pop_deferred_task(id_slot);
+            slot.callback_on_release = [this](int id_slot, bool sparse_refused) {
+                if (sparse_refused && slots.size() == 1) {
+                    queue_tasks.resume_sparse_waiters(id_slot);
+                } else {
+                    queue_tasks.pop_deferred_task(id_slot);
+                }
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -3998,7 +4117,7 @@ private:
         task.tokens = std::move(spliced);
     }
 
-    bool launch_slot_with_task(server_slot & slot, server_task && task) {
+    bool launch_slot_with_task(server_slot & slot, server_task && task, common_sampler_ptr prepared = {}) {
         // process per-request lora adapters
         if (!task.params.lora.empty()) {
             auto task_loras = construct_lora_list(task.params.lora);
@@ -4080,11 +4199,9 @@ private:
 
         // initialize samplers
         if (task.need_sampling()) {
-            try {
-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
-            } catch (std::exception & e) {
-                std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
-                send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
+            if (prepared) {
+                slot.smpl = std::move(prepared);
+            } else if (!prepare_sampler(task, slot.smpl)) {
                 return false;
             }
 
@@ -4384,9 +4501,14 @@ private:
         send_error(task.id, error, type);
     }
 
-    void send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
+    void send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER,
+                    uint64_t staging = 0, json details = nullptr) {
+        if (type == ERROR_TYPE_MEMORY_UNAVAILABLE) {
+            details = sparse_event(slot.state == SLOT_STATE_GENERATING ? server_sparse_metrics::decode :
+                                   server_sparse_metrics::prefill, staging);
+        }
         spec_flush_deferred(slot); // [TAG_T2_O1] the slot's queued partials first
-        send_error(slot.task->id, error, type, slot.task->n_tokens_request(), slot.n_ctx);
+        send_error(slot.task->id, error, type, slot.task->n_tokens_request(), slot.n_ctx, std::move(details));
     }
 
     // [TAG_T2_O1] send the slot's queued partial responses (in order); returns the number sent
@@ -4410,7 +4532,8 @@ private:
         return n;
     }
 
-    void send_error(const int id_task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER, const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0) {
+    void send_error(const int id_task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER,
+                    const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0, json details = nullptr) {
         SRV_ERR("task id = %d, error: %s\n", id_task, error.c_str());
 
         if (type == ERROR_TYPE_EXCEED_CONTEXT_SIZE) {
@@ -4423,6 +4546,7 @@ private:
         res->err_msg         = error;
         res->n_prompt_tokens = n_prompt_tokens;
         res->n_ctx           = n_ctx;
+        res->memory_details  = std::move(details);
 
         queue_results.send(std::move(res));
     }
@@ -6241,13 +6365,16 @@ private:
                     }
                     // [TAG_LIVE_ADMISSION] Before slot selection or prompt eviction.
                     const int32_t predict = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
-                    if (!sparse_admission(true, server_memory_admission::request_cells(task.tokens.size(), predict))) {
-                        if (!pending_tool.ticket.empty()) { finish_tool_prefill(task); }
-                        send_error(task, "Sparse KV prompt admission refused", ERROR_TYPE_MEMORY_UNAVAILABLE);
-                        break;
+                    const uint64_t cells = server_memory_admission::request_cells(task.tokens.size(), predict);
+                    server_slot * slot;
+                    common_sampler_ptr prepared;
+                    if (sparse_admission(true, cells)) {
+                        slot = get_available_slot(task);
+                    } else {
+                        server_memory_admission::recovery recovery;
+                        if (!recover_sparse_prompt(task, cells, recovery, prepared)) { break; }
+                        slot = recovery.admitted ? &slots.front() : get_available_slot(task);
                     }
-
-                    server_slot * slot = get_available_slot(task);
 
                     //
                     // slot scheduling logic
@@ -6290,7 +6417,7 @@ private:
                             SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
                             break; // drop the task
                         }
-                    } else if (!launch_slot_with_task(*slot, std::move(task))) {
+                    } else if (!launch_slot_with_task(*slot, std::move(task), std::move(prepared))) {
                         if (!pending_tool.ticket.empty()) { finish_tool_prefill(task); }
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
@@ -6496,11 +6623,19 @@ private:
                 {
                     const int id_slot = task.slot_action.id_slot;
                     const size_t expected = task.slot_action.expected_tokens;
-                    const auto fail = [&](const std::string & msg, error_type type) {
+                    const auto fail = [&](const std::string & msg, error_type type, uint64_t staging = 0) {
+                        json details;
+                        if (type == ERROR_TYPE_MEMORY_UNAVAILABLE) {
+                            details = sparse_event(server_sparse_metrics::restore, staging);
+                        }
                         if (expected) {
-                            refuse_restore(task, format_error_response(msg, type));
+                            auto error = format_error_response(msg, type);
+                            if (details.is_object()) {
+                                for (const auto & [key, value] : details.items()) { error[key] = value; }
+                            }
+                            refuse_restore(task, std::move(error));
                         } else {
-                            send_error(task, msg, type);
+                            send_error(task.id, msg, type, 0, 0, std::move(details));
                         }
                     };
                     server_slot * slot = get_slot_by_id(id_slot);
@@ -6531,7 +6666,7 @@ private:
                     std::string filepath = task.slot_action.filepath;
 
                     if (!sparse_admission(true, 0)) {
-                        fail("No memory for slot restore", ERROR_TYPE_MEMORY_UNAVAILABLE);
+                        fail("No memory for slot restore", ERROR_TYPE_MEMORY_UNAVAILABLE, last_sparse_shed);
                         break;
                     }
                     if (!expected && disk_cache) {
@@ -7267,8 +7402,8 @@ private:
                 slot.spec_deferred.clear();
                 slot.spec_defer_send = false;
                 slot.release_cancel = true;
-                send_error(slot, "Sparse KV live reserve unavailable", ERROR_TYPE_MEMORY_UNAVAILABLE);
-                slot.release();
+                send_error(slot, "Sparse KV live reserve unavailable", ERROR_TYPE_MEMORY_UNAVAILABLE, last_sparse_shed);
+                slot.release(/* sparse_refused */ true);
             }
             return;
         }
@@ -8504,11 +8639,14 @@ private:
                             return;
                         }
                         if (adm_res == ADM_REJECT) {
+                            auto details = metrics.sparse.record_gtt_timeout(
+                                    metrics.admission_last_used_mib, slot.adm_projected_mib, adm.bar_mib);
+                            SRV_WRN("sparse_memory %s\n", details.dump().c_str());
                             send_error(slot,
                                     string_format("GTT headroom: prompt deferred for more than %.0f s (projected %.0f MiB > bar %.0f MiB), retry later",
                                         adm.max_wait_s, slot.adm_projected_mib, adm.bar_mib),
-                                    ERROR_TYPE_UNAVAILABLE);
-                            slot.release();
+                                    ERROR_TYPE_UNAVAILABLE, 0, std::move(details));
+                            slot.release(/* sparse_refused */ sparse_pressure.enabled);
                             return;
                         }
                     }

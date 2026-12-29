@@ -2733,6 +2733,14 @@ server_disk_cache::~server_disk_cache() {
     }
 }
 
+uint64_t server_disk_cache::release_idle_staging() {
+    if (!as) { return 0; }
+    std::lock_guard<std::mutex> lock(as->mtx);
+    const uint64_t bytes = as->pool.size() * BLOB_BYTES;
+    as->pool.clear(); // only completed blocks, keep reserved vector capacity for the workers
+    return bytes;
+}
+
 void server_disk_cache::set_async(uint64_t budget_bytes) {
     if (budget_bytes == 0) {
         as.reset();
@@ -4103,7 +4111,7 @@ bool server_disk_cache::ckpt_store(const std::string & key, const common_prompt_
     const std::string fin = (fs::path(dir) / "ckpt" / (key + ".ck")).string();
     const std::string tmp = fin + ".tmp";
     bool ok = false;
-    {
+    try {
         std::ostringstream f;
         put_le<uint32_t>(f, CKPT_ENV_MAGIC);
         put_str_le(f, fingerprint.substr(0, 16));
@@ -4115,10 +4123,17 @@ bool server_disk_cache::ckpt_store(const std::string & key, const common_prompt_
         put<int32_t>(f, c.pos_max);
         put<uint32_t>(f, c.flags_tgt);
         put<uint32_t>(f, c.flags_dft);
-        put_vec(f, c.data_tgt);
-        put_vec(f, c.data_dft);
-        put_vec(f, c.data_spec);
-        ok = (bool) f && write_sealed(tmp, f.str());
+        // Copy only the header out of the stream. Append each put_vec length and payload once.
+        std::string body = f.str();
+        body.reserve(body.size() + 3 * sizeof(uint64_t) + c.size());
+        for (const auto * v : { &c.data_tgt, &c.data_dft, &c.data_spec }) {
+            const uint64_t n = v->size();
+            body.append(reinterpret_cast<const char *>(&n), sizeof(n));
+            if (n) { body.append(reinterpret_cast<const char *>(v->data()), n); }
+        }
+        ok = (bool) f && write_sealed(tmp, body);
+    } catch (const std::bad_alloc &) {
+        ok = false;
     }
     std::error_code ec;
     if (ok) {

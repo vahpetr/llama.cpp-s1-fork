@@ -31,6 +31,11 @@ LLAMA_API bool llama_q38_stage_empty(llama_context * ctx, uint32_t cells, uint64
 LLAMA_API bool llama_sparse_kv_admit(llama_context * ctx, uint64_t cells);
 LLAMA_API bool llama_sparse_kv_active(llama_context * ctx);
 LLAMA_API bool llama_sparse_kv_growth_failed(llama_context * ctx);
+struct ggml_vk_sparse_kv_report;
+LLAMA_API bool llama_sparse_kv_report(llama_context * ctx, ggml_vk_sparse_kv_report * out);
+// Single idle Qwen sequence only. On success the caller must immediately
+// finish the full target + draft prompt clear without yielding.
+LLAMA_API bool llama_sparse_kv_unbind_idle(llama_context * ctx, uint64_t expected_bytes);
 LLAMA_API bool llama_sparse_kv_stage_slot(llama_context * ctx, const char * path, size_t metadata_offset, bool * allocation = nullptr);
 
 // Private: require a supported backend, no output consumers, caller-owned undo.
