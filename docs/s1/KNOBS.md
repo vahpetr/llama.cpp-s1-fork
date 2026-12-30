@@ -11,6 +11,22 @@ The historical tables describe v77 (fork revision `ba604efa9`, `p16f-tool-limits
 (`deploy/s1/`, v77); "-" = unset (the default). Rows marked (?) I have not re-checked
 against the code for this table.
 
+## Unreleased CPU tests
+
+| Command | Scope |
+|---|---|
+| `test-rad1 [--dump] FILE` | `[TAG_RAD1_CATALOG]` DIAG. Read-only RAD1 v2 catalog check. Omit all arguments to run the synthetic CTest. `--dump` emits TSV including template, vocabulary and small weight samples. Keep it private. |
+
+The probe requires ordered, non-overlapping tables, entries and planes. Tables
+must precede the weight pool, with at most 64 MiB of front matter and 128 MiB
+of cumulative string references. It accepts a single BPE vocabulary. Encoding
+checks cover the observed plain, affine and trellis layouts (including the
+required `trellis.mad` parameters), with no transform or `fwht128`. The probe
+checks plane geometry and samples up to 16 bytes at each end of the nonexpert
+planes in block 0 and the planes of layer 0 expert 0 (1,024 planes maximum).
+It does not decode weights or change the model loader.
+Compare locally with `python3 -IB tests/rad1-reference.py --check build/bin/test-rad1 FILE`.
+
 ## v83 and v84
 
 | Control | Default and scope |

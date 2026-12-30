@@ -582,3 +582,9 @@ COMPOSITION risk. Timing comparisons apply only to the measured configurations.
 | 0609 | `[TAG_S1_RAD_1M_R1]` [1M profile](../../deploy/image/gateway-long-r1.patch) | Gateway hash allowlist, unchanged deadlines, one new memory planning setting. |
 | 0610 | [Qwen3.8 tail reuse](../../deploy/radiance/qwen38-tail/README.md) | Laboratory experiment only. Cold output hashes changed, so the image keeps the original engine. |
 | v84 setup | `[TAG_S1_RAD_DEFAULT]` 1M Radiance default and explicit alternatives | Deployment only. Compose profiles and dry-run routing. |
+
+## Unreleased CPU tests
+
+| No. | Change | Class and checks |
+|---|---|---|
+| 0611 | `[TAG_RAD1_CATALOG]` [Standalone RAD1 v2 reader](../../tests/rad1-catalog.cpp) | DIAG. [Synthetic valid and corrupt files](../../tests/test-rad1.cpp), [independent catalog comparison](../../tests/rad1-reference.py) and offline `test-gguf`. No runtime changes. |
