@@ -45,6 +45,16 @@ void route_fixture() {
         sequence.push_back(alternate_run(i) ? 'B' : 'A');
     }
     require(sequence == "AABAABAABAA","wrong mixed route schedule");
+    // [TAG_RAD1_GPU_BATCH] The first two runs are also the audit pair.
+    for (int initial : {1,16}) {
+        std::string order;
+        for (int i = 1; i <= 6; ++i) {
+            const int batch = paired_batch(initial,i);
+            require(batch == 1 || batch == 16,"invalid prefill batch");
+            order += batch == 1 ? 'A' : 'B';
+        }
+        require(order == (initial == 1 ? "ABBAAB" : "BAABBA"),"wrong prefill schedule");
+    }
     std::vector<uint8_t> seen(2*choices);
     const route_summary first({0,0,511,0},2,choices,seen);
     const route_summary second({0,1,511,511},2,choices,seen);

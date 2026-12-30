@@ -242,7 +242,7 @@ LD_LIBRARY_PATH="$libs" "$mistral" --repeat 4 "${mistral_args[@]}"
 | Command | Scope and device allocation caps |
 |---|---|
 | `test-rad1-flashnext-hip [OPTIONS] FILE` | `--layers 1..48`, `--ids i,j,...` (up to 64), `--generate N`. Dense QSA through 2,050 positions. `--cache-pairs 10..4096` defaults to 128 packed expert pairs. Up to 128 pairs the cap is 768 MiB for one layer and 5 GiB otherwise. Larger caches have a 15 GiB cap. |
-| `test-rad1-mistral5-blocks-hip [OPTIONS] FILE [IDS [COUNT [DEPTH]]]` | Depth 1..40, one token at a time, dense SDSA through 2,048 positions. `--cache-mib 32..10240` defaults to 768 MiB for MXFP4 pairs. Total caps are 256 MiB for one block, 5,400 MiB through the default cache size and 15 GiB above it. Without arguments this binary runs synthetic tests **on the GPU**. |
+| `test-rad1-mistral5-blocks-hip [OPTIONS] FILE [IDS [COUNT [DEPTH]]]` | Depth 1..40, one token at a time by default, dense SDSA through 2,048 positions. `--cache-mib 32..10240` defaults to 768 MiB for MXFP4 pairs. Total caps are 256 MiB for one block, 5,400 MiB through the default cache size and 15 GiB above it. Without arguments this binary runs synthetic tests **on the GPU**. |
 
 Positions count prompt tokens plus predictions minus one. Partial stacks
 require one prediction and return residual diagnostics. For a one-block
@@ -279,7 +279,7 @@ with these adaptations. The surrounding fork retains its MIT license.
 ## RAD1 HIP profiling and alternating prompts
 
 `[TAG_RAD1_GPU_TUNE]` DIAG 0616 uses the [same offline builds and model
-limits](#rad1-hip-block-probes). Both still process one token at a time.
+limits](#rad1-hip-block-probes). Both process one token at a time by default.
 The kernel changes apply to these tests only. Server, GGUF, deployment
 and build defaults stay unchanged.
 
@@ -346,6 +346,68 @@ showed no reliable first-run gain for Mistral. See the piagent report
 Additional adaptations from the same Radiance revision and licenses above
 use `kernelcommon/rad_gpu_fp8_wmma_gfx11.h` and
 `libhalo/halo_{hc_read,gemm_fp8a8,router_sigmoid_gemm}.hip`.
+
+## RAD1 HIP prefill
+
+`[TAG_RAD1_GPU_BATCH]` DIAG 0617 adds `--prefill-batch 1|16` to the
+[offline gfx1151 tests](#rad1-hip-block-probes). The default is one row.
+Width 16 batches prompt projections within one sequence using integer
+WMMA. Only valid rows advance the recurrent state, KV and routed experts,
+in causal order. Decode stays single-token. The dense attention limits,
+GGUF, server and build defaults stay unchanged.
+
+| Test | Projections processed together at full depth |
+|---|---|
+| [Flash-Next](../../tests/rad1-flashnext-hip.hip) | U5 input and I8 output for 36 GDN and 12 QSA layers, plus QSA K and V. Each layer processes the whole prompt in tiles. GDN A/B and MoE stay per token. |
+| [Mistral 5 Nano](../../tests/rad1-mistral5-blocks-hip.hip) | I8 input and output for 32 GDP and 8 SDSA blocks, plus up and down for 4 dense and 28 shared FFNs. Each tile traverses the stack. GDP A/B, SDSA indexing and routed MXFP4 stay per token. |
+
+Use the variables above. Run each command with `--plan` first. Execute
+**only in an authorized exclusive GPU window**, one command at a time
+under the host GPU lock and memory and time limits. The one-layer probes
+check active rows and untouched padding for lengths 1, 2, 5, 6, 7, 15,
+16, 17, 32 and 64. Then compare a full 16-token prompt and one decode
+step with the CPU graph.
+
+```bash
+check16=(--prefill-batch 16 --repeat 1 --check)
+LD_LIBRARY_PATH="$libs" "$qwen" "${check16[@]}" --selftest-prefill --layers 1 --ids 9419,0 --generate 1 "$QWEN_RAD"
+LD_LIBRARY_PATH="$libs" "$mistral" "${check16[@]}" "$MISTRAL_RAD" 1 1 1
+q16=760,6511,314,6124,369,760,6511,314,6124,369,760,6511,314,6124,369,760
+m16=1,2599,9056,1398,14756,1460,2599,9056,1398,14756,1460,2599,9056,1398,14756,1460
+LD_LIBRARY_PATH="$libs" "$qwen" "${check16[@]}" --cache-pairs 4096 --ids "$q16" --generate 2 "$QWEN_RAD"
+LD_LIBRARY_PATH="$libs" "$mistral" "${check16[@]}" --cache-mib 10240 "$MISTRAL_RAD" "$m16" 2
+```
+
+For both full-stack commands replace `"${check16[@]}"` with
+`--prefill-batch 1 --repeat 2 --pair-batches --audit-states`. Require
+`audit=exact checkpoints=2` for the state after prefill and after consuming
+the first prediction. The comparison includes residuals, routes and both
+logit vectors. For timing use `--prefill-batch 1 --repeat 6 --pair-batches`
+(1, 16, 16, 1, 1, 16). Start a fresh process with `--prefill-batch 16`
+for the reverse order. Use one prompt, two predictions and a bounded
+cache. Omit `--check`, `--profile`, `--alt-ids` and `--resident` for pairs.
+
+Each run resets sequence state and retains the expert cache. Changing
+from token order to layer order can change which experts enter a full
+cache first. Compare first runs separately. Require matching greedy IDs,
+logit and route hashes. Check misses, reads and transfer bytes before
+attributing a timing difference to WMMA.
+
+On gfx1151 both models matched the CPU graphs at 16 prompt tokens.
+Batch sizes 1 and 16 matched byte for byte at both checkpoints for
+16, 17, 32 and 64 tokens. At 64 tokens Flash-Next touched 4,549 distinct
+logical expert pairs. Even with the protected BF16 pairs held separately,
+the packed pairs exceeded the 4,096-slot cache. The separate piagent
+experiment in `scripts/bench/s1-rad-native/0617-roomy.patch` raises that
+limit to 4,608 for this one case. This fork keeps the 4,096-slot limit.
+
+The kernels adapt the [0612 tests](#optional-gfx1151-tests) and Radiance
+`libhalo/halo_gemm_iqr.hip` and `libhalo/halo_gemm_fp8a8.hip` at the
+[revision and licenses above](#rad1-hip-block-probes). The companion
+piagent runner uses `qwen-prefill-` and `m5-prefill-` with `smoke`, `check`,
+`tail` (17 tokens), `audit16`, `audit32`, `audit64` and paired timings
+such as `32-ab` and `32-ba`. See the piagent verification record
+`docs/verification/2026-12-30-rad1-native-gpu-prefill.md`.
 
 ## v83 and v84
 

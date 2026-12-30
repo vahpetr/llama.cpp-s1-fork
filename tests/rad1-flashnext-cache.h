@@ -13,6 +13,12 @@ namespace q38 {
 // after two passes on A. The cache survives across independent sequences.
 inline bool alternate_run(int run) { return run%3 == 0; }
 
+// [TAG_RAD1_GPU_BATCH] DIAG 0617. ABBAAB or its inverse. Each arm gets
+// one initial pass followed by two warm passes in opposite orders.
+inline int paired_batch(int initial, int run) {
+    return (run-1)%4 == 1 || (run-1)%4 == 2 ? 17-initial : initial;
+}
+
 struct route_summary {
     uint64_t hash = 14695981039346656037ull;
     size_t unique = 0, cumulative = 0;

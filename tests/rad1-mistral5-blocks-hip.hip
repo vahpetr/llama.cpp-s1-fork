@@ -33,6 +33,7 @@ using radgpu::runtime;
 using std::string;
 using clock_type = std::chrono::steady_clock;
 constexpr size_t mib = 1u<<20, gib = 1024*mib;
+constexpr size_t tile_rows = 16;
 
 void require(bool ok, const string & why) {
     if (!ok) {
@@ -68,11 +69,19 @@ void exact(const T * a, const T * b, size_t n, const string & what) {
 
 struct options {
     bool verify = false, resident = false, plan = false, profile = false;
+    bool pair_batches = false, audit = false;
+    size_t prefill = 0;
     size_t repeats = 1, cache_mib = 768, count = 2, depth = full_depth;
     string path;
     std::vector<uint32_t> ids{1}, alt;
     size_t length() const { return ids.size()+count-1; }
-    bool tracked() const { return profile || !alt.empty(); }
+    bool tracked() const { return profile || !alt.empty() || prefill; }
+    size_t rows() const { return prefill == tile_rows || pair_batches ? tile_rows : 1; }
+    size_t batch(size_t run) const {
+        // [TAG_RAD1_GPU_BATCH] ABBAAB or its inverse, one loaded instance.
+        return pair_batches && (run == 2 || run == 3 || run == 6) ?
+            (prefill == 1 ? tile_rows : 1) : (prefill ? prefill : 1);
+    }
 };
 
 uint32_t number(const string & s, uint32_t lo, uint32_t hi) {
@@ -109,6 +118,13 @@ options parse(int argc, char ** argv) {
             o.plan = true;
         } else if (arg == "--profile") {
             o.profile = true;
+        } else if (arg == "--prefill-batch" && i < argc) {
+            o.prefill = number(argv[i++],1,tile_rows);
+            require(o.prefill == 1 || o.prefill == tile_rows,"--prefill-batch requires 1 or 16");
+        } else if (arg == "--pair-batches") {
+            o.pair_batches = true;
+        } else if (arg == "--audit-states") {
+            o.audit = true;
         } else if (arg == "--alt-ids" && i < argc) {
             o.alt = parse_ids(argv[i++]);
         } else if (arg == "--resident") {
@@ -124,7 +140,8 @@ options parse(int argc, char ** argv) {
     }
     require(i < argc && i+4 >= argc && !(o.resident && cache_set),
             "usage: [--plan] [--check] [--resident|--cache-mib N] [--repeat N] "
-            "[--profile|--alt-ids IDS] MODEL [IDS [COUNT [DEPTH]]]");
+            "[--profile|--alt-ids IDS] [--prefill-batch 1|16 [--pair-batches [--audit-states]]] "
+            "MODEL [IDS [COUNT [DEPTH]]]");
     o.path = argv[i++];
     if (i < argc) {
         o.ids = parse_ids(argv[i++]);
@@ -140,12 +157,17 @@ options parse(int argc, char ** argv) {
             "partial stack requires COUNT=1 without --resident");
     // [TAG_RAD1_GPU_TUNE] The bounded path already reads route IDs. Never
     // add per-layer synchronizations to the resident path just for counters.
-    require(!o.tracked() || (!o.resident && o.depth == full_depth),
+    require(!o.tracked() || (!o.resident && (o.depth == full_depth || (o.prefill && !o.profile && o.alt.empty()))),
             "route tracking requires a bounded full stack");
     require(!o.profile || (o.repeats == 5 && o.count >= 2 && !o.verify && o.alt.empty()),
             "--profile requires --repeat 5, COUNT >= 2, no --check or --alt-ids");
     require(o.alt.empty() || (o.alt.size() == o.ids.size() && o.alt != o.ids && o.repeats >= 3),
             "--alt-ids requires a different same-length prompt and --repeat >= 3");
+    require(!o.pair_batches || (o.prefill && o.depth == full_depth && !o.profile && o.alt.empty() &&
+            (o.repeats == 6 || o.repeats == 2)),
+            "--pair-batches needs --prefill-batch, full depth, --repeat 2 or 6 and a single prompt");
+    require(!o.audit || (o.pair_batches && o.repeats == 2 && o.count == 2 && !o.verify),
+            "--audit-states requires --pair-batches --repeat 2, COUNT=2 and no --check");
     return o;
 }
 
@@ -174,7 +196,7 @@ struct layer {
     int moe = -1;
 };
 
-// One token, shared across every layer. The largest affine input is the
+// One workspace per active row, reused across layers. The largest affine input is the
 // 12288-wide dense FFN. Routed rows always use 10 x [768,4096,768].
 struct work {
     float streams[wide], x[width], shortcut[width], tmp[18432], mix[4096], proj[width];
@@ -293,7 +315,7 @@ struct layout {
             fixed += vocabulary_size*(width+width/128*4+4);
         }
         fixed += (opt.resident ? vocabulary_size : 1)*width*2;
-        fixed += sizeof(work)+2*65536*sizeof(float);
+        fixed += opt.rows()*sizeof(work)+2*65536*sizeof(float);
         slots = expert_layers*experts;
         if (!opt.resident && slots) {
             slots = std::min(slots,opt.cache_mib*mib/pair_bytes);
@@ -331,6 +353,70 @@ void launch_affine(const matrix & m, work * w, float * out, hipStream_t stream) 
     } else {
         affine<<<m.n/16,128,0,stream>>>(w->codes,w->scales,m.codes,m.scales,out,m.k/128);
     }
+}
+
+// [TAG_RAD1_GPU_BATCH] 0617. Adapt the 0612 M16 kernel and Radiance
+// 9de96b5f libhalo/halo_gemm_fp8a8.hip (Apache-2.0) to v2's two layouts.
+// One wave owns 16x16 products. Stage raw rows in LDS, read packed rows
+// directly. Dot products are exact integers. Fold groups in CPU order.
+// Duplicate row zero inside the WMMA fragment only. Never write a pad row.
+using i8 = int __attribute__((ext_vector_type(8)));
+template<bool packed>
+__global__ void wmma16(work * rows, int active, const i4 * weights, const uint16_t * scales,
+                       int groups, bool output) {
+    __shared__ i4 raw[2][16][9];
+    const int wave = threadIdx.x/32, lane = threadIdx.x%32;
+    const int tile = blockIdx.x*2+wave, c = lane%16, parity = lane/16;
+    const int col = tile*16+c;
+    const auto * a = reinterpret_cast<const i4 *>(rows[c < active ? c : 0].codes);
+    float acc[8] = {};
+    for (int b = 0; b < groups; ++b) {
+        if constexpr (!packed) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int r = lane/8+4*j;
+                raw[wave][r][lane%8] = weights[((tile*16+r)*groups+b)*8+lane%8];
+            }
+            __syncthreads();
+        }
+        i8 dot = {};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const i4 w = packed ? weights[((tile*groups+b)*8+j)*16+c] : raw[wave][c][j];
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true,a[b*8+j],true,w,dot,false);
+        }
+        if constexpr (!packed) {
+            __syncthreads();
+        }
+        const float sw = read(scales,packed ? (tile*groups+b)*16+c : col*groups+b);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = 2*i+parity;
+            if (r < active) {
+                acc[i] += (float(dot[i])*rows[r].scales[b])*sw;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int r = 2*i+parity;
+        if (r < active) {
+            (output ? rows[r].proj : rows[r].tmp)[col] = bf(acc[i]);
+        }
+    }
+}
+
+void launch_tile(const matrix & m, work * rows, size_t active, bool output, hipStream_t stream) {
+    require(active && active <= tile_rows && m.n > 0 && m.n%32 == 0 &&
+            m.n <= (output ? width : 18432) && m.k > 0 && m.k%128 == 0 && m.k <= 12288,
+            "invalid WMMA panel");
+    const auto * codes = reinterpret_cast<const i4 *>(m.codes);
+    if (m.k == 4096 || m.k == 12288) {
+        wmma16<true><<<m.n/32,64,0,stream>>>(rows,int(active),codes,m.scales,m.k/128,output);
+    } else {
+        wmma16<false><<<m.n/32,64,0,stream>>>(rows,int(active),codes,m.scales,m.k/128,output);
+    }
+    check(hipGetLastError());
 }
 
 // Caller provides zeroed work, at least 399360 writable scratch bytes.
@@ -386,6 +472,57 @@ void tune_selftest(runtime & rt, work * w, uint8_t * d) {
     require(!fault,"packed affine or route fault");
 }
 
+// [TAG_RAD1_GPU_BATCH] Direct WMMA vs the original row-major affine at
+// each deployed K. The one-block smoke borrows the same table storage as
+// tune_selftest. Poisoned output slots must survive each partial panel.
+void panel_selftest(runtime & rt, work * rows, uint8_t * d) {
+    constexpr int n = 32;
+    std::array<float,n> poison;
+    poison.fill(-1234567.0f);
+    for (const int k : {1536,3072,4096,12288}) {
+        const int groups = k/128;
+        std::vector<int8_t> codes(n*k);
+        std::vector<uint16_t> sw(n*groups);
+        for (size_t i = 0; i < codes.size(); ++i) {
+            codes[i] = int8_t(int((i*97+i/113)%255)-127);
+        }
+        for (int i = 0; i < n*groups; ++i) {
+            sw[i] = uint16_t(0x3900+i%1531);
+        }
+        auto * weights = reinterpret_cast<uint16_t *>(d+n*k);
+        rt.upload(d,codes.data(),codes.size());
+        rt.upload(weights,sw.data(),sw.size()*2);
+        std::array<std::array<float,n>,tile_rows> expected;
+        for (size_t r = 0; r < tile_rows; ++r) {
+            std::vector<float> sx(groups);
+            for (int i = 0; i < groups; ++i) {
+                sx[i] = 0.0007f*(i+1+r);
+            }
+            rt.upload(rows[r].codes,codes.data()+r*k,k);
+            rt.upload(rows[r].scales,sx.data(),groups*4);
+            affine<<<n/16,128,0,rt.stream>>>(rows[r].codes,rows[r].scales,d,weights,rows[r].mix,groups);
+            check(hipGetLastError());
+            rt.download(expected[r].data(),rows[r].mix,n*4);
+        }
+        pack(d,weights,n,k,rt.stream);
+        for (const size_t length : {1,2,5,6,7,15,16,17,32,64}) {
+            for (size_t first = 0; first < length; first += tile_rows) {
+                const size_t active = std::min(tile_rows,length-first);
+                for (size_t r = 0; r < tile_rows; ++r) {
+                    rt.upload(rows[r].proj,poison.data(),n*4);
+                }
+                launch_tile({d,weights,n,k},rows,active,true,rt.stream);
+                for (size_t r = 0; r < tile_rows; ++r) {
+                    std::array<float,n> dst;
+                    rt.download(dst.data(),rows[r].proj,n*4);
+                    exact((r < active ? expected[r] : poison).data(),dst.data(),n,"WMMA panel");
+                }
+            }
+        }
+    }
+    std::puts("synthetic=exact wmma_rows=1,2,5,6,7,15,16,17,32,64");
+}
+
 struct machine {
     layout & plan;
     runtime & rt;
@@ -406,6 +543,9 @@ struct machine {
     size_t kept = 0, hits = 0, misses = 0, read_bytes = 0, position = 0;
     const rad1_m5::result * reference = nullptr;
     rad1_graph trunk_graph, head_graph;
+    std::unique_ptr<rad1_graph> panel_graph;
+    size_t active = 1, row = 0;
+    std::array<uint32_t,tile_rows*full_depth*top> route_keys{};
 
     template<class T>
     T * array(size_t n) {
@@ -413,27 +553,18 @@ struct machine {
     }
 
     machine(layout & p, runtime & device) : plan(p),rt(device),stream(device.stream),
-        w(array<work>(1)), embedding(array<uint16_t>((p.opt.resident ? vocabulary_size : 1)*width)),
+        w(array<work>(p.opt.rows())), embedding(array<uint16_t>((p.opt.resident ? vocabulary_size : 1)*width)),
         table(array<float>(2*65536)), pair(pair_bytes), cached(p.expert_layers*experts,-1),
         trunk_graph(1,wide,1,[this](const float * x, float * dst, size_t) {
-            const size_t token = size_t(*x);
-            require(token < vocabulary_size,"invalid token");
-            if (!plan.opt.resident) {
-                const auto row = slice("token_embd.weight",0,token*width*2,width*2);
-                rt.upload(embedding,row.data(),row.size());
-            }
-            const auto * src = embedding+(plan.opt.resident ? token*width : 0);
-            timing.start();
-            embed<<<wide/256,256,0,stream>>>(src,w->streams);
-            timing.mark("embed");
-            check(hipGetLastError());
+            load_token(size_t(*x));
             // One GGML node from token ID to the final wide residual.
             // Only the comparator downloads each intermediate layer.
             for (size_t i = 0; i < plan.layers.size(); ++i) {
                 block(plan.layers[i]);
                 if (reference) {
                     rt.download(dst,w->streams,wide*4);
-                    validate(plan.layers[i],reference->trace[i],dst);
+                    validate_state(plan.layers[i],reference->trace[i]);
+                    validate_output(plan.layers[i],reference->trace[i],dst);
                 }
             }
             if (!reference) {
@@ -449,12 +580,19 @@ struct machine {
             timing.mark("head");
             rt.download(dst,logits,vocabulary_size*4);
         }) {
+        if (p.opt.rows() == tile_rows) {
+            panel_graph = std::make_unique<rad1_graph>(1,wide,tile_rows,
+                [this](const float * x, float * dst, size_t) { panel(x,dst); });
+        }
         if (p.opt.verify && p.opt.depth == 1) {
             // The one-block smoke otherwise never reaches the router.
             // Reuse the activation table allocation before its first upload.
             check(hipMemsetAsync(w,0,sizeof(work),stream));
             tune_selftest(rt,w,reinterpret_cast<uint8_t *>(table));
             std::puts("synthetic=exact packed_k=4096,12288 route_ties=10");
+            if (panel_graph) {
+                panel_selftest(rt,w,reinterpret_cast<uint8_t *>(table));
+            }
         }
         const auto clamp = rad1_m5::gpu_activation_table();
         rt.upload(table,clamp.data(),clamp.size()*4);
@@ -551,7 +689,7 @@ struct machine {
 
     void reset() {
         position = 0;
-        check(hipMemsetAsync(w,0,sizeof(work),stream));
+        check(hipMemsetAsync(w,0,plan.opt.rows()*sizeof(work),stream));
         for (const auto & l : plan.layers) {
             if (l.gdp) {
                 check(hipMemsetAsync(l.rec,0,sizeof(recurrent),stream));
@@ -561,6 +699,19 @@ struct machine {
             }
         }
         check(hipStreamSynchronize(stream));
+    }
+
+    void load_token(size_t token) {
+        require(token < vocabulary_size,"invalid token");
+        if (!plan.opt.resident) {
+            const auto data = slice("token_embd.weight",0,token*width*2,width*2);
+            rt.upload(embedding,data.data(),data.size());
+        }
+        const auto * src = embedding+(plan.opt.resident ? token*width : 0);
+        timing.start();
+        embed<<<wide/256,256,0,stream>>>(src,w->streams);
+        timing.mark("embed");
+        check(hipGetLastError());
     }
 
     const int32_t * resolve(const layer & l) {
@@ -578,7 +729,9 @@ struct machine {
             const int key = l.moe*experts+ids[i];
             if (plan.opt.tracked()) {
                 seen.set(key);
-                route_hash = (route_hash^uint64_t(key))*1099511628211ull;
+                // Admission is layer-major inside a panel. Audit the same
+                // logical token/layer/rank order in both arms, before remap.
+                route_keys[(row*plan.expert_layers+l.moe)*top+i] = uint32_t(key);
             }
             auto & slot = cached[key];
             if (slot >= 0) {
@@ -603,9 +756,13 @@ struct machine {
         residual<<<wide/256,256,0,stream>>>(w->streams,w->proj,arm,s.logits.bf16(),s.keep.bf16(),&w->fault);
     }
 
-    void project(const matrix & m, const float * x, float * out) {
+    void quantize(const matrix & m, const float * x) {
         const int groups = m.k/128;
         rotate<<<groups,32,0,stream>>>(x,w->codes,w->scales,&w->fault);
+    }
+
+    void project(const matrix & m, const float * x, float * out) {
+        quantize(m,x);
         launch_affine(m,w,out,stream);
     }
 
@@ -685,6 +842,82 @@ struct machine {
         check(hipGetLastError());
     }
 
+    // [TAG_RAD1_GPU_BATCH] Mixers, KV writes and expert resolution still
+    // advance one real token at a time in each layer. Only independent
+    // projections see a 16-row fragment. No padded token touches state.
+    void panel(const float * ids, float * dst) {
+        work * const base = w;
+        const size_t first = position;
+        auto each = [&](auto fn) {
+            for (row = 0; row < active; ++row) {
+                w = base+row;
+                position = first+row;
+                fn();
+            }
+            row = 0;
+            w = base;
+            position = first;
+        };
+        each([&] { load_token(size_t(ids[row])); });
+        for (size_t i = 0; i < plan.layers.size(); ++i) {
+            const auto & l = plan.layers[i];
+            const bool ffn = l.dense || l.routed;
+            each([&] {
+                read_stream(l.attn,w->x);
+                if (l.routed) {
+                    read_stream(l.shortcut,w->shortcut);
+                }
+                quantize(l.input,w->x);
+            });
+            launch_tile(l.input,w,active,false,stream);
+            each([&] {
+                if (l.gdp) {
+                    recurrent_step(l);
+                } else {
+                    attention(l);
+                }
+                // Check recurrent state before the next row mutates it.
+                if (reference) {
+                    validate_state(l,reference[row].trace[i]);
+                }
+                quantize(l.output,w->mix);
+            });
+            launch_tile(l.output,w,active,true,stream);
+            each([&] {
+                write_stream(l.attn_out);
+                if (ffn) {
+                    read_stream(l.ffn,w->x);
+                    quantize(l.up,w->x);
+                }
+            });
+            if (ffn) {
+                launch_tile(l.up,w,active,false,stream);
+                each([&] {
+                    activation<<<l.up.n/256,256,0,stream>>>(w->tmp,table,l.up.n);
+                    quantize(l.down,w->tmp);
+                });
+                launch_tile(l.down,w,active,true,stream);
+            }
+            each([&] {
+                if (l.routed) {
+                    routed(l);
+                }
+                if (ffn) {
+                    write_stream(l.ffn_out,l.routed ? w->arm : nullptr);
+                }
+                check(hipGetLastError());
+                if (reference || i+1 == plan.layers.size()) {
+                    rt.download(dst+row*wide,w->streams,wide*4);
+                }
+                if (reference) {
+                    validate_output(l,reference[row].trace[i],dst+row*wide);
+                }
+            });
+        }
+        require(std::all_of(dst,dst+active*wide,[](float v) { return std::isfinite(v); }),
+                "non-finite HIP panel residual");
+    }
+
     template<class T>
     void compare(const T * src, const std::vector<T> & expected, const string & what) {
         std::vector<T> row(expected.size());
@@ -692,7 +925,7 @@ struct machine {
         exact(expected.data(),row.data(),row.size(),what);
     }
 
-    void validate(const layer & l, const rad1_m5::layer_trace & t, const float * out) {
+    void validate_state(const layer & l, const rad1_m5::layer_trace & t) {
         const auto key = "position "+std::to_string(position)+" "+l.prefix;
         if (l.gdp) {
             compare(l.rec->history,t.conv,key+"history");
@@ -702,6 +935,10 @@ struct machine {
             compare(reinterpret_cast<const uint8_t *>(l.index),t.index,key+"SDSA index");
             compare(w->scores,t.scores,key+"SDSA scores");
         }
+    }
+
+    void validate_output(const layer & l, const rad1_m5::layer_trace & t, const float * out) {
+        const auto key = "position "+std::to_string(position)+" "+l.prefix;
         if (l.routed) {
             compare(w->picked.id,t.routes,key+"route IDs");
             compare(w->picked.weight,t.probabilities,key+"route weights");
@@ -709,11 +946,37 @@ struct machine {
         exact(t.streams.data(),out,wide,key+"streams");
     }
 
-    std::vector<uint64_t> run(size_t run_id, bool alternate, bool verify) {
+    // Outside timed comparisons, capture all live causal state after
+    // prefill and again after consuming the first greedy prediction.
+    void snapshot(std::vector<uint8_t> & out) {
+        auto copy = [&](const void * src, size_t n) {
+            const size_t off = out.size();
+            out.resize(off+n);
+            rt.download(out.data()+off,src,n);
+        };
+        for (const auto & l : plan.layers) {
+            if (l.gdp) {
+                copy(l.rec,sizeof(recurrent));
+            } else {
+                copy(l.kv,position*sizeof(kv_row));
+                copy(l.index,position*sizeof(index_row));
+            }
+        }
+    }
+
+    std::vector<uint64_t> run(size_t run_id, bool alternate, bool verify, std::vector<uint8_t> & audit) {
         const options & opt = plan.opt;
         const auto & ids = alternate ? opt.alt : opt.ids;
+        const size_t batch = opt.batch(run_id);
         const char label = alternate ? 'B' : 'A';
         const bool profiled = opt.profile && run_id == 5;
+        if (opt.audit) {
+            audit.reserve(2*(plan.states+vocabulary_size*4)+opt.length()*(wide+plan.expert_layers*top)*4);
+        }
+        auto save = [&](const void * src, size_t n) {
+            const auto * bytes = static_cast<const uint8_t *>(src);
+            audit.insert(audit.end(),bytes,bytes+n);
+        };
         seen.reset();
         route_hash = 14695981039346656037ull;
         const auto start = clock_type::now();
@@ -730,35 +993,48 @@ struct machine {
         std::vector<uint64_t> hashes;
         while (position < opt.length()) {
             const bool prompt = position < ids.size();
-            const bool emit = opt.depth == full_depth && position+1 >= ids.size();
-            const uint32_t token = prompt ? ids[position] : next;
-            rad1_m5::result control;
-            if (cpu) {
-                control = cpu->step(token,emit);
-                require(control.trace.size() == opt.depth,"incomplete CPU trace");
+            const bool tile = prompt && batch == tile_rows;
+            active = tile ? std::min(tile_rows,ids.size()-position) : 1;
+            const bool emit = opt.depth == full_depth && position+active >= ids.size();
+            std::array<float,tile_rows> panel_ids{};
+            std::vector<rad1_m5::result> control;
+            for (size_t r = 0; r < active; ++r) {
+                const uint32_t token = prompt ? ids[position+r] : next;
+                panel_ids[r] = float(token);
+                if (cpu) {
+                    control.emplace_back(cpu->step(token,emit && r+1 == active));
+                    require(control.back().trace.size() == opt.depth,"incomplete CPU trace");
+                }
             }
             if (profiled && position+1 == opt.length()) {
                 timing.prepare(1024,stream);
             }
             const auto begin = clock_type::now();
-            const float id = float(token);
-            reference = cpu ? &control : nullptr;
-            const float * x = trunk_graph.run(&id);
+            reference = cpu ? control.data() : nullptr;
+            const float * x = (tile ? *panel_graph : trunk_graph).run(panel_ids.data());
             reference = nullptr;
             for (const auto & l : plan.layers) {
-                gdp_count += l.gdp;
-                sdsa_count += !l.gdp;
-                route_count += l.routed ? top : 0;
+                gdp_count += l.gdp ? active : 0;
+                sdsa_count += l.gdp ? 0 : active;
+                route_count += l.routed ? active*top : 0;
             }
-            unsigned fault;
-            rt.download(&fault,&w->fault,sizeof(fault));
-            require(!fault,"invalid HIP activation or MXFP4 scale");
+            const size_t routes = plan.expert_layers*top;
+            if (opt.tracked()) {
+                for (size_t j = 0; j < active*routes; ++j) {
+                    route_hash = (route_hash^route_keys[j])*1099511628211ull;
+                }
+            }
+            for (size_t r = 0; r < active; ++r) {
+                unsigned fault;
+                rt.download(&fault,&w[r].fault,sizeof(fault));
+                require(!fault,"invalid HIP activation or MXFP4 scale");
+            }
             if (prompt) {
                 pp += seconds(begin);
             }
             const float * scores = nullptr;
             if (emit) {
-                scores = head_graph.run(x);
+                scores = head_graph.run(x+(active-1)*wide);
                 require(std::all_of(scores,scores+vocabulary_size,[](float v) { return std::isfinite(v); }),
                         "non-finite HIP output");
                 next = uint32_t(std::max_element(scores,scores+vocabulary_size)-scores);
@@ -768,15 +1044,27 @@ struct machine {
                     tg += seconds(begin);
                 }
                 if (cpu) {
-                    require(control.logits.size() == vocabulary_size,"incomplete CPU logits");
-                    exact(control.logits.data(),scores,vocabulary_size,"output logits");
+                    const auto & expected = control.back().logits;
+                    require(expected.size() == vocabulary_size,"incomplete CPU logits");
+                    exact(expected.data(),scores,vocabulary_size,"output logits");
                 }
             } else if (opt.depth == full_depth) {
                 ttft += seconds(begin);
             }
-            hashes.push_back(digest(x,wide));
-            ++position;
+            for (size_t r = 0; r < active; ++r) {
+                hashes.push_back(digest(x+r*wide,wide));
+                if (opt.audit) {
+                    save(x+r*wide,wide*4);
+                    save(route_keys.data()+r*routes,routes*4);
+                }
+            }
+            position += active;
             if (emit) {
+                if (opt.audit) {
+                    save(scores,vocabulary_size*4);
+                    snapshot(audit);
+                }
+                hashes.push_back(next);
                 hashes.push_back(digest(scores,vocabulary_size));
                 std::printf("run=%zu index=%zu next=%u logits=%016llx\n",run_id,emitted,next,
                             (unsigned long long)hashes.back());
@@ -788,6 +1076,7 @@ struct machine {
             }
         }
         const size_t generated = emitted ? emitted-1 : 0;
+        require(!opt.audit || emitted == 2,"EOS before state audit");
         require(hits-hit+misses-miss == route_count,"expert accounting mismatch");
         if (profiled) {
             require(emitted == opt.count,"EOS before profiling step");
@@ -803,6 +1092,9 @@ struct machine {
             std::printf(" case=%c unique_pairs=%zu union_pairs=%zu route_hash=%016llx",
                         label,seen.count(),all_seen.count(),(unsigned long long)route_hash);
             hashes.push_back(route_hash);
+        }
+        if (opt.prefill) {
+            std::printf(" prefill_batch=%zu",batch);
         }
         std::putchar('\n');
         if (cpu) {
@@ -908,18 +1200,23 @@ void execute(const options & o) {
                 seconds(start),rt.allocated,rt.h2d,rt.d2h,model.read_bytes,int(o.verify));
     std::fflush(stdout);
     std::array<std::vector<uint64_t>,2> first;
+    std::array<std::vector<uint8_t>,2> audit;
     for (size_t r = 1; r <= o.repeats; ++r) {
         // [TAG_RAD1_GPU_TUNE] AAB repeated, one machine. Clear sequence
         // state per response but preserve the exact same expert cache.
         const bool alternate = !o.alt.empty() && r%3 == 0;
         auto & expected = first[alternate];
-        const bool verify = o.verify && (o.alt.empty() || expected.empty());
-        auto actual = model.run(r,alternate,verify);
+        const bool verify = o.verify && (o.pair_batches ? r <= 2 : o.alt.empty() || expected.empty());
+        auto actual = model.run(r,alternate,verify,audit[o.audit && r == 2]);
         if (expected.empty()) {
             expected = std::move(actual);
         } else {
-            require(expected == actual,"repeat changed activation, logit or route hashes");
+            require(expected == actual,"repeat changed greedy IDs, activation, logit or route hashes");
         }
+    }
+    if (o.audit) {
+        require(!audit[0].empty() && audit[0] == audit[1],"prefill state audit mismatch");
+        std::printf("audit=exact checkpoints=2 bytes=%zu\n",audit[0].size());
     }
 }
 

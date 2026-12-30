@@ -84,7 +84,7 @@ struct workspace {
     float key[width], value[n], kn[width], qn[width], gv[width], gvn[width];
     float scores[nh*q38::max_context], logits[choices], weights[top], share_gate;
     float gu[top*ffn], mid[top*inner], dn[top*n], shared[n];
-    int8_t a[top*inner];
+    alignas(16) int8_t a[top*inner];
     float s[top*inner/128];
     pair_ref selected[top];
     unsigned fault;
@@ -101,7 +101,7 @@ __device__ __forceinline__ float silu(float x) { return x*sigmoid(x); }
 
 // FWHT128 followed by max-absolute I8 quantization, as in ref_had_quant_act_i8g.
 // One logical 128-wide group per CTA. The float order is the CPU's.
-__global__ void quantize(const float * x, int8_t * codes, float * scales, unsigned * fault) {
+__device__ __forceinline__ void quantize_group(const float * x, int8_t * codes, float * scales, unsigned * fault) {
     __shared__ float cross[128];
     const unsigned i = threadIdx.x, idx = blockIdx.x*128+i;
     float v = x[idx];
@@ -139,6 +139,10 @@ __global__ void quantize(const float * x, int8_t * codes, float * scales, unsign
     codes[idx] = int8_t(__float2int_rn(fmaxf(-127.f,fminf(127.f,v*(1.f/sc)))));
 }
 
+__global__ void quantize(const float * x, int8_t * codes, float * scales, unsigned * fault) {
+    quantize_group(x,codes,scales,fault);
+}
+
 __device__ __forceinline__ int wave_sum(int v) {
     for (int d = 16; d; d >>= 1) {
         v += __shfl_xor(v, d, 32);
@@ -165,6 +169,94 @@ __global__ void projected(matrix w, const int8_t * codes, const float * scales, 
     }
     if (lane == 0) {
         y[row] = bf(trellis ? sum*f[row] : sum);
+    }
+}
+
+// [TAG_RAD1_GPU_BATCH] DIAG 0617. Radiance 9de96b5f, Apache-2.0,
+// libhalo/halo_gemm_iqr.hip iqr_tile_kernel (padded LDS and tail masking)
+// and the 0612 M5 prefill lane layout. The U5 rows already contain signed
+// MAD codes. No second weight layout, K rotation, split-K or biased fold.
+constexpr int tile_rows = 16;
+static_assert(sizeof(workspace)%16 == 0 && offsetof(workspace,a)%16 == 0);
+static_assert(heads*hd <= top*inner && nh*dk == heads*hd);
+using i4 = int __attribute__((ext_vector_type(4)));
+using i8 = int __attribute__((ext_vector_type(8)));
+enum class output { trunk, key, value, attention };
+
+__global__ void quantize_tile(workspace * tile, bool context) {
+    auto & row = tile[blockIdx.y];
+    quantize_group(context ? row.context : row.x,row.a,row.s,&row.fault);
+}
+
+__device__ __forceinline__ void fence_lds() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+}
+
+// Each wave computes 16 outputs for 16 tokens. Eight exact signed
+// 16-element dots cover one group. Scale and round in projected() order.
+// Inactive columns duplicate the last valid input and never store a row.
+template<output dst>
+__global__ __launch_bounds__(128) void projected_tile(matrix m, workspace * tile, int count) {
+    constexpr int cols = dst == output::attention ? heads*hd : n;
+    constexpr int groups = cols/128;
+    __shared__ i4 panel[4][16][9];
+    const int wave = threadIdx.x/32, lane = threadIdx.x%32, c = lane%16;
+    const int base = blockIdx.x*64+wave*16, row = base+c;
+    const auto & token = tile[c < count ? c : count-1];
+    const auto * a = reinterpret_cast<const i4 *>(token.a);
+    const auto * p = static_cast<const i4 *>(m.codes);
+    const auto * f = static_cast<const float *>(m.scales);
+    const auto * b = static_cast<const uint16_t *>(m.scales);
+    float sum[8] = {};
+#pragma unroll 1
+    for (int j = 0; j < groups; ++j) {
+        const float sc = token.s[j];
+        const float factor = dst == output::trunk ? f[gridDim.x*64+j] : widen(b[row*groups+j]);
+#pragma unroll
+        for (int r = 0; r < 16; r += 4) {
+            const int w = r+lane/8;
+            panel[wave][w][lane%8] = p[((base+w)*groups+j)*8+lane%8];
+        }
+        fence_lds();
+        i8 dot = {};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            dot = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true,a[j*8+k],true,panel[wave][c][k],dot,false);
+        }
+        fence_lds();
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float scale = __shfl(sc,2*k+lane/16,32);
+            sum[k] += float(dot[k])*(scale*factor);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int t = 2*k+lane/16;
+        if (t < count) {
+            auto & out = tile[t];
+            float * y = dst == output::trunk ? out.inz : dst == output::key ? out.key :
+                        dst == output::value ? out.value : out.y;
+            y[row] = bf(dst == output::trunk ? sum[k]*f[row] : sum[k]);
+        }
+    }
+}
+
+__global__ void collect_faults(workspace * tile) {
+    for (int t = 1; t < tile_rows; ++t) {
+        tile->fault |= tile[t].fault;
+    }
+}
+
+template<bool load>
+__global__ void residuals(workspace * tile, float * rows) {
+    const int t = blockIdx.y, i = blockIdx.x*blockDim.x+threadIdx.x;
+    if constexpr (load) {
+        tile[t].h[i] = rows[t*width+i];
+    } else {
+        rows[t*width+i] = tile[t].h[i];
     }
 }
 
@@ -595,8 +687,12 @@ struct options {
     int depth = layers, predict = 1, repeats = 1, pairs = 128;
     std::vector<int> prompt{9419}, alternate;
     bool verify = false, resident = false, plan = false, profile = false;
+    int prefill_batch = 1;
+    bool paired = false, audit = false, selftest = false;
     size_t capacity() const { return prompt.size() + predict - 1; }
     bool layer_major() const { return !resident && pairs < depth*top && prompt.size() > 1; }
+    bool tiled() const { return paired || prefill_batch == tile_rows; }
+    bool needs_rows() const { return layer_major() || tiled(); }
 };
 
 string prefix(int l) { return "blk."+std::to_string(l)+"."; }
@@ -625,8 +721,14 @@ budget preflight(const options & o, const rad1_reader & reader) {
     size_t estimate = slots*sizeof(packed_pair)+(depth-qsa_count)*81*mib+qsa_count*70*mib;
     estimate += (depth == layers ? 634*mib : 0)+(depth > 1 ? 34*mib : 0);
     estimate += 8*mib+o.capacity()*(qsa_count*2*nkv*dk + depth*top + 64)*4;
-    if (o.layer_major()) {
+    if (o.needs_rows()) {
         estimate += o.prompt.size()*width*4;
+    }
+    if (o.tiled()) {
+        estimate += (tile_rows-1)*sizeof(workspace);
+    }
+    if (o.audit) {
+        estimate += depth*o.capacity()*width*4;
     }
     for (int i = 0; i < o.depth*choices; ++i) {
         if (reader.info(name(i,false)).scheme == "plain") {
@@ -878,14 +980,14 @@ struct model {
     }
 
     model(const options & o, const rad1_reader & r, budget plan)
-        : opt(o), reader(r), rt(plan.estimated), stream(rt.stream), w(array<workspace>(1)),
+        : opt(o), reader(r), rt(plan.estimated), stream(rt.stream), w(array<workspace>(o.tiled() ? tile_rows : 1)),
           block(o.depth), routes(array<int>(o.depth*o.capacity()*top)), cache(o.pairs,o.depth,choices,top,o.prompt.size()),
           refs(o.depth*choices) {
-        if (o.layer_major()) {
+        if (o.needs_rows()) {
             prompt_rows = array<float>(o.prompt.size()*width);
         }
-        if (opt.verify) {
-            snapshots = array<float>(o.depth*width);
+        if (o.verify || o.audit) {
+            snapshots = array<float>(o.depth*width*(o.audit ? o.capacity() : 1));
         }
         floats lut(256), angles(o.capacity()*64);
         for (int i = 0; i < 256; ++i) {
@@ -917,7 +1019,9 @@ struct model {
         hits = misses = packed_hits = 0;
         // Keep immutable tables, the pair cache and the kernel workspace.
         // Every used KV slot and every route is overwritten before reading.
-        check(hipMemsetAsync(&w->fault,0,sizeof(w->fault),stream));
+        for (int i = 0; i < (opt.tiled() ? tile_rows : 1); ++i) {
+            check(hipMemsetAsync(&w[i].fault,0,sizeof(w->fault),stream));
+        }
         for (auto & b : block) {
             if (b.conv) {
                 check(hipMemsetAsync(b.conv,0,3*width*4,stream));
@@ -929,7 +1033,11 @@ struct model {
         }
     }
 
-    void validate() {
+    void validate(bool tiled = false) {
+        if (tiled) {
+            collect_faults<<<1,1,0,stream>>>(w);
+            check(hipGetLastError());
+        }
         unsigned fault = 0;
         rt.download(&fault,&w->fault,sizeof(fault));
         require(!fault,"non-finite GPU activation, scale or router logit");
@@ -1041,10 +1149,138 @@ struct model {
         profile.mark("combine");
     }
 
+    // [TAG_RAD1_GPU_BATCH] Probe the actual first-layer U5 and I8 weights
+    // on signed deterministic inputs. Compare all output bits and verify
+    // that the unused token rows retain their sentinel.
+    template<bool context>
+    void tile_fixture(int first, int count) {
+        constexpr int cols = context ? heads*hd : n;
+        constexpr int rows = context ? n : width+heads*hd;
+        const auto m = context ? block[0].out : block[0].input;
+        floats input(cols), result(rows);
+        bytes baseline(tile_rows*rows*4,0xa5);
+        auto output_row = [&](int t) { return context ? w[t].y : w[t].inz; };
+        for (int t = 0; t < tile_rows; ++t) {
+            if (t < count) {
+                const int r = first+t;
+                for (int k = 0; k < cols; ++k) {
+                    input[k] = r ? float((r*313+k*109+r*k)%521-260)*0x1p-7f : 0.f;
+                }
+                float * x = context ? w[t].context : w[t].x;
+                rt.upload(x,input.data(),cols*4);
+                quantize<<<cols/128,128,0,stream>>>(x,w[t].a,w[t].s,&w[t].fault);
+                projected<!context><<<rows/4,128,0,stream>>>(m,w[t].a,w[t].s,output_row(t),cols);
+                check(hipGetLastError());
+                rt.download(baseline.data()+t*rows*4,output_row(t),rows*4);
+            }
+            check(hipMemsetAsync(output_row(t),0xa5,rows*4,stream));
+        }
+        quantize_tile<<<dim3(cols/128,count),128,0,stream>>>(w,context);
+        constexpr output dst = context ? output::attention : output::trunk;
+        projected_tile<dst><<<rows/64,128,0,stream>>>(m,w,count);
+        check(hipGetLastError());
+        for (int t = 0; t < tile_rows; ++t) {
+            rt.download(result.data(),output_row(t),rows*4);
+            if (std::memcmp(result.data(),baseline.data()+t*rows*4,rows*4) != 0) {
+                std::fprintf(stderr,"WMMA mismatch context=%d first=%d count=%d row=%d\n",
+                             int(context),first,count,t);
+                throw std::runtime_error("prefill fixture failed");
+            }
+        }
+    }
+
+    void selftest() {
+        reset();
+        for (int rows : {1,2,5,6,7,15,16,17,32,64}) {
+            for (int t = 0; t < rows; t += tile_rows) {
+                const int valid = std::min(tile_rows,rows-t);
+                tile_fixture<false>(t,valid);
+                tile_fixture<true>(t,valid);
+            }
+        }
+        validate(true);
+        std::puts("synthetic=exact wmma_rows=1,2,5,6,7,15,16,17,32,64");
+    }
+
+    // [TAG_RAD1_GPU_BATCH] Keep positions contiguous within a layer. No
+    // inactive row enters PLE, convolution, recurrent state, QSA or routing.
+    void attention_tile(int index, int pos, int count) {
+        auto * tile = w;
+        const auto & l = block[index];
+        for (int t = 0; t < count; ++t) {
+            w = tile+t;
+            if (index == 1) {
+                run_ple(pos+t);
+            }
+            hyper(l.attention);
+            if (!l.keys) {
+                ordered_rows<4,n><<<2*heads/4,128,0,stream>>>(matrix{l.ab,nullptr},w->x,w->ab);
+            }
+        }
+        w = tile;
+        quantize_tile<<<dim3(n/128,count),128,0,stream>>>(tile,false);
+        const int rows = l.keys ? 2*nh*dk : width+heads*hd;
+        projected_tile<output::trunk><<<rows/64,128,0,stream>>>(l.input,tile,count);
+        if (l.keys) {
+            projected_tile<output::key><<<nkv*dk/64,128,0,stream>>>(l.k,tile,count);
+            projected_tile<output::value><<<nkv*dk/64,128,0,stream>>>(l.v,tile,count);
+        }
+        check(hipGetLastError());
+        for (int t = 0; t < count; ++t) {
+            auto * r = tile+t;
+            if (l.keys) {
+                qk<<<nh+nkv,dk,0,stream>>>(r,l.qw,l.kw,rope,l.keys,l.values,pos+t);
+                qsa<<<nh,dk,0,stream>>>(r,l.keys,l.values,pos+t);
+            } else {
+                convolution<<<width/128,128,0,stream>>>(l.conv,r->inz,l.ker,1,nullptr,r->qkv);
+                recurrent<<<heads,hd,0,stream>>>(r,l.recurrent,l.alog,l.dt,l.norm);
+            }
+        }
+        quantize_tile<<<dim3(heads*hd/128,count),128,0,stream>>>(tile,true);
+        projected_tile<output::attention><<<n/64,128,0,stream>>>(l.out,tile,count);
+        check(hipGetLastError());
+    }
+
+    void snapshot(int layer_id, size_t pos) {
+        if (opt.audit || (opt.verify && pos+1 == tokens.size())) {
+            const size_t slot = opt.audit ? layer_id*opt.capacity()+pos : layer_id;
+            check(hipMemcpyAsync(snapshots+slot*width,w->h,width*4,hipMemcpyDeviceToDevice,stream));
+        }
+    }
+
+    void prefill(const float * src, float * dst, size_t count) {
+        rt.upload(prompt_rows,src,count*width*4);
+        auto * tile = w;
+        for (int i = 0; i < opt.depth; ++i) {
+            cache.begin_layer();
+            for (size_t pos = 0; pos < count; pos += tile_rows) {
+                const int valid = int(std::min<size_t>(tile_rows,count-pos));
+                const dim3 grid(width/256,valid);
+                if (!i || count > tile_rows) {
+                    residuals<true><<<grid,256,0,stream>>>(tile,prompt_rows+pos*width);
+                }
+                attention_tile(i,int(pos),valid);
+                for (int t = 0; t < valid; ++t) {
+                    w = tile+t;
+                    write_streams<<<width/128,128,0,stream>>>(w);
+                    run_moe(i,int(pos)+t);
+                    snapshot(i,pos+t);
+                }
+                w = tile;
+                if (i+1 == opt.depth || count > tile_rows) {
+                    residuals<false><<<grid,256,0,stream>>>(tile,prompt_rows+pos*width);
+                }
+                check(hipGetLastError());
+            }
+        }
+        rt.download(dst,prompt_rows,count*width*4);
+    }
+
     // One custom node dispatches the full causal stack. Intermediate block
     // residuals, routes in resident mode and all state updates stay on GPU.
-    floats forward(const std::vector<int> & ids) {
+    floats forward(const std::vector<int> & ids, int batch) {
         const size_t start = tokens.size();
+        const bool tiled = !start && batch == tile_rows;
         require(!ids.empty() && start+ids.size() <= opt.capacity(), "context overflow");
         floats input(ids.size()*width);
         for (size_t t = 0; t < ids.size(); ++t) {
@@ -1056,17 +1292,19 @@ struct model {
         }
         tokens.insert(tokens.end(),ids.begin(),ids.end());
         rad1_graph graph(width,width,ids.size(),[&](const float * src, float * dst, size_t count) {
+            if (tiled) {
+                prefill(src,dst,count);
+                return;
+            }
             auto run_block = [&](int i, size_t t) {
                 if (i == 1) {
                     run_ple(start+t);
                 }
                 run_attention(block[i],start+t);
                 run_moe(i,start+t);
-                if (snapshots && t+1 == count) {
-                    check(hipMemcpyAsync(snapshots+i*width,w->h,width*4,hipMemcpyDeviceToDevice,stream));
-                }
+                snapshot(i,start+t);
             };
-            if (prompt_rows && count > 1) {
+            if (opt.layer_major() && count > 1) {
                 // The same causal order as the CPU control. Consecutive
                 // prompt rows can reuse expert pairs from this layer.
                 rt.upload(prompt_rows,src,count*width*4);
@@ -1092,7 +1330,7 @@ struct model {
             }
         });
         const float * out = graph.run(input.data())+(ids.size()-1)*width;
-        validate();
+        validate(tiled);
         floats last(out,out+width);
         for (float v : last) {
             require(std::isfinite(v), "invalid Flash-Next residual");
@@ -1173,6 +1411,48 @@ struct model {
 };
 
 
+// [TAG_RAD1_GPU_BATCH] Storage for a two-pass audit only. Retain the first
+// arm on the host. Read exactly the initialized prefix of each KV cache and
+// the new residuals after every layer, both before and after the decode.
+struct state_audit {
+    std::vector<bytes> reference;
+    size_t cursor = 0, total = 0;
+
+    void checkpoint(model & m, bool save, size_t count, const floats & logits) {
+        auto compare = [&](const char * name, int l, const void * data, size_t size, bool host = false) {
+            bytes chunk(size);
+            if (host) {
+                std::memcpy(chunk.data(),data,size);
+            } else {
+                m.rt.download(chunk.data(),data,size);
+            }
+            if (save) {
+                total += size;
+                reference.push_back(std::move(chunk));
+            } else if (chunk != reference.at(cursor++)) {
+                std::fprintf(stderr,"GPU audit mismatch field=%s layer=%d pos=%zu\n",name,l,m.tokens.size()-1);
+                throw std::runtime_error("prefill audit failed");
+            }
+        };
+        const size_t used = m.tokens.size();
+        compare("ple",1,m.ple.conv,9*width*4);
+        for (int i = 0; i < m.opt.depth; ++i) {
+            const auto & b = m.block[i];
+            if (b.conv) {
+                compare("conv",i,b.conv,3*width*4);
+                compare("recurrent",i,b.recurrent,heads*hd*hd*4);
+            } else {
+                compare("keys",i,b.keys,used*nkv*dk*4);
+                compare("values",i,b.values,used*nkv*dk*4);
+            }
+            const size_t pos = i*m.opt.capacity();
+            compare("routes",i,m.routes+pos*top,used*top*sizeof(int));
+            compare("residual",i,m.snapshots+(pos+used-count)*width,count*width*4);
+        }
+        compare("logits",m.opt.depth,logits.data(),logits.size()*4,true);
+    }
+};
+
 struct metered_file : std::filebuf {
     size_t bytes = 0;
     std::streamsize xsgetn(char * dst, std::streamsize n) override {
@@ -1203,6 +1483,14 @@ options parse(int argc, char ** argv) {
             o.predict = number(argv[++i]);
         } else if (arg == "--repeat" && i+1 < argc) {
             o.repeats = number(argv[++i]);
+        } else if (arg == "--prefill-batch" && i+1 < argc) {
+            o.prefill_batch = number(argv[++i]);
+        } else if (arg == "--pair-batches") {
+            o.paired = true;
+        } else if (arg == "--audit-states") {
+            o.audit = true;
+        } else if (arg == "--selftest-prefill") {
+            o.selftest = true;
         } else if (arg == "--cache-pairs" && i+1 < argc) {
             specified = true;
             o.pairs = number(argv[++i]);
@@ -1228,6 +1516,7 @@ options parse(int argc, char ** argv) {
         } else {
             throw std::invalid_argument("usage: [--layers N] [--ids i,j,...] [--alt-ids i,j,...] "
                                         "[--generate N] [--repeat N] [--profile] "
+                                        "[--prefill-batch 1|16] [--pair-batches [--audit-states]] [--selftest-prefill] "
                                         "[--plan] [--check] [--cache-pairs N | --resident] MODEL");
         }
     }
@@ -1239,6 +1528,13 @@ options parse(int argc, char ** argv) {
     require(o.alternate.empty() || (o.repeats >= 3 && o.alternate.size() == o.prompt.size()),
             "mixed routes need equal prompt lengths and at least three runs");
     require(!o.profile || o.predict >= 2, "profiling needs a decode step");
+    require(o.prefill_batch == 1 || o.prefill_batch == tile_rows, "unsupported prefill batch");
+    require(!o.paired || (o.repeats == (o.audit ? 2 : 6) && !o.profile && !o.verify && o.alternate.empty()),
+            "batch pairs need six timing runs or two audits without profile, CPU check or alternate IDs");
+    require(!o.audit || (o.paired && o.depth == layers && o.predict == 2),
+            "state audit needs a full batch pair with two predictions");
+    require(!o.selftest || (o.prefill_batch == tile_rows && o.verify && o.depth == 1 && o.repeats == 1),
+            "prefill fixture needs --prefill-batch 16 --check --layers 1 --repeat 1");
     return o;
 }
 
@@ -1261,12 +1557,17 @@ void run(const options & o) {
                 "cache_pairs=%d resident=%d limit_bytes=%zu\n",setup,rt.allocated,rt.h2d,rt.d2h,file.bytes,
                 o.resident ? layers*choices : o.pairs,int(o.resident),plan.limit);
     std::fflush(stdout);
+    if (o.selftest) {
+        m.selftest();
+    }
+    state_audit audit;
     using prediction = std::pair<int,uint64_t>;
     std::array<std::vector<prediction>,2> baseline;
     std::array<std::vector<int>,2> baseline_routes;
     std::vector<uint8_t> seen(o.depth*choices);
     const bool full = o.depth == layers;
     for (int rep = 1; rep <= o.repeats; ++rep) {
+        const int batch = o.paired ? q38::paired_batch(o.prefill_batch,rep) : o.prefill_batch;
         const bool alt = !o.alternate.empty() && q38::alternate_run(rep);
         const char label = alt ? 'B' : 'A';
         const bool first = baseline[alt].empty();
@@ -1290,7 +1591,7 @@ void run(const options & o) {
             if (!step) {
                 m.reset();
             }
-            auto row = m.forward(chunk);
+            auto row = m.forward(chunk,batch);
             if (!step) {
                 pp = elapsed(t);
             }
@@ -1310,11 +1611,15 @@ void run(const options & o) {
             if (cpu) {
                 m.verify(*cpu,chunk,row);
             }
+            if (o.audit) {
+                audit.checkpoint(m,rep == 1,chunk.size(),row);
+            }
             if (id == q38::eos_id || id == 248046) {
                 break;
             }
             chunk.assign(1,id);
         }
+        require(!o.audit || generated.size() == 2, "audit ended before continuation");
         const size_t audit_start = rt.d2h;
         const auto routes = m.logical_routes();
         const q38::route_summary summary(routes,o.depth,choices,seen);
@@ -1327,10 +1632,11 @@ void run(const options & o) {
         const size_t steps = generated.size()-1;
         std::printf("run=%d layers=%d prompt=%zu ttft_s=%.6f pp_s=%.6f pp_tps=%.6f tg_steps=%zu "
                     "tg_s=%.6f tg_tps=%.6f read_bytes=%zu h2d_bytes=%zu d2h_bytes=%zu hits=%zu misses=%zu "
-                    "case=%c unique_pairs=%zu union_pairs=%zu route_hash=%016llx route_d2h_bytes=%zu\n",
+                    "case=%c unique_pairs=%zu union_pairs=%zu route_hash=%016llx route_d2h_bytes=%zu "
+                    "prefill_batch=%d\n",
                     rep,o.depth,o.prompt.size(),ttft,pp,o.prompt.size()/pp,steps,tg,tg ? steps/tg : 0,
                     read,h2d,d2h,m.hits,m.misses,label,summary.unique,summary.cumulative,
-                    (unsigned long long)summary.hash,rt.d2h-audit_start);
+                    (unsigned long long)summary.hash,rt.d2h-audit_start,batch);
         if (!o.resident) {
             // Versus streaming every packed reference. The reader also
             // validates the MAD table and the W4NL subscale and 16 levels.
@@ -1361,6 +1667,10 @@ void run(const options & o) {
             m.profile.report(rep,steps);
         }
         std::fflush(stdout);
+    }
+    if (o.audit) {
+        require(audit.cursor == audit.reference.size(), "incomplete prefill state comparison");
+        std::printf("audit=exact checkpoints=2 bytes=%zu\n",audit.total);
     }
     std::printf("status=ok runs=%d\n",o.repeats);
 }
