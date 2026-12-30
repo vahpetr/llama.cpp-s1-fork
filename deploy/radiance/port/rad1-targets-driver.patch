@@ -1,0 +1,239 @@
+--- a/driver.cpp
++++ b/driver.cpp
+@@ -3,6 +3,7 @@
+ // core/main.cpp (Apache-2.0). Use this same file against the pinned source.
+ // [TAG_RAD1_MODELS] DIAG 0620. Multi-model preflight and optional serial
+ // MTP sweep. The control builds against the same unmodified donor headers.
++// [TAG_RAD1_M5_INSIDE] DIAG 0621. Replay a reply plus a fixed tool result.
+ #include "engine_priv.h"
+ #include "rad_gdp_anchor.h"
+ #include "rad_gdn_anchor.h"
+@@ -57,6 +58,10 @@
+     static MoverStats mover(const Engine & engine) {
+         return engine.ranks_.at(0)->mover.stats();
+     }
++
++    static int64_t stage_bytes(const Engine & engine) {
++        return engine.ckpt_inside_ ? engine.ranks_.at(0)->kv.ckpt_stage_bytes() : 0;
++    }
+ };
+ } // namespace rad
+
+@@ -107,6 +112,8 @@
+     std::vector<std::string> sweep;
+     int generate = 64;
+     int shared = 0;
++    int audit_tail = 0;
++    Ids append;
+     bool plan = false;
+     bool bench = false;
+ };
+@@ -147,6 +154,9 @@
+             }
+         } else if (key == "--shared-prefix") {
+             o.shared = number(value);
++        } else if (key == "--audit-tail") {
++            o.audit_tail = number(value);
++            require(o.audit_tail > 0, "expected a positive checkpoint position");
+         } else if (key == "--generate") {
+             o.generate = number(value);
+         } else {
+@@ -165,6 +175,13 @@
+         require(o.shared > 0 && size_t(o.shared) < o.input.size() && o.generate >= 32,
+                 "--bench needs raw IDs, a proper shared prefix and at least 32 generated tokens");
+     }
++    if (o.audit_tail) {
++        require(o.bench && o.sweep.empty() && o.generate == 64 && o.shared == 1024 &&
++                o.input.size() < 2048 && o.input.size() % 16 && o.audit_tail >= 1280 &&
++                size_t(o.audit_tail) == o.input.size() / 16 * 16,
++                "--audit-tail needs one fixed depth, 1024 shared IDs, an unaligned 1281..2047 prompt, "
++                "its last 16-token boundary and 64 predictions");
++    }
+     return o;
+ }
+
+@@ -216,8 +233,8 @@
+     require(rad::fleet::check_plugin_options(fleet, false, false) == RAD_OK, "invalid plugin options");
+     cfg = std::move(fleet.models[0].cfg);
+     const bool tiered = cfg.placement == "expert_tiered";
+-    require(cfg.tp == 1 && cfg.max_seqs == 1 && cfg.max_ctx > 0 && cfg.gpu_memory_mib > 0 &&
+-            (cfg.placement == "all_vram" || tiered) && cfg.n_spec >= 0, "need TP1, one sequence and explicit "
++    require(cfg.tp == 1 && (cfg.max_seqs == 1 || cfg.max_seqs == 2) && cfg.max_ctx > 0 && cfg.gpu_memory_mib > 0 &&
++            (cfg.placement == "all_vram" || tiered) && cfg.n_spec >= 0, "need TP1, a supported slot count and explicit "
+             "context, GPU memory and num-speculative-tokens");
+     require(!tiered || (cfg.weights_disk_tier && cfg.host_pool_mib > 0 && cfg.host_pool_mib <= 4096 &&
+             cfg.gpu_memory_mib <= 77824 && cfg.host_headroom_mib >= 10240 && cfg.max_tok <= 128 &&
+@@ -242,6 +259,17 @@
+     require(file.open(cfg.model.c_str()) == RAD_OK && file.vocab(), "failed to read RAD1 metadata");
+     const int64_t vocab = file.vocab().h->n_tokens;
+     const std::string arch = file.str(file.header().arch_id);
++    // The Qwen4 35B A3B profile reserves two slots. Requests remain serial.
++    // Flash-Next shares the architecture and vocabulary but has a different trunk.
++    if (cfg.max_seqs == 2) {
++        int64_t layers = 0, width = 0, experts = 0;
++        require(cfg.served_model_name == "qwen4" && arch == "qwen4exp" && vocab == 248077 &&
++                file.get_i("n_layers", &layers) && layers == 40 &&
++                file.get_i("n_embd", &width) && width == 2048 &&
++                file.get_i("n_expert", &experts) && experts == 256 &&
++                !tiered && cfg.kv_cache_dtype == "i8" && o.sweep.empty() && !o.audit_tail,
++                "two slots require Qwen4 35B A3B with i8 KV and no sweep or tail audit");
++    }
+     require(!tiered || !tier_kernel(arch).empty(), "unexpected tiered architecture");
+     if (!o.sweep.empty()) {
+         require(!tiered && cfg.draft_coupling && !cfg.draft_hybrid && !cfg.draft_suffix &&
+@@ -251,13 +279,31 @@
+             require(arm == "adaptive" || number(arm) <= cfg.n_spec, "sweep exceeds loaded MTP depth");
+         }
+     }
+-    if (!o.prompt.empty()) {
++    if (!o.prompt.empty() || o.audit_tail) {
+         rad::VocabBuild data;
+         auto v = std::make_shared<rad::Vocab>();
+         rad::Tokenizer tok;
+         require(rad::vocab_deserialize(file.base(), file.size(), file.vocab().h, data) == RAD_OK &&
+-                v->load(std::move(data)) == RAD_OK && tok.init(v) == RAD_OK &&
+-                tok.encode(o.prompt, o.input, true, false) == RAD_OK, "tokenization failed");
++                v->load(std::move(data)) == RAD_OK && tok.init(v) == RAD_OK, "tokenizer setup failed");
++        if (o.audit_tail) {
++            require(arch == "mistrallarge5" && !tiered && cfg.kv_cache_dtype == "fp8" &&
++                    (cfg.n_spec == 2 || cfg.n_spec == 3) && cfg.draft_window == rad::DraftWindow::Fixed &&
++                    cfg.max_tok == 1024 && cfg.checkpoint_interval == 1024 && cfg.checkpoint_slots == 2 &&
++                    !cfg.prefix_exact && cfg.prefill_tail_snapshot && cfg.kv_resident == 0 &&
++                    (cfg.prefill_span == 1 || cfg.prefill_span == 2) && v->eog() == Ids{2},
++                    "--audit-tail needs Mistral 5 Nano, fixed MTP2/3 and nearest 1024 checkpoints");
++            // Deliberately append token IDs. Re-rendering a chat may also change the prefix.
++            const char * suffix = "\nTool result: one test failed on empty input.\n"
++                                  "Continue by handling this case explicitly.\n";
++            require(tok.encode(suffix, o.append, false, false) == RAD_OK && !o.append.empty() &&
++                    std::all_of(o.append.begin(), o.append.end(), [](int id) { return id > 2; }),
++                    "invalid continuation tokens");
++            validate_ids(o.append, vocab);
++            require(int64_t(o.input.size() + o.append.size()) + 2 * o.generate <= cfg.max_ctx,
++                    "continuation would overflow context");
++        } else {
++            require(tok.encode(o.prompt, o.input, true, false) == RAD_OK, "tokenization failed");
++        }
+     }
+     validate_ids(o.input, vocab);
+     if (!o.holdout.empty()) { validate_ids(o.holdout, vocab); }
+@@ -268,7 +314,8 @@
+         { "host_pool_mib", cfg.host_pool_mib }, { "host_headroom_mib", cfg.host_headroom_mib },
+         { "prefix_cache_mib", cfg.prefix_cache_mib }, { "mm_max_patches", cfg.mm_max_patches },
+         { "vision_tower_placement", rad::table_placement_name(cfg.tower_placement) },
+-        { "max_ctx", cfg.max_ctx }, { "max_tok", cfg.max_tok }, { "n_spec", cfg.n_spec },
++        { "max_ctx", cfg.max_ctx }, { "max_tok", cfg.max_tok }, { "max_seqs", cfg.max_seqs },
++        { "n_spec", cfg.n_spec },
+         { "kv_cache_dtype", cfg.kv_cache_dtype }, { "checkpoint_interval", cfg.checkpoint_interval },
+         { "input_n", o.input.size() }, { "input_hash", hash_ids(o.input) },
+         { "shared_prefix", o.shared }, { "generate", o.generate }, { "bench", o.bench },
+@@ -276,6 +323,13 @@
+         { "weights_disk_tier", cfg.weights_disk_tier }, { "holdout_n", o.holdout.size() },
+         { "holdout_hash", o.holdout.empty() ? "" : hash_ids(o.holdout) },
+     };
++    if (o.audit_tail) {
++        plan["audit_tail"] = o.audit_tail;
++        plan["prefill_span"] = cfg.prefill_span;
++        plan["append_ids"] = o.append;
++        plan["append_n"] = o.append.size();
++        plan["append_hash"] = hash_ids(o.append);
++    }
+     if (o.plan && (o.bench || tiered)) {
+         std::vector<rad::PluginOptionSchema> schemas;
+         require(rad::rad_tools_scan_plugin_options(cfg.radiance_home, cfg.kernel_hierarchy, &schemas) == RAD_OK,
+@@ -442,13 +496,17 @@
+         row["arm"] = arm;
+         row["case"] = dataset;
+         emit(row);
++        if (o.audit_tail) {
++            require(row.at("cache_n") == shared, "audit missed the requested checkpoint");
++            require(std::find(ids.begin(), ids.end(), 2) == ids.end(), "audit generated an EOG token");
++        }
+         return ids;
+     };
+     if (!o.bench) {
+         complete(o.input, o.generate, "single", 0);
+         return;
+     }
+-    std::map<SweepKey, std::pair<Ids, Ids>> initial;
++    std::map<SweepKey, std::pair<Ids, Ids>> initial, initial_tail;
+     auto order = sweeping ? o.sweep : std::vector<std::string>{arm};
+     Controllers states;
+     if (sweeping) { states = controllers(Access::snapshot(engine).params(), order, !o.holdout.empty()); }
+@@ -458,6 +516,20 @@
+                     "draft switch requires idle engine");
+         }
+     };
++    auto compare = [&](auto & history, const char * event, int round, const Ids & fresh, const Ids & agent) {
++        auto & [first_fresh, first_agent] = history[{arm, dataset}];
++        if (!round) { first_fresh = fresh; first_agent = agent; }
++        const int mismatch = fresh == agent ? -1 :
++            int(std::mismatch(fresh.begin(), fresh.end(), agent.begin(), agent.end()).first - fresh.begin());
++        emit({ { "event", event }, { "round", round }, { "equal", fresh == agent },
++               { "case", dataset }, { "arm", arm },
++               { "first_mismatch", mismatch }, { "fresh_repeat", first_fresh == fresh },
++               { "agent_repeat", first_agent == agent } });
++        if (o.audit_tail) {
++            require(fresh == agent && first_fresh == fresh && first_agent == agent,
++                    "tail audit found different completion IDs");
++        }
++    };
+     auto pair = [&](const Ids & input, int round) {
+         swap();
+         const Ids prefix(input.begin(), input.begin() + o.shared);
+@@ -467,14 +539,18 @@
+         complete(prefix, 1, "prime", round);
+         auto agent = complete(input, o.generate, "agent", round, o.shared);
+         swap();
+-        auto & [first_fresh, first_agent] = initial[{arm, dataset}];
+-        if (!round) { first_fresh = fresh; first_agent = agent; }
+-        const int mismatch = fresh == agent ? -1 :
+-            int(std::mismatch(fresh.begin(), fresh.end(), agent.begin(), agent.end()).first - fresh.begin());
+-        emit({ { "event", "comparison" }, { "round", round }, { "equal", fresh == agent },
+-               { "case", dataset }, { "arm", arm },
+-               { "first_mismatch", mismatch }, { "fresh_repeat", first_fresh == fresh },
+-               { "agent_repeat", first_agent == agent } });
++        if (o.audit_tail) {
++            Ids next(input);
++            next.insert(next.end(), agent.begin(), agent.end());
++            next.insert(next.end(), o.append.begin(), o.append.end());
++            const auto reused = complete(next, o.generate, "continued", round, o.audit_tail);
++            reset();
++            const auto cold = complete(next, o.generate, "recomputed", round);
++            compare(initial, "comparison", round, fresh, agent);
++            compare(initial_tail, "tail_comparison", round, cold, reused);
++        } else {
++            compare(initial, "comparison", round, fresh, agent);
++        }
+     };
+     for (int round = 0; round < 4; ++round) {
+         for (const auto & key : order) {
+@@ -510,6 +586,7 @@
+     const auto & active = engine.config();
+     const auto & program = engine.program();
+     require(active.placement == setup.at("placement").get<std::string>() &&
++            active.max_seqs == setup.at("max_seqs").get<int64_t>() &&
+             active.n_spec == setup.at("n_spec").get<int>() &&
+             program.meta.arch_id && setup.at("arch") == program.meta.arch_id &&
+             program.device_holes(false).empty(), "unexpected engine layout, speculation or kernel holes");
+@@ -565,6 +642,12 @@
+         require(!ended.load(std::memory_order_acquire), "engine stopped before serving");
+         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+     }
++    if (o.audit_tail) {
++        const int64_t bytes = Access::stage_bytes(engine);
++        const int64_t expected = 32LL * (24 * 64 * 128 * 4 + 16896 * (3 + active.n_spec) * 2);
++        require(bytes == (active.prefill_span == 2 ? expected : 0), "unexpected GDP checkpoint stage");
++        setup["checkpoint_stage_bytes"] = bytes;
++    }
+     setup["startup_ms"] = elapsed_ms(start);
+     emit(setup);
+     replay(engine, front, o, active, setup.at("vocab_n").get<int64_t>());
+@@ -667,7 +750,7 @@
+         if (argc == 2 && std::string_view(argv[1]) == "--help") {
+             std::puts("llama-rad1-direct --config FILE [--plan] [--generate N] "
+                       "(--prompt TEXT | --ids CSV [--bench --shared-prefix K "
+-                      "[--holdout-ids CSV] [--sweep 2,1,3,adaptive]])\n"
++                      "[--holdout-ids CSV] [--sweep 2,1,3,adaptive | --audit-tail K]])\n"
+                       "llama-rad1-direct --self-test");
+             return 0;
+         }

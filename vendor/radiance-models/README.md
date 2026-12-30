@@ -30,7 +30,50 @@ for the HIP translation units. SDK and compiler versions still affect the binari
 For a Hy packing comparison use a separate output directory and append `--stock-pack`.
 To compare against the original engine, append `--control /path/to/radiance-git` in another
 fresh build directory. This archives the pinned Git object without applying the 0613, 0606
-or 0608 changes. Both arms build the same driver and supplemental plugins.
+or 0608 changes. The default 0620 build and its `--control` both use the 0620 driver
+and supplemental plugins.
+
+### Optional target profiles
+
+`[TAG_RAD1_TARGETS]` · DIAG 0621
+
+Use a fresh directory for the [driver changes](../../deploy/radiance/port/rad1-targets-driver.patch)
+and [Hy T2 name translation](../../deploy/radiance/port/hy41-dfly-alias.patch).
+The build checks both patches and the resulting source hashes. It applies them only
+to the private source copy in this directory.
+
+```bash
+out="$PWD/build/rad1-targets"
+bash "$tool" "$ROCM_PATH" "$out" --targets
+(cd "$out" && sha256sum -c runtime.sha256)
+export RADIANCE_HOME="$out/radiance_home"
+```
+
+This driver accepts the Flash-Next confidence and Qwen4 35B A3B two-slot profiles
+from the [profile generator](../../tools/rad1-direct/model-config.py). Requests remain
+serial. The Mistral 5 Nano architecture is unchanged. The driver's `--audit-tail`
+option is an experimental diagnostic. This build omits the experimental Mistral
+checkpoint implementation. Use the regular Mistral profile.
+
+To reproduce the **0621 original** driver comparison offline, set `RADIANCE_GIT`
+to a local checkout containing the pinned donor commit. After the `--targets` build
+above, use a fresh directory. This builds the same 0621 driver against the original
+engine and original architecture plugins, without the Hy name translation.
+
+```bash
+set -euo pipefail
+rev=9de96b5faed138c869a36611e8f269d229454c4c
+bash "$tool" --verify "$RADIANCE_GIT"
+control="$PWD/build/rad1-targets-original"
+mkdir "$control"
+mkdir "$control/src"
+git -C "$RADIANCE_GIT" archive "$rev" | tar -xf - -C "$control/src"
+mkdir "$control/src/s1-direct"
+cp "$out/model-src/s1-direct/driver.cpp" "$control/src/s1-direct/"
+(cd "$control/src" && echo '66054860ff06516c33f1b3fc6cab920489713c2995213bdfd85ba4e214a18cf5  s1-direct/driver.cpp' | sha256sum -c -)
+bash tools/rad1-direct/build.sh "$ROCM_PATH" "$control" "$control/src"
+RADIANCE_HOME="$control/radiance_home" "$control/bin/llama-rad1-direct" --self-test
+```
 
 ## Select one model
 
@@ -50,14 +93,32 @@ and an unused loopback port. Follow the [configuration and ABI checks](../../doc
 Both disk profiles use `expert_tiered`, 4,096 MiB of host pool, at least 10,240 MiB of host headroom,
 `weights-disk-tier: true`, `ngram-placement: disk`, TP 1, one sequence, 8,192 positions
 and a 128-token batch limit. Keep audio disabled and omit `vision-tower-placement`.
-The Hy T2 three-proposal DFly2.1 profile is for CPU planning only in 0620. The engine
-expects `dfly.logit_correct_*` names for seven tensors recorded as `dfly.lc_*` in T2.
+Use `--targets` for Hy T2 with three DFly2.1 proposals. The 0620 engine expects
+`dfly.logit_correct_*` names for seven tensors recorded as `dfly.lc_*` in T2.
+The overlay prefers a complete canonical set. It accepts all seven legacy names
+together after checking the shapes, encodings and correction settings. The two
+quantized projections use their existing i8 and BF16 scale planes. The model
+file stays read-only.
 
 Set `CONFIG` and the matching `RADIANCE_HOME` before the CPU check.
 
 ```bash
 "$out/bin/llama-rad1-direct" --plan --config "$CONFIG" --prompt "The capital of Japan is" --generate 32
 ```
+
+For a stronger CPU check, use a Linux environment without `/dev/kfd` or `/dev/dri`.
+This optional test uses the same `RADIANCE_HOME`, one local RAD1 model and TP 1.
+Append `--rows` to see individual selections.
+
+```bash
+cmake --build "$out" --target test-rad1-declare
+"$out/bin/test-rad1-declare" "$CONFIG"
+```
+
+The test declares the graph and sampler, checks source names, encodings and plane
+shapes, and reports unresolved device operations. It uses plugin target metadata
+for gfx1151. A test-only linker wrapper skips kernel initialization. Hardware probes,
+actual placement, weight transfers and generation require a separate device run.
 
 For actual inference remove `--plan` only with an exclusive GPU and sufficient free host
 memory. For foreground HTTP serving use `"$out/bin/radiance" --config "$CONFIG"` with a

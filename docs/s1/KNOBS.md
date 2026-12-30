@@ -601,6 +601,78 @@ For a persistent loopback endpoint run
 with the profile ID. The server applies the model's chat template to
 messages. Keep this unauthenticated endpoint private.
 
+## RAD1 targeted profiles
+
+`[TAG_RAD1_TARGETS]` DIAG 0621 adds `--targets` to the [model build](../../tools/rad1-direct/build-models.sh).
+It patches private copies of the [driver](../../deploy/radiance/port/rad1-targets-driver.patch)
+and [Hy architecture](../../deploy/radiance/port/hy41-dfly-alias.patch) for the
+[pinned Radiance 2.14.0 engine](../../vendor/radiance/IMPORT.md). The
+[generator](../../tools/rad1-direct/model-config.py) keeps all 17 [0620 settings](#rad1-model-profiles)
+and their defaults. Pick one preset per process. Set `ROCM_PATH` to the
+SDK root, `MODEL` to the matching local RAD1 checkpoint and `PRESET` to
+one of the names below. Use a fresh build directory.
+
+| `PRESET` | Profile | Setting and measured scope |
+|---|---|---|
+| `confidence` | Flash-Next | Radiance's confidence-based `draft-depth: adaptive` with at most five proposals, a fixed window and token verification. On two short coding prompts the median sum of fresh and cached request times fell 3.67% and 3.51% versus the original. All 24 output arrays and cache counts matched. Most of the gain came from decode. |
+| `two-slot-disk` | Qwen4 | Map the n-gram table from disk. Peak GTT fell from 65,047 to 45,515 MiB versus `two-slot-auto`. Both placements returned identical IDs. Compared with the original, the port ran slower on the first prompt and changed outputs on the second. |
+| `two-slot-auto` | Qwen4 | Let the engine choose placement. The tested host kept the 20,480,458,754-byte table in VRAM. Both Qwen4 variants reserve two slots with i8 KV, two proposals and `max-in-flight: 1`. All requests ran serially. |
+| `hy-dfly` | Hy T2 | `--draft 3` uses DFly2.1 with the seven validated `dfly.lc_*` names. One 42-token prompt matched all 12 AR output IDs and accepted seven of 12 proposals. Peak GTT grew by 1,011 MiB. Keep `--draft 0` for AR. |
+
+The usual timing noise is about ±1.5%. The fixed Flash-Next run came
+first, with no reverse-order repeat. `--variant` requires the indicated
+model and the default proposal count.
+The existing `--draft adaptive` changes the window and cannot be combined
+with a variant. For Hy use `--draft` alone. The following Bash example
+uses an unused loopback port and checks the configuration offline.
+
+```bash
+set -eu
+out="$PWD/build/rad1-targets"
+bash tools/rad1-direct/build-models.sh --verify
+bash tools/rad1-direct/build-models.sh "$ROCM_PATH" "$out" --targets
+(cd "$out" && sha256sum -c runtime.sha256)
+export LD_LIBRARY_PATH="$ROCM_PATH/lib"
+export RADIANCE_HOME="$out/radiance_home"
+case "$PRESET" in
+    confidence) profile=flashnext; args=(--variant confidence) ;;
+    two-slot-disk|two-slot-auto) profile=qwen4; args=(--variant "$PRESET") ;;
+    hy-dfly)
+        profile=hy41
+        args=(--draft 3)
+        export RADIANCE_HOME="$out/optional/hyv4flash:$RADIANCE_HOME:$out/optional/gfx1151" ;;
+    *) exit 2 ;;
+esac
+CONFIG="$(mktemp -d)/model.yaml"
+python3 -IB tools/rad1-direct/model-config.py "$profile" "${args[@]}" --model "$MODEL" --port 18181 --output "$CONFIG"
+driver="$out/bin/llama-rad1-direct"
+cpu=(env HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= GPU_DEVICE_ORDINAL=)
+"${cpu[@]}" "$out/bin/radiance" --check --config "$CONFIG"
+"${cpu[@]}" "$driver" --plan --config "$CONFIG" --prompt "The capital of Japan is" --generate 12
+if [[ "$profile" != hy41 ]]; then
+    "${cpu[@]}" "$driver" --plan --config "$CONFIG" --bench --ids 1,2 --shared-prefix 1 --generate 32
+fi
+```
+
+For an additional [graph check](../../tools/rad1-direct/test-model-graph.cpp)
+in an environment without `/dev/kfd` and `/dev/dri`, build
+`cmake --build "$out" --target test-rad1-declare` and run
+`"${cpu[@]}" "$out/bin/test-rad1-declare" "$CONFIG"`. Append `--rows`
+for the selected kernels per band. This checks
+declarations, weight metadata and kernel coverage without launching
+GPU kernels. Only in an **authorized exclusive GPU window**, use
+`"$driver" --config "$CONFIG" --prompt "$PROMPT" --generate 64` for a plain
+completion, or the [loopback instructions](#rad1-model-profiles) for chat.
+
+The driver also accepts `--audit-tail 1472` with `--bench --ids "$IDS"
+--shared-prefix 1024 --generate 64` and 1,487 prompt IDs on the stock
+Mistral 5 Nano profile. It compares a restored continuation against
+recomputation. Both the original and the experimental checkpoint run
+diverged at that cut. The experimental Mistral plugin is excluded.
+See the piagent record `docs/verification/2026-12-31-rad1-targets.md`.
+These serial checks leave 256k–1M performance, sustained sessions and
+HTTP latency unverified. No service or deployment defaults change.
+
 ## v83 and v84
 
 | Control | Default and scope |

@@ -15,7 +15,7 @@ rev=9de96b5faed138c869a36611e8f269d229454c4c
 
 usage() {
     echo "usage: $0 --verify [RADIANCE_GIT_CHECKOUT]" >&2
-    echo "       $0 ROCM_PATH BUILD_DIR [--stock-pack | --control RADIANCE_GIT_CHECKOUT]" >&2
+    echo "       $0 ROCM_PATH BUILD_DIR [--targets | --stock-pack | --control RADIANCE_GIT_CHECKOUT]" >&2
     exit 2
 }
 
@@ -32,15 +32,34 @@ verify() {
     echo "RAD1 model plugins verified against $(sha256sum "$extra/SHA256SUMS" | cut -d' ' -f1)"
 }
 
+# [TAG_RAD1_TARGETS] DIAG 0621. Leave both 0620 sources intact. Verify the
+# specific driver and Hy DFly2.1 declarations used in the isolated runs.
+targets() {
+    mkdir "$1/s1-direct"
+    cp "$here/driver.cpp" "$1/s1-direct/"
+    patch --batch --fuzz=0 -p1 -d "$1/s1-direct" < "$deploy/port/rad1-targets-driver.patch"
+    patch --batch --fuzz=0 -p1 -d "$1" < "$deploy/port/hy41-dfly-alias.patch"
+    (cd "$1" && sha256sum --strict --quiet -c - <<'SUMS'
+66054860ff06516c33f1b3fc6cab920489713c2995213bdfd85ba4e214a18cf5  s1-direct/driver.cpp
+cc46d156780cd8d0ba291681f3aa39457ba7f2ab6c7cdf7188f87554610564b4  arch/hyv4flash/hyv4flash.cpp
+242da9d59a525ca2773526af63f54e4cc4f119db56d8d47eceaab0bbd689344f  arch/hyv4flash/hyv4flash_dfly.h
+SUMS
+    )
+}
+
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 if [[ ${1:-} == --verify ]]; then
     [[ $# -le 2 ]] || usage
     shift
     verify "$@"
+    mkdir -p "$work/probe/arch"
+    cp -a "$base/arch/hyv4flash" "$work/probe/arch/"
+    targets "$work/probe"
     exit
 fi
-[[ $# == 2 || ( $# == 3 && $3 == --stock-pack ) || ( $# == 4 && $3 == --control ) ]] || usage
+[[ $# == 2 || ( $# == 3 && ( $3 == --stock-pack || $3 == --targets ) ) ||
+   ( $# == 4 && $3 == --control ) ]] || usage
 sdk=$(realpath "$1")
 out=$(realpath -m "$2")
 export ROCM_PATH="$sdk" HIP_PATH="$sdk" HIP_PLATFORM=amd
@@ -60,6 +79,9 @@ else
     verify
     cp -a "$base/." "$work/src/"
     cp -a "$extra/libr3d" "$work/src/"
+    if [[ ${3:-} == --targets ]]; then
+        targets "$work/src"
+    fi
     (
         cd "$work"
         patch --batch --fuzz=0 -p1 -d src < "$deploy/port/first-pass.patch"

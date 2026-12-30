@@ -28,11 +28,22 @@ PROFILES = {
 }
 
 
-def render(profile, model, port, draft):
+# [TAG_RAD1_TARGETS] DIAG 0621. Keep each variant at its measured
+# proposal ceiling. The 0620 templates remain the default.
+VARIANTS = {
+    "confidence": ("flashnext", "5"),
+    "two-slot-disk": ("qwen4", "2"),
+    "two-slot-auto": ("qwen4", "2"),
+}
+
+
+def render(profile, model, port, draft, variant=None):
     size, choices, digest = PROFILES[profile]
     draft = choices[0] if draft is None else draft
     if draft not in choices:
         raise ValueError(f"{profile} requires --draft in {', '.join(choices)}")
+    if variant is not None and VARIANTS.get(variant) != (profile, draft):
+        raise ValueError(f"incompatible --variant {variant} for {profile} with --draft {draft}")
     if not 1024 <= port <= 65535:
         raise ValueError("--port must be in 1024..65535")
     path = model.resolve(strict=True)
@@ -47,6 +58,14 @@ def render(profile, model, port, draft):
     if hashlib.sha256(template).hexdigest() != digest:
         raise ValueError(f"unexpected template for {profile}")
     text = template.decode("utf-8")
+    if variant == "confidence":
+        # Stop drafting on confidence. Keep the verify window fixed.
+        text = text.replace("    draft-depth: fixed\n", "    draft-depth: adaptive\n")
+    elif variant in ("two-slot-disk", "two-slot-auto"):
+        # Reserve two slots while keeping max-in-flight at one.
+        text = text.replace("    max-num-seqs: 1\n", "    max-num-seqs: 2\n")
+        if variant == "two-slot-disk":
+            text = text.replace("    ngram-placement: auto\n", "    ngram-placement: disk\n")
     if draft == "adaptive":
         # Match the ceiling used by the standalone adaptive replay. The
         # controller varies the window within that fixed allocation.
@@ -64,10 +83,13 @@ def main():
     parser.add_argument("--model", type=Path, required=True, help="local .rad file")
     parser.add_argument("--port", type=int, required=True, help="unused loopback port")
     parser.add_argument("--draft", help="fixed proposal count or adaptive for serial MTP")
+    parser.add_argument("--variant", choices=VARIANTS,
+                        help="Flash-Next confidence or Qwen4 two-slot profiles for the "
+                             "--targets build. Keep the default draft count.")
     parser.add_argument("--output", type=Path, required=True, help="new YAML file")
     args = parser.parse_args()
     try:
-        text = render(args.profile, args.model, args.port, args.draft)
+        text = render(args.profile, args.model, args.port, args.draft, args.variant)
         # Publish only a complete file. link() refuses an existing path.
         with tempfile.NamedTemporaryFile(dir=args.output.parent) as tmp:
             tmp.write(text.encode("utf-8"))

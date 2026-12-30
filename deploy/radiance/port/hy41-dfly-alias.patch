@@ -1,0 +1,99 @@
+--- a/arch/hyv4flash/hyv4flash.cpp
++++ b/arch/hyv4flash/hyv4flash.cpp
+@@ -614,6 +614,43 @@
+         if (m.df.lc_slots > 0)
+             one.push_back({ "dfly.logit_correct_slot_scale", "logit_correction.slot_scale", true, m.df.lc_slots, 0, false, RAD_SHARD_NONE });
+     }
++    // [TAG_RAD1_MODELS] S1: the Hy4.1 T2 container names the seven DFly2.1
++    // correction tensors dfly.lc_*. Probe the complete set before mapping any
++    // member. Leave a canonical container and a source-free builder alone.
++    if (m.df.enable_lc) {
++        constexpr char prefix[] = "dfly.logit_correct_";
++        int canonical = 0, legacy = 0;
++        bool valid = true;
++        for (const Entry& w : one) {
++            if (std::strncmp(w.name, prefix, sizeof(prefix) - 1) != 0) continue;
++            const char* tail = w.name + sizeof(prefix) - 1;
++            RadEncoding e{};
++            int64_t shape[RAD_MAX_RANK] = {};
++            uint32_t rank = 0;
++            if (weight_enc(b, nm.f("%s", w.name), &e)) ++canonical;
++            const int rc = rad_weight_encoding(b, nm.f("dfly.lc_%s", tail), &e, shape, &rank);
++            if (rc == RAD_E_NOTFOUND) continue;
++            if (rc != RAD_OK) return rc;
++            ++legacy;
++            RadEncoding want = rad_enc_plain(RAD_BF16);
++            if (!std::strcmp(tail, "gate.weight") || !std::strcmp(tail, "up.weight")) {
++                want = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
++                rad_enc_copy_str(want.transform, "fwht128");
++            }
++            valid &= rank == (w.gain ? 1u : 2u) && shape[0] == w.rows &&
++                     (w.gain || shape[1] == w.cols) && rad_enc_equal(&e, &want);
++        }
++        if (legacy && canonical != 7) {
++            if (canonical || legacy != 7 || !valid || s.n_vocab != 120832 || E != 3072 ||
++                m.df.lc_ff != 3072 || m.df.lc_rank != 128 || m.df.lc_slots != 7 ||
++                !m.df.sample_from_anchor || !m.df.fuse012 || m.df.enable_hc)
++                return RAD_E_FORMAT;
++            m.df.lc_prefix = "dfly.lc_";
++            for (Entry& w : one)
++                if (std::strncmp(w.name, prefix, sizeof(prefix) - 1) == 0)
++                    w.name = nm.ckpt("%s%s", m.df.lc_prefix, w.name + sizeof(prefix) - 1);
++        }
++    }
+     one.push_back({ "dfly.output_norm.weight", "final_norm.weight", true, E, 0, false, RAD_SHARD_NONE });
+     if (m.df.enable_conf) {
+         const int64_t conf_in = E + (m.df.enable_lc && m.df.conf_with_lc ? m.df.lc_rank : 0);
+--- a/arch/hyv4flash/hyv4flash_dfly.h
++++ b/arch/hyv4flash/hyv4flash_dfly.h
+@@ -82,6 +82,8 @@
+     bool enable_hc = true;
+     int64_t hc_ff = 0;
+     bool enable_lc = false;
++    // [TAG_RAD1_MODELS] S1: use the same validated names for plain and quantised weights.
++    const char* lc_prefix = "dfly.logit_correct_";
+     int64_t lc_rank = 128, lc_ff = 0, lc_slots = 0;
+     bool enable_conf = true;
+     bool conf_with_lc = false;
+@@ -529,13 +531,13 @@
+             need("dfly.correct_up.weight", c_up, true);
+             need("dfly.correct_down.weight", c_down, true);
+         } else if (enable_lc) {
+-            need("dfly.logit_correct_hidden_norm.weight", c_hnorm);
+-            need("dfly.logit_correct_embed_norm.weight", c_enorm);
+-            need("dfly.logit_correct_gate.weight", c_gate, true);
+-            need("dfly.logit_correct_up.weight", c_up, true);
+-            need("dfly.logit_correct_down.weight", c_down, true);
+-            need("dfly.logit_correct_out.weight", lc_out, true);
+-            if (lc_slots > 0) need("dfly.logit_correct_slot_scale", lc_slot_scale);
++            need_full(nm.f("%s%s", lc_prefix, "hidden_norm.weight"), c_hnorm);
++            need_full(nm.f("%s%s", lc_prefix, "embed_norm.weight"), c_enorm);
++            need_full(nm.f("%s%s", lc_prefix, "gate.weight"), c_gate, true);
++            need_full(nm.f("%s%s", lc_prefix, "up.weight"), c_up, true);
++            need_full(nm.f("%s%s", lc_prefix, "down.weight"), c_down, true);
++            need_full(nm.f("%s%s", lc_prefix, "out.weight"), lc_out, true);
++            if (lc_slots > 0) need_full(nm.f("%s%s", lc_prefix, "slot_scale"), lc_slot_scale);
+             if (own_head) need("dfly.output.weight", head_own, true);
+         }
+         need("dfly.output_norm.weight", out_norm);
+@@ -1171,16 +1173,16 @@
+             op_ar_c = decl_all_reduce(b, g, E, cd, &rc);
+             RAD_ARCH_TRY(rc);
+         } else if (enable_lc) {
+-            RAD_ARCH_TRY(linear(c_g, "dfly.logit_correct_gate", gtop, S, Cw, 2 * E, c_gate, ccat, cg,
++            RAD_ARCH_TRY(linear(c_g, std::string(lc_prefix) + "gate", gtop, S, Cw, 2 * E, c_gate, ccat, cg,
+                                 RAD_SHARD_ROW, {}, true, depth * S));
+-            RAD_ARCH_TRY(linear(c_u, "dfly.logit_correct_up", gtop, S, Cw, 2 * E, c_up, ccat, cup,
++            RAD_ARCH_TRY(linear(c_u, std::string(lc_prefix) + "up", gtop, S, Cw, 2 * E, c_up, ccat, cup,
+                                 RAD_SHARD_ROW, {}, true, depth * S));
+-            RAD_ARCH_TRY(linear(c_d, "dfly.logit_correct_down", gtop, S, lc_rank, Cw, c_down, cff,
++            RAD_ARCH_TRY(linear(c_d, std::string(lc_prefix) + "down", gtop, S, lc_rank, Cw, c_down, cff,
+                                 lc_low, RAD_SHARD_COL, {}, true));
+             int rc = RAD_OK;
+             op_ar_c = decl_all_reduce(b, g, lc_rank, lc_low, &rc);
+             RAD_ARCH_TRY(rc);
+-            RAD_ARCH_TRY(linear(c_out, "dfly.logit_correct_out", gtop, S, Vr, lc_rank, lc_out,
++            RAD_ARCH_TRY(linear(c_out, std::string(lc_prefix) + "out", gtop, S, Vr, lc_rank, lc_out,
+                                 lc_low, lc_delta, RAD_SHARD_ROW, {}, true));
+         }
+         for (int64_t k = 0; k < depth; ++k) {
