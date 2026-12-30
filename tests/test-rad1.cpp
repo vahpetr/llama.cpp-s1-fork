@@ -146,6 +146,33 @@ void self_test() {
     put(rank_one, dir + 28, 1, 4);
     put(rank_one, dir + 32, 7);
     reject_selection(rank_one, "test", {"a"}, "not a matrix");
+    // [TAG_RAD1_BLOCKS] Metadata, 1-D and 3-D views and bounded lazy reads.
+    auto mixed = rank_one;
+    put(mixed, dir + 136 + 28, 3, 4);
+    put(mixed, dir + 136 + 40, 1);
+    put(mixed, dir + 136 + 48, 3);
+    std::istringstream indexed(mixed);
+    rad1_reader reader(indexed, "test");
+    if (indexed.tellg() != std::streamoff(data_start) || !reader.has_metadata("test") ||
+            reader.has_metadata("missing") || reader.str("test") != "a" ||
+            reader.info("a").shape != std::vector<uint64_t>{7} ||
+            reader.info("b").shape != std::vector<uint64_t>{2, 1, 3} ||
+            reader.info("b").planes[0].bytes != 4 || !reader.info("b").planes[0].data.empty() ||
+            reader.tokens() != std::vector<std::string>{"a", "b"} || reader.merges().size() != 1 ||
+            reader.slice("a", 0, 1, 2) != std::vector<uint8_t>{'B', 'C'} ||
+            reader.load("b").planes[0].data != codes.data) {
+        throw std::runtime_error("incorrect RAD1 lazy reader");
+    }
+    for (const auto & bad : std::vector<std::vector<uint64_t>>{
+            {1, 0, 1}, {0, 0, 0}, {0, UINT64_MAX, 1}, {0, 3, 2}, {0, 0, 129u << 20}}) {
+        try {
+            reader.slice("b", size_t(bad[0]), bad[1], size_t(bad[2]));
+        } catch (const std::runtime_error &) {
+            ++negatives;
+            continue;
+        }
+        throw std::runtime_error("accepted invalid plane slice");
+    }
     auto bad_vocab = valid;
     put(bad_vocab, vocab + 60, 2, 4);
     reject_selection(bad_vocab, "test", {"a"}, "special token");

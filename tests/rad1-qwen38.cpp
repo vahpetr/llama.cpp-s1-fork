@@ -57,15 +57,16 @@ struct spec {
     size_t br, bc, er, ec, size;
 };
 
-void prepare(rad1_matrix & m, bool gate, bool fixture) {
-    const size_t n = fixture ? (gate ? 256 : 128) : (gate ? 1280 : 2560);
+void prepare(rad1_matrix & m, bool gate, bool fixture, bool trunk = false) {
+    const size_t n = trunk ? m.rows : fixture ? (gate ? 256 : 128) : (gate ? 1280 : 2560);
     const size_t k = fixture ? 128 : (gate ? 2560 : 640);
     const char * scheme = gate ? "trellis" : "affine";
-    std::vector<spec> layout{{"codes", 19, 0, 1, 1, 0, 0, n*k/2}};
+    require(!trunk || (gate && (n == 12288 || n == 16384)), "unsupported U5 shape");
+    std::vector<spec> layout{{"codes", trunk ? 26u : 19u, 0, 1, 1, 0, 0, n*k*(trunk ? 5 : 4)/8}};
     if (gate) {
         layout.insert(layout.end(), {
             {"scale",        1, 0,   1,   0,     0, 0, n*4},
-            {"trellis",      8, 1, 128,   1, 65536, 1, 65536},
+            {"trellis",      8, 1, trunk ? 256u : 128u, 1, 65536, 1, 65536},
             {"trellis.mad", 13, 1,   0,   0,     2, 1, 8},
             {"scale.col",    1, 0,   0, 128,     0, 0, k/128*4},
         });
@@ -116,7 +117,7 @@ void prepare(rad1_matrix & m, bool gate, bool fixture) {
         }
     }
 
-    require(m.layer == 0 && m.expert == 0 && m.slot == (gate ? 0 : 1) &&
+    require(m.slot == (gate ? 0 : 1) &&
             m.scheme == scheme && m.transform == "fwht128" && m.rows == n && m.cols == k &&
             p.size() == layout.size(), "unsupported Qwen3.8 matrix");
     for (size_t i = 0; i < p.size(); ++i) {
@@ -180,6 +181,10 @@ __attribute__((target("avx2"))) int avx_dot(const W * w, const int8_t * x, size_
 #endif
 } // namespace
 
+void validate_projection(rad1_matrix & m, bool down, bool trunk) {
+    prepare(m, !down, false, trunk);
+}
+
 std::vector<rad1_matrix> load(const char * path) {
     const uint32_t endian = 1;
     require(*reinterpret_cast<const uint8_t *>(&endian) == 1, "little endian required");
@@ -188,6 +193,9 @@ std::vector<rad1_matrix> load(const char * path) {
         std::ifstream f(path, std::ios::binary);
         require(bool(f), "cannot open model");
         m = load_rad1(f, "qwen4exp", {"blk.0.ffn_gate_up_exps.0.weight", "blk.0.ffn_down_exps.0.weight"});
+        for (const auto & matrix : m) {
+            require(matrix.layer == 0 && matrix.expert == 0, "wrong routed expert");
+        }
     }
     prepare(m[0], true, !path);
     prepare(m[1], false, !path);
@@ -313,16 +321,29 @@ weights::weights(const rad1_matrix & m, bool tail) : rows(m.rows), cols(m.cols),
         std::memcpy(scales.data()+rows, p[4].data.data(), cols/128*4);
         narrow.resize(rows*cols);
         std::vector<uint16_t> state(cols);
-        for (size_t first = 0; first < rows; first += 128) {
+        // [TAG_RAD1_BLOCKS] U5 uses a 256-row run. Five-byte groups hold
+        // eight columns in little-endian bit order, with no trailing read.
+        const bool u5 = p[0].dtype == 26;
+        const size_t run = u5 ? 256 : 128;
+        auto advance = [&](size_t i, uint16_t old) {
+            if (!u5) {
+                return uint16_t((old << 4) | nibble(src, i));
+            }
+            const size_t byte = (5*i)/8;
+            const unsigned shift = 5*i % 8;
+            const unsigned word = src[byte] | (shift > 3 ? unsigned(src[byte+1]) << 8 : 0);
+            return uint16_t((old << 5) | ((word >> shift) & 31));
+        };
+        for (size_t first = 0; first < rows; first += run) {
             // Prime the cyclic predecessor stream from the last three rows.
-            for (size_t r = first+125; r < first+128; ++r) {
+            for (size_t r = first+run-3; r < first+run; ++r) {
                 for (size_t c = 0; c < cols; ++c) {
-                    state[c] = uint16_t((state[c] << 4) | nibble(src, r*cols+c));
+                    state[c] = advance(r*cols+c, state[c]);
                 }
             }
-            for (size_t r = first; r < first+128; ++r) {
+            for (size_t r = first; r < first+run; ++r) {
                 for (size_t c = 0; c < cols; ++c) {
-                    state[c] = uint16_t((state[c] << 4) | nibble(src, r*cols+c));
+                    state[c] = advance(r*cols+c, state[c]);
                     narrow[r*cols+c] = int8_t(p[2].data[state[c]]);
                 }
             }

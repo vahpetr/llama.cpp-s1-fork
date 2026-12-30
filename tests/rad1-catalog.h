@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 // [TAG_RAD1_CATALOG] Test-only probe. The input must be binary and seekable.
@@ -17,6 +20,7 @@ struct rad1_plane {
     uint32_t dtype, kind;
     uint64_t br, bc, er, ec, offset;
     std::vector<uint8_t> data;
+    uint64_t bytes = 0;
 };
 
 struct rad1_matrix {
@@ -25,9 +29,32 @@ struct rad1_matrix {
     uint64_t rows, cols;
     uint32_t enc;
     std::vector<rad1_plane> planes;
+    std::vector<uint64_t> shape;
 };
 
 // Read exactly the requested matrices in caller order, up to 128 MiB in total.
 // The caller must additionally check the shape and recipe required by its kernel.
 std::vector<rad1_matrix> load_rad1(std::istream & input, const std::string & arch,
                                    const std::vector<std::string> & names);
+
+// [TAG_RAD1_BLOCKS] Validate once. The caller owns the seekable binary stream
+// and serializes access. No weight bytes are read by the constructor or info().
+class rad1_reader {
+public:
+    struct index;
+    rad1_reader(std::istream & input, const std::string & arch);
+    ~rad1_reader();
+    const rad1_matrix & info(const std::string & name) const;
+    rad1_matrix load(const std::string & name) const;
+    std::vector<uint8_t> slice(const std::string & name, size_t plane, uint64_t byte_offset, size_t bytes) const;
+    bool has_metadata(const std::string & key) const;
+    int64_t integer(const std::string & key) const;
+    double real(const std::string & key) const;
+    std::string str(const std::string & key) const;
+    const std::vector<std::string> & tokens() const;
+    const std::vector<std::pair<uint32_t, uint32_t>> & merges() const;
+
+private:
+    std::istream & input;
+    std::unique_ptr<index> db;
+};

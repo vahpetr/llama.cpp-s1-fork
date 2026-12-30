@@ -25,6 +25,9 @@ struct activations {
     floats logical() const;
 };
 
+// [TAG_RAD1_BLOCKS] Check a loaded routed expert or U5 trunk before packing.
+void validate_projection(rad1_matrix & m, bool down, bool trunk);
+
 // One CPU cache entry. The exact W4NL table times 8 needs a signed ninth bit.
 // 'tail' instead selects the integer approximation of Radiance's CPU tail.
 struct weights {

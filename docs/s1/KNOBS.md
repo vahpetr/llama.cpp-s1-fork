@@ -18,6 +18,8 @@ against the code for this table.
 | `test-rad1 [--dump] FILE` | `[TAG_RAD1_CATALOG]` DIAG. Read-only RAD1 v2 catalog check. Omit all arguments to run the synthetic CTest. `--dump` emits TSV including template, vocabulary and small weight samples. Keep it private. |
 | `test-rad1-qwen38 [--bench] [FILE]` | `[TAG_RAD1_CPU]` DIAG. Qwen3.8 Flash-Next IQR V4, layer 0 expert 0, gate/up and down. |
 | `test-rad1-mistral5 [FILE]` | `[TAG_RAD1_CPU]` DIAG. Mistral 5 Nano IQ8R RTN, block 0 GDP output projection. |
+| `test-rad1-flashnext [OPTIONS] FILE` | `[TAG_RAD1_BLOCKS]` DIAG. [Qwen3.8 Flash-Next IQR V4](#rad1-cpu-block-probes), up to 48 layers. |
+| `test-rad1-mistral5-blocks [OPTIONS] FILE [IDS [COUNT [DEPTH]]]` | `[TAG_RAD1_BLOCKS]` DIAG. [Mistral 5 Nano IQ8R RTN](#rad1-cpu-block-probes), up to 40 blocks. |
 
 The probe requires ordered, non-overlapping tables, entries and planes. Tables
 must precede the weight pool, with at most 64 MiB of front matter and 128 MiB
@@ -29,7 +31,7 @@ planes in block 0 and the planes of layer 0 expert 0 (1,024 planes maximum).
 It does not decode weights or change the model loader.
 Compare locally with `python3 -IB tests/rad1-reference.py --check build/bin/test-rad1 FILE`.
 
-The two numerical tests use the built-in GGML CPU backend (`GGML_CPU=ON`,
+The 0612 projection tests use the built-in GGML CPU backend (`GGML_CPU=ON`,
 `GGML_BACKEND_DL=OFF`, `LLAMA_USE_SYSTEM_GGML=OFF`). Run without model
 arguments for synthetic fixtures. A local file selects real matrices by name
 after catalog validation (up to 32 matrices and 128 MiB of plane data).
@@ -54,6 +56,83 @@ are independent of that checkout.
 ```bash
 bash tests/rad1-qwen38-upstream.sh "$RADIANCE" build "$QWEN_RAD"
 bash tests/rad1-mistral5-reference.sh "$RADIANCE" build "$MISTRAL_RAD"
+```
+
+## RAD1 CPU block probes
+
+`[TAG_RAD1_BLOCKS]` DIAG 0614 runs one text sequence on one GGML CPU
+task per custom node. Scope is limited to the two Uncensored Radiance
+checkpoint layouts above. The validated catalog reads weight planes or
+slices on demand (128 MiB maximum per read). The tests accept token IDs
+and apply no chat template. They leave the model loader, server, GPU and
+GGUF path unchanged. MTP, media and long contexts are outside this test.
+
+Run the 0612 build above first. Both new binaries run synthetic fixtures
+when called without arguments. The real examples use the vocabulary pieces
+for `The capital of Japan is`, including BOS only for Mistral.
+
+```bash
+cmake --build build --target test-rad1-flashnext test-rad1-mistral5-blocks
+ctest --test-dir build -R '^(test-rad1.*|test-gguf)$' --output-on-failure
+build/bin/test-rad1-flashnext --ids 760,6511,314,6124,369 --generate 3 "$QWEN_RAD"
+build/bin/test-rad1-mistral5-blocks "$MISTRAL_RAD" 1,2599,9056,1398,14756,1460 6
+```
+
+- Flash-Next uses `--layers 1..48`, `--ids i,j,...` and `--generate N`.
+  A prompt chunk holds up to 64 tokens, with dense QSA only and at most
+  2,050 positions. `--trace` prints diagnostics. `--check` compares with
+  uncached incremental replay including GDN, KV, PLE and expert IDs, and
+  checks the ten protected BF16 pairs.
+- Mistral reads one token at a time. Its 72 sublayers form 40 blocks
+  with 32 GDP mixers, eight SDSA mixers and 28 routed MXFP4 branches.
+  Supply comma-separated IDs, prediction count and optional depth 1..40.
+  The limit is 2,049 positions. The top-2,048 transition has a synthetic
+  fixture. Passing the file alone uses a fixed France prompt and two
+  predictions.
+- Each probe counts prompt length plus predictions minus one against its
+  limit. A partial stack requires one prediction and emits residual
+  diagnostics only. A complete stack uses greedy decoding.
+
+Weight caches are off by default. Insert flags before the model path.
+They retain the following payloads per full session, in addition to
+catalogs, activations and state. Both models support a head cache with
+one trunk choice. Flash-Next can also retain all hyper-connection
+mixers. Routed expert pairs remain transient.
+
+| Model | Flag | Retained bytes | Reuse after first use |
+|---|---|---:|---|
+| Flash-Next | `--cache-trunk` | 1,890,389,760 | Reuse expanded U5 `ssm_inz` or `attn_qg` across chunks. |
+| Flash-Next | `--cache-head` | 655,564,800 | Reuse transposed I8 and F32 scales at full depth. |
+| Flash-Next | `--cache-hc` | 1,297,223,680 | Reuse 97 mixer projection pairs with E4M3 codes expanded to BF16 and F32 scales. |
+| Mistral | `--cache-trunk` | 1,993,605,120 | Retain GDP input and output planes in their original I8/BF16 order. |
+| Mistral | `--cache-all-trunk` | 3,380,183,040 | Retain all fixed FWHT planes including GDP. |
+| Mistral | `--cache-head` | 817,889,280 | Reuse transposed I8 and BF16 scales at full depth. |
+
+Mistral also accepts `--simd-mxfp4` on x86-64 builds with AVX-512F
+support. This evaluates 16 routed rows at once and preserves the scalar
+order of the 32 products per group. It retains no extra weights. The
+option fails on unsupported hosts. Compare the same cache flags and
+prompt with and without this switch.
+
+TTFT excludes catalog and session setup. Mistral prepares its graphs at
+setup. Flash-Next creates a graph inside each timed chunk. TTFT includes
+weight reads, first-use cache preparation, the output projection and
+greedy selection.
+Prompt throughput excludes that projection and selection. Decode throughput
+counts subsequent steps including weight reads, projection and selection.
+Read counters measure logical payload bytes. Host file caching can affect
+timings. Use separate runs for timing and numerical checks.
+
+The adapters draw on `arch/qwen4exp_fp8`, `arch/mistrallarge5`, `abi`,
+`libavx/avx_support.cpp` and `libref` from Radiance
+`9de96b5faed138c869a36611e8f269d229454c4c`
+(Copyright 2026 Deadcode and the radiance contributors, Apache-2.0).
+Optional scripts compare numerical stages on the same operator inputs
+with pinned local code. They do not compare complete runtime sessions.
+
+```bash
+bash tests/rad1-flashnext-ref.sh "$RADIANCE" build --layers 4 --ids 9419,0 "$QWEN_RAD"
+bash tests/rad1-mistral5-block-reference.sh "$RADIANCE" build --cache-head --cache-trunk "$MISTRAL_RAD" 1 2
 ```
 
 ## Optional gfx1151 tests

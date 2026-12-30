@@ -27,7 +27,8 @@ floats upstream_decode(const rad1_matrix & m) {
         a.extent[1] = p.ec;
     }
     floats out(m.rows*m.cols);
-    if (m.slot == 0) {
+    // [TAG_RAD1_BLOCKS] Trunk tensors also have slot zero, including I8.
+    if (m.scheme == "trellis") {
         require(lq::grid_tcq_decode(&e, m.rows, m.cols, data, 0, m.rows, out.data()) == RAD_OK,
                 "grid_tcq_decode failed");
     } else {

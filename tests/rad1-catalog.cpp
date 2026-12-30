@@ -5,13 +5,25 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <istream>
 #include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+// [TAG_RAD1_BLOCKS] The same key may occur with different wire types.
+struct rad1_reader::index {
+    std::unordered_map<std::string, rad1_matrix> matrices;
+    std::unordered_map<std::string, int64_t> integers;
+    std::unordered_map<std::string, double> reals;
+    std::unordered_map<std::string, std::string> strings;
+    std::vector<std::string> tokens;
+    std::vector<std::pair<uint32_t, uint32_t>> merges;
+};
 
 namespace {
 
@@ -223,7 +235,8 @@ struct sample {
 };
 
 std::vector<sample> directory(table dir, table encs, table planes, uint64_t start, uint64_t end,
-                              strings & text, std::ostream * out, std::vector<rad1_matrix> & matrices) {
+                              strings & text, std::ostream * out, std::vector<rad1_matrix> & matrices,
+                              rad1_reader::index * index) {
     check_experts(dir);
     std::unordered_set<view> names;
     std::vector<sample> samples;
@@ -274,10 +287,23 @@ std::vector<sample> directory(table dir, table encs, table planes, uint64_t star
         const bool selected = (layer == 0 && expert == 0) || (expert < 0 && name.substr(0, 6) == "blk.0.");
         // [TAG_RAD1_CPU] Save the caller's selection, in caller order. Do not
         // read any weights until the entire catalog has passed validation.
-        auto matrix = std::find_if(matrices.begin(), matrices.end(),
-                                   [&](const rad1_matrix & m) { return m.name == name; });
-        if (matrix != matrices.end()) {
-            require(rank == 2, "requested tensor is not a matrix");
+        rad1_matrix * matrix = nullptr;
+        if (index) {
+            matrix = &index->matrices[std::string(name)];
+            matrix->name = name;
+        } else {
+            for (auto & m : matrices) {
+                if (m.name == name) {
+                    require(rank == 2, "requested tensor is not a matrix");
+                    matrix = &m;
+                    break;
+                }
+            }
+        }
+        if (matrix) {
+            for (size_t d = 0; d < rank; ++d) {
+                matrix->shape.push_back(e.u64(32 + 8*d));
+            }
             matrix->scheme = enc.label(0);
             matrix->transform = enc.label(24);
             matrix->quant = quant;
@@ -298,15 +324,17 @@ std::vector<sample> directory(table dir, table encs, table planes, uint64_t star
                     "plane out of bounds");
             require(size == plane_size(descriptor(enc, k), rows, cols), "wrong plane byte count");
             cursor = base + size;
-            if (matrix != matrices.end()) {
-                require(size <= remaining, "RAD1 matrix selection exceeds 128 MiB");
-                remaining -= size;
+            if (matrix) {
+                if (!index) {
+                    require(size <= remaining, "RAD1 matrix selection exceeds 128 MiB");
+                    remaining -= size;
+                }
                 const auto p = descriptor(enc, k);
                 matrix->planes.push_back({std::string(p.label(0)), p.u32(24), p.u32(28),
                                           p.u64(32), p.u64(40), p.u64(48), p.u64(56), base,
-                                          std::vector<uint8_t>(size_t(size))});
+                                          std::vector<uint8_t>(index ? 0 : size_t(size)), size});
             }
-            if (selected && matrices.empty()) {
+            if (selected && !index && matrices.empty()) {
                 require(samples.size() < 1024, "excessive block sample count");
                 samples.push_back({i, k, base, size});
             }
@@ -323,7 +351,8 @@ std::vector<sample> directory(table dir, table encs, table planes, uint64_t star
     return samples;
 }
 
-void vocabulary(view prefix, uint64_t base, uint64_t length, strings & text, std::ostream * out) {
+void vocabulary(view prefix, uint64_t base, uint64_t length, strings & text, std::ostream * out,
+                rad1_reader::index * index) {
     require(length >= 128, "truncated vocabulary");
     const record v{prefix.substr(size_t(base), 128)};
     const auto nt = v.u32(4);
@@ -355,6 +384,9 @@ void vocabulary(view prefix, uint64_t base, uint64_t length, strings & text, std
         const auto type = types.size() ? uint8_t(types.bytes[i]) : 1;
         const auto token = text.get(tokens[i].u64(0));
         require((type >= 1 && type <= 4) || type == 6, "invalid token type");
+        if (index) {
+            index->tokens.emplace_back(token);
+        }
         if (out) {
             *out << "T\t" << type << '\t' << hex(token) << '\n';
         }
@@ -362,6 +394,9 @@ void vocabulary(view prefix, uint64_t base, uint64_t length, strings & text, std
     for (size_t i = 0; i < nm; ++i) {
         const auto m = merges[i];
         require(m.u32(0) < nt && m.u32(4) < nt, "invalid merge ID");
+        if (index) {
+            index->merges.emplace_back(m.u32(0), m.u32(4));
+        }
         if (out) {
             *out << "B\t" << m.u32(0) << '\t' << m.u32(4) << '\n';
         }
@@ -388,7 +423,8 @@ std::string read_at(std::istream & input, uint64_t off, size_t count) {
     return bytes;
 }
 
-void read_catalog(std::istream & input, std::ostream * out, view arch, std::vector<rad1_matrix> & matrices) {
+void read_catalog(std::istream & input, std::ostream * out, view arch, std::vector<rad1_matrix> & matrices,
+                  rad1_reader::index * index = nullptr) {
     input.seekg(0, std::ios::end);
     const std::streamoff size = input.tellg();
     require(size >= 248, "truncated header");
@@ -428,7 +464,7 @@ void read_catalog(std::istream & input, std::ostream * out, view arch, std::vect
     }
     for (size_t p = 16; p <= 48; p += 8) {
         const auto str = text.get(h.u64(p));
-        if (p == 16 && !matrices.empty()) {
+        if (p == 16 && (index || !matrices.empty())) {
             require(str == arch, "wrong RAD1 architecture");
         }
         if (out) {
@@ -447,6 +483,18 @@ void read_catalog(std::istream & input, std::ostream * out, view arch, std::vect
         const auto value = m.u64(16);
         require(type == 1 || type == 2 || type == 100, "unsupported metadata type");
         const auto str = type == 2 ? text.get(value) : view{};
+        if (index) {
+            if (type == 1) {
+                index->integers.emplace(key, m.i64(16));
+            } else if (type == 2) {
+                index->strings.emplace(key, str);
+            } else {
+                double f;
+                static_assert(sizeof(f) == sizeof(value), "requires binary64");
+                std::memcpy(&f, &value, sizeof(f));
+                index->reals.emplace(key, f);
+            }
+        }
         if (out) {
             *out << "M\t" << hex(key) << '\t' << type << '\t' << (type == 2 ? hex(str) : std::to_string(value)) << '\n';
         }
@@ -454,8 +502,8 @@ void read_catalog(std::istream & input, std::ostream * out, view arch, std::vect
     for (size_t i = 0; i < encs.size(); ++i) {
         check_encoding(encs[i], out);
     }
-    const auto samples = directory(dir, encs, planes, data, uint64_t(size), text, out, matrices);
-    vocabulary(prefix, h.u64(136), vocab.size(), text, out);
+    const auto samples = directory(dir, encs, planes, data, uint64_t(size), text, out, matrices, index);
+    vocabulary(prefix, h.u64(136), vocab.size(), text, out, index);
 
     // All bounds and geometries have been checked before any weight reads.
     for (const auto & x : samples) {
@@ -504,3 +552,57 @@ std::vector<rad1_matrix> load_rad1(std::istream & input, const std::string & arc
     }
     return matrices;
 }
+
+rad1_reader::rad1_reader(std::istream & stream, const std::string & arch) :
+    input(stream), db(new index) {
+    require(!arch.empty(), "missing RAD1 architecture");
+    std::vector<rad1_matrix> none;
+    read_catalog(input, nullptr, arch, none, db.get());
+}
+
+rad1_reader::~rad1_reader() = default;
+
+const rad1_matrix & rad1_reader::info(const std::string & name) const {
+    const auto it = db->matrices.find(name);
+    if (it == db->matrices.end()) {
+        throw std::runtime_error("missing RAD1 tensor " + name);
+    }
+    return it->second;
+}
+
+std::vector<uint8_t> rad1_reader::slice(const std::string & name, size_t plane,
+                                        uint64_t byte_offset, size_t bytes) const {
+    const auto & m = info(name);
+    require(plane < m.planes.size(), "invalid RAD1 plane");
+    const auto & p = m.planes[plane];
+    require(bytes && bytes <= (128u << 20) && byte_offset <= p.bytes && bytes <= p.bytes-byte_offset,
+            "invalid RAD1 plane slice");
+    std::vector<uint8_t> result(bytes);
+    input.seekg(std::streamoff(p.offset + byte_offset));
+    input.read(reinterpret_cast<char *>(result.data()), std::streamsize(bytes));
+    require(input.good(), "short RAD1 plane read");
+    return result;
+}
+
+rad1_matrix rad1_reader::load(const std::string & name) const {
+    auto m = info(name);
+    size_t remaining = 128u << 20;
+    for (const auto & p : m.planes) {
+        require(p.bytes <= remaining, "RAD1 tensor exceeds 128 MiB");
+        remaining -= size_t(p.bytes);
+    }
+    for (size_t i = 0; i < m.planes.size(); ++i) {
+        auto & p = m.planes[i];
+        p.data = slice(name, i, 0, size_t(p.bytes));
+    }
+    return m;
+}
+
+bool rad1_reader::has_metadata(const std::string & key) const {
+    return db->integers.count(key) || db->strings.count(key) || db->reals.count(key);
+}
+int64_t rad1_reader::integer(const std::string & key) const { return db->integers.at(key); }
+double rad1_reader::real(const std::string & key) const { return db->reals.at(key); }
+std::string rad1_reader::str(const std::string & key) const { return db->strings.at(key); }
+const std::vector<std::string> & rad1_reader::tokens() const { return db->tokens; }
+const std::vector<std::pair<uint32_t, uint32_t>> & rad1_reader::merges() const { return db->merges; }
