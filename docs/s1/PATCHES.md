@@ -583,10 +583,11 @@ COMPOSITION risk. Timing comparisons apply only to the measured configurations.
 | 0610 | [Qwen3.8 tail reuse](../../deploy/radiance/qwen38-tail/README.md) | Laboratory experiment only. Cold output hashes changed, so the image keeps the original engine. |
 | v84 setup | `[TAG_S1_RAD_DEFAULT]` 1M Radiance default and explicit alternatives | Deployment only. Compose profiles and dry-run routing. |
 
-## Unreleased CPU tests
+## Unreleased RAD1 tests
 
 | No. | Change | Class and checks |
 |---|---|---|
 | 0611 | `[TAG_RAD1_CATALOG]` [Standalone RAD1 v2 reader](../../tests/rad1-catalog.cpp) | DIAG. [Synthetic valid and corrupt files](../../tests/test-rad1.cpp), [independent catalog comparison](../../tests/rad1-reference.py) and offline `test-gguf`. No runtime changes. |
 | 0612 | `[TAG_RAD1_CPU]` Selected RAD1 matrices in a [GGML CPU test graph](../../tests/rad1-graph.h) | DIAG. [Qwen3.8 Flash-Next](../../tests/test-rad1-qwen38.cpp) and [Mistral 5 Nano](../../tests/test-rad1-mistral5.cpp) synthetic fixtures, local-weight comparisons, selection checks and offline `test-gguf`. [Optional gfx1151 tests](KNOBS.md#optional-gfx1151-tests) validate native kernels and time them only with libhalo linked. Qwen gate/up uses direct accumulation for accuracy and biased accumulation as a control. No inference path changes. |
 | 0614 | `[TAG_RAD1_BLOCKS]` [Short RAD1 text runs](KNOBS.md#rad1-cpu-block-probes) with lazy plane reads | DIAG. [Qwen3.8 Flash-Next](../../tests/test-rad1-flashnext.cpp) and [Mistral 5 Nano](../../tests/test-rad1-mistral5-blocks.cpp) GGML CPU graphs, optional weight caches, synthetic CTests, local greedy runs and pinned operator comparisons. No loader or server changes. |
+| 0615 | `[TAG_RAD1_GPU]` [Optional gfx1151 block tests](KNOBS.md#rad1-hip-block-probes) | DIAG. Standalone [Flash-Next](../../tests/rad1-flashnext-hip.hip) and [Mistral 5 Nano](../../tests/rad1-mistral5-blocks-hip.hip) HIP graphs. CPU routing and cache fixtures, short CPU comparisons of block outputs, state, expert selection and logits, and repeat hashes. No changes to the runtime, GGUF or server defaults. |

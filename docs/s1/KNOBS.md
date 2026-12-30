@@ -183,6 +183,99 @@ Retain the [Apache-2.0 license](../../deploy/radiance/port/LICENSE),
 [notices](../../deploy/radiance/port/NOTICE) and [GGML attribution](../../deploy/radiance/port/LICENSE.ggml)
 with redistributed adaptations. The surrounding fork retains its MIT license.
 
+## RAD1 HIP block probes
+
+`[TAG_RAD1_GPU]` DIAG 0615 adds standalone executables for the two
+[0614 checkpoints](#rad1-cpu-block-probes). GGML CPU custom nodes dispatch
+HIP kernels on one stream. These tests run one sequence of token IDs with
+greedy decoding. They add no GGML GPU backend, model loader or server path.
+The regular CPU build needs no ROCm SDK and gains a Flash-Next routing and
+cache fixture. The HIP tests stay outside CMake and CTest.
+
+Use the Linux SDK described [above](#optional-gfx1151-tests) and a shared
+CPU build with the built-in GGML backend. The scripts need no Radiance
+checkout. They compile offline, install into `build/bin` and print SHA-256
+digests. Both use `c++` for C++17 host sources and the SDK compiler
+`clang++ -x hip --offload-arch=gfx1151` for HIP. Both set `-O3 -ffp-contract=off`.
+Flash-Next adds `-fno-fast-math -DRAD1_FLASHNEXT_HIP=1` and uses C++20
+for HIP. Mistral uses `-DRAD1_M5_GPU` and C++17 for both. The 0614 CMake
+targets set `-ffp-contract=off` on GNU and Clang outside MSVC mode.
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+    -DLLAMA_BUILD_TESTS=ON -DLLAMA_USE_SYSTEM_GGML=OFF -DGGML_CPU=ON \
+    -DGGML_BACKEND_DL=OFF -DGGML_HIP=OFF -DGGML_VULKAN=OFF -DGGML_CUDA=OFF
+cmake --build build -j2 --target test-rad1 test-rad1-qwen38 test-rad1-mistral5 \
+    test-rad1-flashnext test-rad1-mistral5-blocks test-gguf
+ctest --test-dir build -R '^(test-rad1.*|test-gguf)$' --output-on-failure
+bash tests/rad1-flashnext-hip.sh "$ROCM_PATH" build
+bash tests/rad1-mistral5-blocks-hip.sh "$ROCM_PATH" build
+```
+
+Use reviewed binaries, local model files and the same libraries for every
+run. `--plan` reads the catalog and checks the requested HIP allocation
+budget before device initialization. Allow extra memory for the driver,
+host buffers, page cache and CPU comparisons.
+
+```bash
+libs="$PWD/build/bin:$ROCM_PATH/lib"
+qwen=build/bin/test-rad1-flashnext-hip
+mistral=build/bin/test-rad1-mistral5-blocks-hip
+qwen_args=(--ids 760,6511,314,6124,369 --generate 3 "$QWEN_RAD")
+mistral_args=("$MISTRAL_RAD" 1,2599,9056,1398,14756,1460 6)
+LD_LIBRARY_PATH="$libs" "$qwen" --plan "${qwen_args[@]}"
+LD_LIBRARY_PATH="$libs" "$mistral" --plan "${mistral_args[@]}"
+```
+
+Run the following examples **only in an authorized exclusive GPU window**
+on idle gfx1151 wave32 hardware, under the host GPU lock, memory and time
+limits. Run one command at a time. Repeat `--plan` with the same options
+after changing the model, depth, cache or sequence length.
+
+```bash
+LD_LIBRARY_PATH="$libs" "$qwen" --check --repeat 1 "${qwen_args[@]}"
+LD_LIBRARY_PATH="$libs" "$mistral" --check --repeat 1 "${mistral_args[@]}"
+LD_LIBRARY_PATH="$libs" "$qwen" --repeat 4 "${qwen_args[@]}"
+LD_LIBRARY_PATH="$libs" "$mistral" --repeat 4 "${mistral_args[@]}"
+```
+
+| Command | Scope and device allocation caps |
+|---|---|
+| `test-rad1-flashnext-hip [OPTIONS] FILE` | `--layers 1..48`, `--ids i,j,...` (up to 64), `--generate N`. Dense QSA through 2,050 positions. `--cache-pairs 10..4096` defaults to 128 packed expert pairs. Up to 128 pairs the cap is 768 MiB for one layer and 5 GiB otherwise. Larger caches have a 15 GiB cap. |
+| `test-rad1-mistral5-blocks-hip [OPTIONS] FILE [IDS [COUNT [DEPTH]]]` | Depth 1..40, one token at a time, dense SDSA through 2,048 positions. `--cache-mib 32..10240` defaults to 768 MiB for MXFP4 pairs. Total caps are 256 MiB for one block, 5,400 MiB through the default cache size and 15 GiB above it. Without arguments this binary runs synthetic tests **on the GPU**. |
+
+Positions count prompt tokens plus predictions minus one. Partial stacks
+require one prediction and return residual diagnostics. For a one-block
+smoke test, replace the example arguments with
+`--layers 1 --ids 9419,0 --generate 1 "$QWEN_RAD"` or `"$MISTRAL_RAD" 1 1 1`.
+For larger caches, insert `--cache-pairs 3584` or `--cache-mib 10240`
+before the model arguments.
+
+At full depth, `--resident` replaces the cache option and loads all expert
+pairs. Reserve a separate authorized maintenance window with other models
+unloaded for this mode. Flash-Next caps allocations at 68 GiB and still reads token and
+PLE rows on the host. Mistral caps them at 58 GiB and loads token embeddings.
+
+`--check` compares with the 0614 CPU graph. Flash-Next checks finite numeric
+equality after each chunk on the first run, including the last residual
+row per layer, routes, recurrent state, KV, PLE and outputs. Mistral checks
+bytes per token on each run, including block streams, GDP, SDSA, routes
+and emitted logits. `--repeat 1..32` resets sequence state, retains weights
+and checks repeat hashes. Time separate runs without `--check`. TTFT excludes
+setup, includes the first output projection and greedy pick, and includes
+reset only for Flash-Next. Prompt throughput excludes the projection and
+pick. Decode counts subsequent steps. These figures cover short offline
+runs only. They exclude tokenization, chat templates and request handling.
+
+The HIP adaptations use Radiance `9de96b5faed138c869a36611e8f269d229454c4c`,
+Copyright 2026 Deadcode and the radiance contributors. Sources include
+`arch/qwen4exp_fp8`, `arch/mistrallarge5`, `libref`, `libhalo` and
+`kernelcommon/rad_gpu_fwht_gfx11.h`. The [Flash-Next](../../tests/rad1-flashnext-hip.hip)
+and [Mistral](../../tests/rad1-mistral5-device.h) headers list the kernels.
+Keep the [Apache-2.0 license](../../deploy/radiance/port/LICENSE),
+[notices](../../deploy/radiance/port/NOTICE) and [GGML attribution](../../deploy/radiance/port/LICENSE.ggml)
+with these adaptations. The surrounding fork retains its MIT license.
+
 ## v83 and v84
 
 | Control | Default and scope |

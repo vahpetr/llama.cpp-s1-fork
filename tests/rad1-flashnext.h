@@ -29,6 +29,10 @@ using mixer_cache = std::array<packed_rows<uint16_t>, 2>;
 
 struct session {
     const rad1_reader & reader;
+#ifdef RAD1_FLASHNEXT_HIP
+    // [TAG_RAD1_GPU] Last row after each block, only in the HIP comparator.
+    std::vector<floats> checkpoints;
+#endif
     std::vector<int> tokens;
     std::vector<layer_state> state;
     std::vector<std::unique_ptr<weights>> cache;
@@ -49,6 +53,14 @@ struct session {
     floats forward(const std::vector<int> & ids, bool trace);
     bool same_state(const session & other) const;
 };
+
+#ifdef RAD1_FLASHNEXT_HIP
+void validate_plain(const rad1_matrix & m, std::initializer_list<uint64_t> dims);
+void validate_affine(const rad1_matrix & m, std::initializer_list<uint64_t> dims,
+                     uint32_t type, size_t group, bool rotate);
+floats ple_row(const rad1_reader & reader, const std::vector<int> & ids, size_t pos);
+head_cache head_tile(const rad1_reader & reader, size_t start, size_t n);
+#endif
 
 void check_model(const rad1_reader & reader);
 void check_protected(const rad1_reader & reader);

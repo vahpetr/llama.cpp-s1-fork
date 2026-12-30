@@ -521,6 +521,9 @@ struct sparse {
     static_assert(sizeof(kv) == 528 && sizeof(fp8<128>) == 132);
     std::vector<kv> cache;
     std::vector<fp8<128>> index;
+#ifdef RAD1_M5_GPU
+    row latest_scores;
+#endif
 
     row step(const row & qkv, const row & iq, const row & ik, const float * gate) {
         kv item;
@@ -551,6 +554,9 @@ struct sparse {
         }
 #ifdef RAD1_M5_BLOCK_REFERENCE
         oracle::indexer(iq,ik,gate,index.data(),scores);
+#endif
+#ifdef RAD1_M5_GPU
+        latest_scores = scores;
 #endif
         const auto ids = slots(std::move(scores));
         row out(4096);
@@ -713,6 +719,9 @@ struct weights {
     std::map<string,rad1_matrix> retained;
     uint64_t bytes_read = 0;
     size_t expert_calls = 0;
+#ifdef RAD1_M5_GPU
+    route latest_route{};
+#endif
 
     // The catalog has already checked bounds and plane sizes. Require the
     // exact model-specific encoding before interpreting any byte.
@@ -812,6 +821,9 @@ struct weights {
     row routed(const string & base, const row & x) {
         const auto router = linear(base+"glm_router", x, experts, plain, true);
         const auto route = select(router, vector(base+"glm_router.correction",experts,0,f32));
+#ifdef RAD1_M5_GPU
+        latest_route = route;
+#endif
         const auto latent = linear(base+"ffn_latent_in", x, 768);
         row sum(768);
 #ifdef RAD1_M5_BLOCK_REFERENCE
@@ -961,6 +973,41 @@ void contract(const rad1_reader & f) {
 
 } // namespace
 
+#ifdef RAD1_M5_GPU
+// [TAG_RAD1_GPU] Use exactly the CPU geometry and encoding checks before
+// allocating device memory. Only the optional diagnostic builds this bridge.
+const char * gpu_pattern(const rad1_reader & reader) {
+    contract(reader);
+    return pattern;
+}
+
+void gpu_validate(const rad1_reader & reader, const string & name, encoding fmt, size_t n, size_t k) {
+    const weights w{reader,false,trunk_cache::none,false,nullptr,{}};
+    switch (fmt) {
+        case encoding::bf16: return w.check(name,weights::plain,n,k);
+        case encoding::f32: return w.check(name,weights::f32,n,k);
+        case encoding::fwht: return w.check(name,weights::had,n,k);
+        case encoding::mx4: return w.check(name,weights::mx,n,k);
+        case encoding::logits: return w.check(name,weights::head,n,k);
+    }
+    throw std::invalid_argument("invalid Mistral GPU encoding");
+}
+
+// BF16 input and BF16 output allow an exact lookup of the CPU libm clamp.
+row gpu_activation_table() {
+    row table;
+    for (bool routed : {false,true}) {
+        row x(65536);
+        for (size_t j = 0; j < x.size(); ++j) {
+            x[j] = from_bits(uint32_t(j)<<16);
+        }
+        relu2(x,routed);
+        table.insert(table.end(),x.begin(),x.end());
+    }
+    return table;
+}
+#endif
+
 struct session::impl {
     weights w;
     std::vector<std::unique_ptr<block>> layers;
@@ -998,6 +1045,25 @@ struct session::impl {
         result r;
         for (const auto & l : layers) {
             current = l->graph.run(current);
+#ifdef RAD1_M5_GPU
+            r.trace.emplace_back();
+            auto & t = r.trace.back();
+            t.streams.assign(current,current+wide);
+            if (l->ffn == 'E') {
+                t.routes.assign(w.latest_route.id.begin(),w.latest_route.id.end());
+                t.probabilities.assign(w.latest_route.weight.begin(),w.latest_route.weight.end());
+            }
+            if (l->mixer == 'M') {
+                t.state = l->gdp.state;
+                t.conv = l->gdp.conv;
+            } else {
+                t.scores = l->sdsa.latest_scores;
+                const auto * a = reinterpret_cast<const uint8_t *>(l->sdsa.cache.data());
+                const auto * b = reinterpret_cast<const uint8_t *>(l->sdsa.index.data());
+                t.kv.assign(a,a+l->sdsa.cache.size()*528);
+                t.index.assign(b,b+l->sdsa.index.size()*132);
+            }
+#endif
             if (l->mixer == 'M') {
                 ++r.states;
             } else {

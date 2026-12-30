@@ -1,10 +1,12 @@
 // [TAG_RAD1_BLOCKS] DIAG 0614. Offline token-ID prompt, greedy decode, CPU only.
 #include "rad1-flashnext.h"
+#include "rad1-flashnext-cache.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 
@@ -32,6 +34,76 @@ int number(const std::string & s) {
     return std::stoi(s);
 }
 
+// [TAG_RAD1_GPU] The HIP controller shares these exact index calculations.
+// Exercise all-equal BF16 logits, ties across waves, and reversed ordering.
+void route_fixture() {
+    constexpr int choices = 512, top = 10;
+    for (int pattern : {0,1,2}) {
+        std::array<float,choices> scores{};
+        std::array<int,choices> order;
+        std::iota(order.begin(),order.end(),0);
+        for (int i = 0; i < choices; ++i) {
+            scores[i] = pattern == 0 ? 1.f : pattern == 1 ? float(i%37-18) : float(i);
+        }
+        std::stable_sort(order.begin(),order.end(),[&](int a, int b) { return scores[a] > scores[b]; });
+        for (int i = 0; i < choices; ++i) {
+            require(router_rank(scores.data(),choices,order[i],top) == std::min(i,top), "unstable rank");
+        }
+    }
+
+    // Independent slot contents. All ten pointers must remain valid until
+    // the whole route is acquired, including at the minimum cache size.
+    for (int count : {10,128,3584}) {
+        pair_cache cache(count,layers,choices,top,5);
+        std::vector<int> contents(count,-1);
+        for (int pass = 0; pass < 2; ++pass) {
+            int hits = 0;
+            for (int l = 0; l < layers; ++l) {
+                cache.begin_layer();
+                for (int token : {0,1,2,3,0}) {
+                    std::array<int,top> slots;
+                    const int base = l*choices+choices-(token+1)*top;
+                    for (int i = 0; i < top; ++i) {
+                        const auto r = cache.acquire(base+i);
+                        require(r.index >= 0 && r.index < count, "invalid expert cache index");
+                        require(r.hit == (contents[r.index] == base+i), "stale expert cache hit");
+                        hits += r.hit;
+                        contents[r.index] = base+i;
+                        slots[i] = r.index;
+                    }
+                    for (int i = 0; i < top; ++i) {
+                        require(contents[slots[i]] == base+i, "evicted active expert");
+                    }
+                }
+            }
+            if (count == 10) {
+                require(!hits,"unexpected reuse after eviction");
+            } else if (pass == 0) {
+                require(hits == layers*top,"missed repeated prompt route");
+            } else if (count == 128) {
+                require(hits > layers*top,"hot entries lost on cyclic sweep");
+            } else {
+                require(hits == layers*top*5,"unexpected warm miss");
+            }
+        }
+    }
+    // Two hot slots and ten scratch slots. A second visit promotes 10 and
+    // 11 above one-off keys. Equal-frequency 12..19 stay in scratch.
+    pair_cache small(12,layers,choices,top,1);
+    auto visit = [&](int base) {
+        small.begin_layer();
+        int hits = 0;
+        for (int i = 0; i < top; ++i) {
+            hits += small.acquire(base+i).hit;
+        }
+        return hits;
+    };
+    for (int base : {0,10,20,10,30}) {
+        require(visit(base) == 0,"unexpected hit on cold promotion");
+    }
+    require(visit(10) == 2,"failed to retain hot keys");
+}
+
 void report(int step, const rad1_reader & reader, int id, const floats & logits) {
     std::printf("step=%d id=%d logit=%.8g logits_hash=%016llx piece=\"", step, id, logits[id],
                 (unsigned long long)fingerprint(logits));
@@ -50,6 +122,7 @@ void report(int step, const rad1_reader & reader, int id, const floats & logits)
 int main(int argc, char ** argv) try {
     if (argc == 1) {
         flashnext_fixture();
+        route_fixture();
         std::puts("Flash-Next CPU fixture passed");
         return 0;
     }

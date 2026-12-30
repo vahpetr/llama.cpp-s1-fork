@@ -1,0 +1,97 @@
+// [TAG_RAD1_GPU] DIAG 0615. Host policy for bounded Flash-Next expert pairs.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+namespace q38 {
+
+// Every finite BF16 router vector has exactly one ID at each rank.
+// Count better IDs independently, preserving the reference's tie break.
+#if defined(__HIP__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline int router_rank(const float * logits, int count, int i, int top) {
+    int rank = 0;
+    const float x = logits[i];
+    for (int j = 0; j < count && rank < top; ++j) {
+        rank += logits[j] > x || (logits[j] == x && j < i);
+    }
+    return rank;
+}
+
+struct pair_cache {
+    struct result {
+        int index;
+        bool hit;
+    };
+
+    // At 128 slots, a 48-layer LRU sweep evicts every packed pair before
+    // its next use on decode. Instead, keep frequently reused keys
+    // plus an LRU window of at least one route for the rest. The latter
+    // can cover all visits to one layer on short, layer-major prompts.
+    pair_cache(int slots, int layers, int choices, int top, int prompt)
+        : entries(slots), index(layers*choices,-1), visits(layers*choices) {
+        if (slots < top || top <= 0 || !prompt) {
+            throw std::invalid_argument("insufficient expert pair slots");
+        }
+        if (slots < layers*top) {
+            hot = slots-std::min(top*prompt,std::max(top,slots/2));
+        }
+    }
+
+    // Pin admitted keys through the current layer. LRU cannot recycle a
+    // selected pointer before its use, since the window holds >= top keys.
+    void begin_layer() { pinned = stamp; }
+
+    result acquire(int key) {
+        int & here = index.at(key);
+        ++visits[key];
+        const bool hit = here >= 0;
+        if (!hit) {
+            int victim = -1;
+            uint32_t minimum = visits[key];
+            for (int i = 0; i < hot; ++i) {
+                const auto & e = entries[i];
+                if (e.key < 0) {
+                    victim = i;
+                    break;
+                }
+                if (e.used <= pinned && visits[e.key] < minimum) {
+                    minimum = visits[e.key];
+                    victim = i;
+                }
+            }
+            if (victim < 0) {
+                auto it = std::min_element(entries.begin()+hot,entries.end(),[](auto & a, auto & b) {
+                    return a.used < b.used;
+                });
+                victim = int(it-entries.begin());
+            }
+            auto & old = entries[victim];
+            if (old.key >= 0) {
+                index[old.key] = -1;
+            }
+            old.key = key;
+            here = victim;
+        }
+        entries[here].used = ++stamp;
+        return {here,hit};
+    }
+
+private:
+    struct slot {
+        int key = -1;
+        size_t used = 0;
+    };
+    std::vector<slot> entries;
+    std::vector<int> index;
+    std::vector<uint32_t> visits;
+    int hot = 0;
+    size_t stamp = 0, pinned = 0;
+};
+
+} // namespace q38

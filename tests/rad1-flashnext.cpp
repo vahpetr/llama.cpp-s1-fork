@@ -484,7 +484,7 @@ integers addresses(const std::vector<int> & ids, size_t pos, const integers & mu
     return rows;
 }
 
-void ple(bank & b, floats & h, floats & history, const std::vector<int> & ids, size_t pos) {
+floats ple_embedding(bank & b, const std::vector<int> & ids, size_t pos) {
     const auto rows = addresses(ids, pos, parameters(b, "ple_mult", 3),
                                parameters(b, "ple_vocab_sizes", 16), parameters(b, "ple_offsets", 16));
     const string name = b.prefix+"ple_ngram.weight";
@@ -499,6 +499,11 @@ void ple(bank & b, floats & h, floats & history, const std::vector<int> & ids, s
             x[i*160+j] = bf(fp8(row[j])*scale);
         }
     }
+    return x;
+}
+
+void ple(bank & b, floats & h, floats & history, const std::vector<int> & ids, size_t pos) {
+    const auto x = ple_embedding(b, ids, pos);
     const auto k = b.project("ple_key.weight", x, width);
     const auto v = b.project("ple_value.weight", x, hidden);
     const auto wk = b.vector("ple_norm_key.weight", width);
@@ -824,6 +829,35 @@ floats logits(session & live, const floats & h) {
 
 } // namespace
 
+#ifdef RAD1_FLASHNEXT_HIP
+// [TAG_RAD1_GPU] HIP staging uses the CPU reader's exact shape, recipe and
+// bounded row checks. Do not copy the full token or n-gram embedding table.
+void validate_plain(const rad1_matrix & m, std::initializer_list<uint64_t> dims) {
+    shape(m, dims);
+    plain(m);
+}
+
+void validate_affine(const rad1_matrix & m, std::initializer_list<uint64_t> dims,
+                     uint32_t type, size_t group, bool rotate) {
+    shape(m, dims);
+    affine(m, type, group, rotate);
+}
+
+floats ple_row(const rad1_reader & reader, const std::vector<int> & ids, size_t pos) {
+    bank b(reader, "blk.1.");
+    return ple_embedding(b, ids, pos);
+}
+
+head_cache head_tile(const rad1_reader & reader, size_t start, size_t n) {
+    require(n && n <= 8192 && start <= vocabulary-n, "invalid head window");
+    const auto codes = reader.slice("output.weight", 0, start*hidden, n*hidden);
+    const auto scales = reader.slice("output.weight", 1, start*hidden/64, n*hidden/64);
+    head_cache cache{std::vector<int8_t>(n*hidden), floats(n*hidden/128)};
+    pack_rows(cache, codes, scales, 0, n, hidden, 128);
+    return cache;
+}
+#endif
+
 uint64_t fingerprint(const floats & v) {
     uint64_t hash = 14695981039346656037ull;
     for (float f : v) {
@@ -1030,6 +1064,10 @@ floats session::forward(const std::vector<int> & ids, bool trace) {
     mixer_pack_seconds = 0;
     for (; l < int(state.size()); ++l) {
         h = graph.run(h);
+#ifdef RAD1_FLASHNEXT_HIP
+        checkpoints.resize(state.size());
+        checkpoints[l].assign(h+(batch-1)*width, h+batch*width);
+#endif
         route_hash = route_hash*521u+state[l].routes;
         if (trace) {
             std::printf("layer=%d %s pos=%zu residual=%016llx routes=%016llx\n", l,
