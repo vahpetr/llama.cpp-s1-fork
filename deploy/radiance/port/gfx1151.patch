@@ -1,0 +1,1116 @@
+diff --git a/libgg1151/decode.h b/libgg1151/decode.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..96a30c0531e3c5401945ebd0f092c73f2ced3be3
+--- /dev/null
++++ b/libgg1151/decode.h
+@@ -0,0 +1,118 @@
++// SPDX-License-Identifier: Apache-2.0
++// The plane -> native block layouts are libr4d's. Decode the same groups of
++// eight as libquant/lq_ggml_dequant.cpp without allocating a dense weight row.
++#pragma once
++#include <cstdint>
++#ifdef __HIPCC__
++#define GG_FN __device__ __forceinline__
++#define GG_BOTH __host__ __device__
++#define GG_TABLE static __device__ __constant__
++#else
++#define GG_FN inline
++#define GG_BOTH
++#define GG_TABLE static constexpr
++#endif
++
++namespace gg1151 {
++#include "gg1151_tables.inc"
++enum Format { I2, I3, Q5, Q6, Q8, I4, Float };
++GG_BOTH constexpr int block(Format f) { return f == Float ? 1 : (f == Q8 || f == I4) ? 32 : 256; }
++GG_BOTH constexpr int bytes(Format f) {
++    switch (f) {
++    case I2: return 66;
++    case I3: return 98;
++    case Q5: return 176;
++    case Q6: return 210;
++    case Q8: return 34;
++    case I4: return 18;
++    case Float: return 4;
++    }
++    return 0;
++}
++struct Type { const char *name; Format fmt; int ggml; };
++constexpr Type types[] = {{"iq2_xxs", I2, 16}, {"iq3_xxs", I3, 18}, {"q5_K", Q5, 13},
++                          {"q6_K", Q6, 14}, {"q8_0", Q8, 8}, {"iq4_nl", I4, 20}};
++
++GG_FN float half_scale(const uint8_t* src) {
++    _Float16 x;
++    __builtin_memcpy(&x, src, 2);
++    return static_cast<float>(x);
++}
++GG_FN float widen(uint16_t x) {
++    return __builtin_bit_cast(float, (uint32_t(x) << 16));
++}
++GG_FN uint16_t bf16(float x) {
++    uint32_t u = __builtin_bit_cast(uint32_t, x);
++    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
++}
++struct Group {
++    int value[8];
++    float scale, bias;
++    GG_FN float weight(int i) const { return scale * float(value[i]) + bias; }
++};
++
++// k is a multiple of eight. Each component of value is an exact BF16 integer.
++// Keeping the floating scale separate avoids rounding dequantized weights to
++// BF16 before the dot. Q5_K has a second term, bias times the activation sum.
++template<Format F>
++GG_FN Group decode(const uint8_t* row, int k) {
++    static_assert(F != Float);
++    constexpr int width = block(F);
++    const uint8_t* q = row + int64_t(k / width) * bytes(F);
++    const int t = k % width;
++    Group out;
++    out.bias = 0;
++    if constexpr (F == I2 || F == I3) {
++        const int group = t / 32, unit = t / 8 % 4;
++        const uint8_t* p = q + 2;
++        uint32_t bits;
++        __builtin_memcpy(&bits, p + (F == I2 ? group * 8 + 4 : 64 + group * 4), 4);
++        out.scale = half_scale(q) * (0.5f + float(bits >> 28)) * (F == I2 ? 0.25f : 0.5f);
++        const uint32_t sign7 = (bits >> (7 * unit)) & 127;
++        const uint32_t signs = sign7 | ((__builtin_popcount(sign7) & 1) << 7);
++        uint64_t grid;
++        if constexpr (F == I2) {
++            grid = iq2xxs_grid[p[group * 8 + unit]];
++        } else {
++            grid = iq3xxs_grid[p[t / 4]] | (uint64_t(iq3xxs_grid[p[t / 4 + 1]]) << 32);
++        }
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const int v = int((grid >> (8 * j)) & 255);
++            out.value[j] = signs & (1u << j) ? -v : v;
++        }
++    } else if constexpr (F == Q6) {
++        out.scale = half_scale(q + 208) * float(int8_t(q[192 + t / 16]));
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const int b = t + j;
++            const int lo = (q[b / 128 * 64 + b % 64] >> (4 * (b / 64 % 2))) & 15;
++            const int hi = (q[128 + b / 128 * 32 + b % 32] >> (2 * (b / 32 % 4))) & 3;
++            out.value[j] = lo + (hi << 4) - 32;
++        }
++    } else if constexpr (F == Q5) {
++        const int g = t / 32;
++        const uint8_t* s = q + 4;
++        const int sc = g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
++        const int mn = g < 4 ? s[g+4] & 63 : (s[g+4] >> 4) | ((s[g] >> 6) << 4);
++        out.scale = half_scale(q) * float(sc);
++        out.bias = -half_scale(q + 2) * float(mn);
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const int l = t % 32 + j;
++            const int lo = (q[48 + (g / 2) * 32 + l] >> ((g & 1) * 4)) & 15;
++            out.value[j] = lo + (((q[16 + l] >> g) & 1) << 4);
++        }
++    } else {
++        out.scale = half_scale(q);
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            if constexpr (F == I4)
++                out.value[j] = kvalues_iq4nl[(q[2 + t % 16 + j] >> (4 * (t / 16))) & 15];
++            else
++                out.value[j] = int8_t(q[2 + t + j]);
++        }
++    }
++    return out;
++}
++} // namespace gg1151
+diff --git a/libgg1151/dispatch.h b/libgg1151/dispatch.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..11d77018470d91b74c799940eaf8567a06afaf47
+--- /dev/null
++++ b/libgg1151/dispatch.h
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "rad_abi.h"
++#include <cstdint>
++
++namespace gg1151 {
++enum Op { Dense, Experts, Logits, Embed };
++
++struct Job {
++    const uint16_t *x;
++    const uint8_t *w;
++    const int32_t *ids, *offset;
++    void *y;
++    int64_t x_pitch, w_pitch, e_pitch, y_pitch, vocab_offset;
++    int rows, input_rows, n, k, experts, top_k;
++    float mult;
++    bool table, sorted, logits;
++};
++int launch(const Job& j, int format, Op op, RadStream stream);
++} // namespace gg1151
+diff --git a/libgg1151/exports.map b/libgg1151/exports.map
+new file mode 100644
+index 0000000000000000000000000000000000000000..677c59413d0fb8cbf5d9bbc4005f0a45b0d6cf0b
+--- /dev/null
++++ b/libgg1151/exports.map
+@@ -0,0 +1,4 @@
++{
++    global: rad_plugin_*; rad_kernel_*;
++    local: *;
++};
+diff --git a/libgg1151/launch.hip b/libgg1151/launch.hip
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef7a5b6901fa1f5cde673f0ec8271c1e51aae2ff
+--- /dev/null
++++ b/libgg1151/launch.hip
+@@ -0,0 +1,295 @@
++// SPDX-License-Identifier: Apache-2.0
++// gfx1151. Each wave streams native GGML blocks. The only intermediate weight
++// fragments are in registers, including the expert-table path.
++#include <hip/hip_runtime.h>
++#include "decode.h"
++#include "dispatch.h"
++#include "selected.h"
++
++#if defined(__HIP_DEVICE_COMPILE__) && (!defined(__gfx1151__) || (defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32))
++#error Build this plugin for gfx1151 wave32 only.
++#endif
++
++namespace gg1151 {
++using Vec16 = short __attribute__((ext_vector_type(16)));
++using Acc = float __attribute__((ext_vector_type(8)));
++constexpr int waves = 4;
++constexpr int span = 16;
++
++GG_FN int expert(const Job& j, int m) {
++    if (!j.experts) return 0;
++    if (m < j.offset[0] || m >= j.offset[j.experts]) return -1;
++    int lo = 0, hi = j.experts;
++    while (lo + 1 < hi) {
++        const int mid = (lo + hi) / 2;
++        if (j.offset[mid] <= m) lo = mid;
++        else hi = mid;
++    }
++    return lo;
++}
++GG_FN int input_row(const Job& j, int m) {
++    if (!j.experts) return m;
++    const int idx = j.ids[m];
++    if (idx < 0) return -1;
++    const int row = j.sorted ? m : idx / j.top_k;
++    return row < j.input_rows ? row : -1;
++}
++GG_FN const uint8_t* weight(const Job& j, int e, int n) {
++    auto base = j.table ? reinterpret_cast<const uint8_t* const*>(j.w)[e] : j.w + e*j.e_pitch;
++    return base ? base + n*j.w_pitch : nullptr;
++}
++GG_FN void store(const Job& j, int m, int n, float y) {
++    const auto at = m*j.y_pitch + n;
++    if (j.logits) static_cast<float*>(j.y)[at] = y;
++    else static_cast<uint16_t*>(j.y)[at] = bf16(y);
++}
++
++// One wave per output. A lane owns eight adjacent K-values and reads each
++// IQ group index once. Keep Float for the ABI's logical rad-kbench operands.
++template<Format F>
++__global__ __launch_bounds__(128) void gemv(Job j) {
++    const int lane = threadIdx.x, n = blockIdx.x * waves + threadIdx.y;
++    const int m = blockIdx.y;
++    if (n >= j.n) return;
++    const int r = input_row(j, m);
++    if (r < 0) {
++        if (lane == 0) store(j,m,n,0);
++        return;
++    }
++    const int e = expert(j, m);
++    if (e < 0) return; // positive slot outside the expert slice, as in libref
++    const auto* w = weight(j,e,n);
++    // A missing entry is outside the ABI. Match the tiled path defensively
++    // rather than exposing the previous contents of an output allocation.
++    if (!w) {
++        if (lane == 0) store(j,m,n,0);
++        return;
++    }
++    const auto* x = j.x + r*j.x_pitch;
++    float sum = 0;
++    for (int k = 8*lane; k < j.k; k += 256) {
++        uint16_t a[8];
++        __builtin_memcpy(a,x+k,sizeof(a));
++        if constexpr (F == Float) {
++#pragma unroll
++            for (int i=0; i<8; ++i) sum += widen(a[i]) * reinterpret_cast<const float*>(w)[k+i];
++        } else {
++            const Group g = decode<F>(w,k);
++#pragma unroll
++            for (int i=0; i<8; ++i) sum += widen(a[i]) * g.weight(i);
++        }
++    }
++#pragma unroll
++    for (int i=16; i>0; i/=2) sum += __shfl_xor(sum,i,32);
++    if (lane == 0) store(j,m,n,sum);
++}
++
++// Wave32 gfx11, unlike gfx12: the 16 inputs of row/column L%16 are repeated
++// in both halves. Register i of lane L is output [2*i+L/16, L%16]. Integer
++// grids fit BF16 exactly. Scale the FP32 partial *after* WMMA. For Q5_K the
++// zero-point correction uses the sum of the same sixteen activation values.
++template<Format F>
++__global__ __launch_bounds__(128) void wmma16(Job j) {
++    const int lane = threadIdx.x;
++    const int n0 = (blockIdx.x * waves + threadIdx.y) * span;
++    if (n0 >= j.n) return;
++    const int col = n0 + (lane & 15);
++    const int start = blockIdx.y * span;
++    const int stop = min(start + span, j.rows);
++    // Each 16-row stripe is split at every expert boundary. No padding
++    // writes to another expert, including for repeated or empty offsets.
++    for (int m = start; m < stop;) {
++        const int e = expert(j,m);
++        if (e < 0) {
++            if (j.ids[m] < 0 && col < j.n && lane < 16) store(j,m,col,0);
++            ++m;
++            continue;
++        }
++        const int end = j.experts ? min(stop,j.offset[e+1]) : stop;
++        if (end <= m) return;
++        const int arow = m + (lane & 15);
++        const int r = arow < end ? input_row(j,arow) : -1;
++        const auto* x = j.x + int64_t(max(r,0))*j.x_pitch;
++        const auto* w = weight(j,e,min(col,j.n-1));
++        Acc sum{};
++        if (w) {
++            for (int k=0; k<j.k; k+=span) {
++                Vec16 a{}, b;
++                if (r>=0) __builtin_memcpy(&a,x+k,sizeof(a));
++                const Group g0 = decode<F>(w,k), g1 = decode<F>(w,k+8);
++#pragma unroll
++                for (int t=0; t<8; ++t) {
++                    // All levels are integers in [-128,127], already exactly representable.
++                    b[t] = short(__builtin_bit_cast(uint32_t, float(g0.value[t]))>>16);
++                    b[t+8] = short(__builtin_bit_cast(uint32_t, float(g1.value[t]))>>16);
++                }
++                const Acc dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,Acc{});
++                float ax=0;
++                if constexpr (F==Q5) {
++#pragma unroll
++                    for (int i=0; i<16; ++i) ax += widen(uint16_t(a[i]));
++                }
++#pragma unroll
++                for (int i=0; i<8; ++i) {
++                    sum[i] = __builtin_fmaf(dot[i],g0.scale,sum[i]);
++                    if constexpr (F==Q5) {
++                        const float row_sum = __shfl(ax, 2*i+(lane>>4),32);
++                        sum[i] = __builtin_fmaf(row_sum,g0.bias,sum[i]);
++                    }
++                }
++            }
++        }
++#pragma unroll
++        for (int i=0; i<8; ++i) {
++            const int out=m+2*i+(lane>>4);
++            if (out<end && col<j.n) store(j,out,col,sum[i]);
++        }
++        m = end;
++    }
++}
++
++template<Format F>
++__global__ __launch_bounds__(128) void gather(Job j) {
++    const int m=blockIdx.y;
++    const int k=(blockIdx.x*blockDim.x+threadIdx.x)*8;
++    if (k>=j.k) return;
++    const int64_t id=int64_t(j.ids[m])-j.vocab_offset;
++    uint16_t y[8]{};
++    if (id>=0 && id<j.n) {
++        const auto* w = j.w + id*j.w_pitch;
++        if constexpr (F == Float) {
++#pragma unroll
++            for (int i=0; i<8; ++i) y[i]=bf16(reinterpret_cast<const float*>(w)[k+i]*j.mult);
++        } else {
++            const Group g=decode<F>(w,k);
++#pragma unroll
++            for (int i=0; i<8; ++i) y[i]=bf16(g.weight(i)*j.mult);
++        }
++    }
++    __builtin_memcpy(static_cast<uint16_t*>(j.y)+m*j.y_pitch+k,y,sizeof(y));
++}
++
++// An opt-in pair. Reuse an activation fragment for two adjacent columns.
++// The K order, multiplies and reduction tree stay equal to gemv above.
++template<Format F>
++__global__ __launch_bounds__(128) void pair_gemv(Job j) {
++    const int lane=threadIdx.x, n=(blockIdx.x*waves+threadIdx.y)*2, m=blockIdx.y;
++    if (n>=j.n) return;
++    const int r=input_row(j,m);
++    if (r<0) {
++        if (lane==0) { store(j,m,n,0); store(j,m,n+1,0); }
++        return;
++    }
++    const int e=expert(j,m);
++    if (e<0) return;
++    const auto* w=weight(j,e,n);
++    const auto* x=j.x+r*j.x_pitch;
++    float sum[2]={};
++    if (w) {
++        for (int k=lane*8; k<j.k; k+=256) {
++            uint16_t a[8];
++            __builtin_memcpy(a,x+k,sizeof(a));
++#pragma unroll
++            for (int i=0; i<2; ++i) {
++                const Group g=decode<F>(w+i*j.w_pitch,k);
++#pragma unroll
++                for (int t=0; t<8; ++t) sum[i]+=widen(a[t])*g.weight(t);
++            }
++        }
++    }
++#pragma unroll
++    for (int i=0; i<2; ++i) {
++#pragma unroll
++        for (int h=16; h>0; h/=2) sum[i]+=__shfl_xor(sum[i],h,32);
++        if (lane==0) store(j,m,n+i,sum[i]);
++    }
++}
++
++// Two dense 16x16 tiles per wave. Keep the weight fragment in registers
++// for the second tile. Only full tiles use this launch.
++template<Format F>
++__global__ __launch_bounds__(128) void pair_wmma(Job j) {
++    const int lane=threadIdx.x, n0=(blockIdx.x*waves+threadIdx.y)*span;
++    if (n0>=j.n) return;
++    const int m=blockIdx.y*32, col=n0+(lane&15);
++    const auto* w=weight(j,0,col);
++    Acc sum[2]={};
++    for (int k=0; k<j.k; k+=span) {
++        const Group g0=decode<F>(w,k), g1=decode<F>(w,k+8);
++        Vec16 b;
++#pragma unroll
++        for (int t=0; t<8; ++t) {
++            b[t]=short(__builtin_bit_cast(uint32_t,float(g0.value[t]))>>16);
++            b[t+8]=short(__builtin_bit_cast(uint32_t,float(g1.value[t]))>>16);
++        }
++#pragma unroll
++        for (int q=0; q<2; ++q) {
++            Vec16 a;
++            const auto* x=j.x+(m+16*q+(lane&15))*j.x_pitch;
++            __builtin_memcpy(&a,x+k,sizeof(a));
++            const Acc dot=__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a,b,Acc{});
++            float ax=0;
++            if constexpr (F==Q5) {
++#pragma unroll
++                for (int t=0; t<16; ++t) ax+=widen(uint16_t(a[t]));
++            }
++#pragma unroll
++            for (int i=0; i<8; ++i) {
++                sum[q][i]=__builtin_fmaf(dot[i],g0.scale,sum[q][i]);
++                if constexpr (F==Q5) {
++                    const float row_sum=__shfl(ax,2*i+(lane>>4),32);
++                    sum[q][i]=__builtin_fmaf(row_sum,g0.bias,sum[q][i]);
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int q=0; q<2; ++q)
++#pragma unroll
++        for (int i=0; i<8; ++i) store(j,m+q*16+2*i+(lane>>4),col,sum[q][i]);
++}
++
++template<Format F>
++int issue(const Job& j, Op op, hipStream_t stream) {
++    if (op==Embed) {
++        if constexpr (F == Q6 || F == I4 || F == Float) {
++            gather<F><<<dim3((j.k+1023u)/1024u, j.rows),128,0,stream>>>(j);
++        } else return RAD_E_UNSUPPORTED;
++    } else {
++        const dim3 threads(32,waves);
++        if constexpr (F != Float && F != I4) {
++            const bool use_pair=selected(j,op,F);
++            if (use_pair && !j.experts && j.rows%32==0 && j.n%16==0) {
++                pair_wmma<F><<<dim3((j.n+63u)/64u,j.rows/32),threads,0,stream>>>(j);
++                return hipGetLastError()==hipSuccess ? RAD_OK : RAD_E_DEVICE;
++            }
++            // Few live rows per expert: streaming a single row avoids
++            // computing whole mostly-empty 16-row tiles during decode.
++            if (j.rows>=16 && j.rows>=j.experts*4) {
++                wmma16<F><<<dim3((j.n+63u)/64u,(j.rows+15u)/16u),threads,0,stream>>>(j);
++                return hipGetLastError()==hipSuccess ? RAD_OK : RAD_E_DEVICE;
++            }
++            if (use_pair && j.n%2==0) {
++                pair_gemv<F><<<dim3((j.n+7u)/8u,j.rows),threads,0,stream>>>(j);
++                return hipGetLastError()==hipSuccess ? RAD_OK : RAD_E_DEVICE;
++            }
++        }
++        gemv<F><<<dim3((j.n+3u)/4u,j.rows),threads,0,stream>>>(j);
++    }
++    return hipGetLastError()==hipSuccess ? RAD_OK : RAD_E_DEVICE;
++}
++
++int launch(const Job& j, int fmt, Op op, RadStream stream) {
++    auto s=static_cast<hipStream_t>(stream);
++    switch (fmt) {
++    case I2: return issue<I2>(j,op,s);
++    case I3: return issue<I3>(j,op,s);
++    case Q5: return issue<Q5>(j,op,s);
++    case Q6: return issue<Q6>(j,op,s);
++    case Q8: return issue<Q8>(j,op,s);
++    case I4: return issue<I4>(j,op,s);
++    case Float: return issue<Float>(j,op,s);
++    default: return RAD_E_DTYPE;
++    }
++}
++} // namespace gg1151
+diff --git a/libgg1151/plugin.cpp b/libgg1151/plugin.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7bd1fcfadd81171978d709461e309607393cfe9
+--- /dev/null
++++ b/libgg1151/plugin.cpp
+@@ -0,0 +1,179 @@
++// SPDX-License-Identifier: Apache-2.0
++// Standalone ABI plugin for Radiance 2.14. Reuse its native row formats and
++// operand specifications. No change to libr3d/libhalo or the architecture.
++#include "dispatch.h"
++#include "decode.h"
++#include "r4d_plugin.h"
++#include "rad_abi_layout.h"
++#include "rad_op_schemas.h"
++#include "rad_row_macros.h"
++#include "rad_gpu_shapes.h"
++#include <climits>
++#include <cstdio>
++#include <cstring>
++#include <dirent.h>
++#include <string>
++#include <unistd.h>
++
++static_assert(RAD_ABI_VERSION == 54, "audit changed Radiance ABI");
++namespace {
++using rad_gpu_shapes::opd;
++RadOpdDesc opd_idx(int64_t rows, int64_t width, int64_t limit,
++                   int64_t constant = -1, uint32_t flags = 0) {
++    return rad_gpu_shapes::opd_idx(rows, limit, constant, flags, width);
++}
++int64_t pi(const RadParam* p, int np, const char* k, int64_t dflt = 0) {
++    const auto* v = rad_param_find(p, np, k);
++    if (v && v->kind == RAD_P_RANGE) return v->ihi;
++    return rad_param_geti(p, np, k, dflt);
++}
++uint32_t dt_act(const RadParam*, int, const char*) { return RAD_BF16; }
++}
++#define R4D_PICK RAD_SHAPE_PICK
++#include "r4d_ds41_ggml_shapes.inc"
++#undef R4D_PICK
++
++namespace gg1151 {
++static bool idx(const RadTensor& t, int64_t len) {
++    return (t.dtype == RAD_I32 || t.dtype == RAD_U32) && rad_tensor_is_contiguous(&t)
++            && rad_tensor_numel(&t) >= len;
++}
++static bool matrix(const RadTensor& t, int cols, uint32_t dt) {
++    return t.rank == 2 && t.shape[0] > 0 && t.shape[0] <= INT_MAX && t.dtype == dt &&
++           t.shape[1] == cols && t.stride[1] == 1 && (t.shape[0] == 1 || t.stride[0] >= cols);
++}
++template<Op op>
++int bind(const RadArgs* a, RadStream s) {
++    constexpr bool moe = op == Experts, embed = op == Embed, vocab = embed || op == Logits;
++    if (!rad_args_have(a, moe ? 5 : 3)) return RAD_E_INVAL;
++    const auto &x = a->t[0], &w = a->t[1], &y = a->t[moe ? 4 : 2];
++    const auto* name = rad_args_gets(a, "type");
++    const Type* ty = nullptr;
++    for (const auto& t : types) if (name && !std::strcmp(name,t.name)) ty = &t;
++    if (!ty) return RAD_E_DTYPE;
++    const auto K = rad_args_geti_or(a, vocab ? "n_embd" : "K", 0);
++    const auto N = rad_args_geti_or(a, vocab ? "n_vocab" : "N", 0);
++    if (N < 1 || N > INT_MAX || K < 1 || K > INT_MAX || K % block(ty->fmt)) return RAD_E_SHAPE;
++    Job j{};
++    j.w = static_cast<const uint8_t*>(w.data);
++    j.y = y.data;
++    j.k = int(K); j.n = int(N);
++    j.logits = op == Logits;
++    if (w.rank != (moe ? 3 : 2) || w.shape[moe ? 1 : 0] != N) return RAD_E_SHAPE;
++    const int64_t row = K / block(ty->fmt) * bytes(ty->fmt);
++    if (w.dtype == RAD_U8) {
++        if (w.shape[w.rank-1] != K && w.shape[w.rank-1] != row) return RAD_E_SHAPE;
++        j.w_pitch = row; // Relayouted weights can still carry their logical [N,K] dimensions.
++        j.e_pitch = row * N;
++    } else if (w.dtype == RAD_F32) {
++        // rad-kbench supplies the logical float operand. It is never a packed weight.
++        if (w.shape[w.rank-1] != K || w.stride[w.rank-1] != 1 || w.stride[w.rank-2] < K)
++            return RAD_E_STRIDE;
++        j.w_pitch = w.stride[w.rank-2] * 4;
++        j.e_pitch = moe ? w.stride[0] * 4 : 0;
++    } else return RAD_E_DTYPE;
++    if constexpr (embed) {
++        long long m = 0;
++        j.y_pitch = r4d_rows_pitch(&y, K, &m);
++        j.vocab_offset = rad_args_geti_or(a, "vocab_offset", 0);
++        j.mult = float(r4d_getf(a, "mult", 1.0));
++        if (y.dtype != RAD_BF16 || j.y_pitch < K || m <= 0 || m > INT_MAX ||
++            x.dtype != RAD_I32 || !idx(x, m) || j.vocab_offset < 0) return RAD_E_SHAPE;
++        j.ids = static_cast<const int32_t*>(x.data);
++        j.rows = int(m);
++    } else {
++        if (!matrix(x, j.k, RAD_BF16) || !matrix(y, j.n, j.logits ? RAD_F32 : RAD_BF16)) return RAD_E_SHAPE;
++        j.x = static_cast<const uint16_t*>(x.data);
++        j.input_rows = int(x.shape[0]);
++        j.rows = moe ? int(y.shape[0]) : j.input_rows;
++        if (y.shape[0] < j.rows) return RAD_E_SHAPE;
++        j.x_pitch = j.input_rows == 1 ? K : x.stride[0];
++        j.y_pitch = j.rows == 1 ? N : y.stride[0];
++        if constexpr (moe) {
++            const auto ne = rad_args_geti_or(a, "n_expert", 0);
++            const auto top = rad_args_geti_or(a, "top_k", 0);
++            if (ne < 1 || ne > 1024 || w.shape[0] < ne || top < 1 || top > ne ||
++                !idx(a->t[2], j.rows) || !idx(a->t[3], ne+1)) return RAD_E_SHAPE;
++            const auto* order = rad_args_gets(a,"a_order");
++            j.sorted = order && !std::strcmp(order,"sorted");
++            if (order && !j.sorted && std::strcmp(order,"token")) return RAD_E_UNSUPPORTED;
++            j.experts = int(ne); j.top_k = int(top); j.table = w.stride[0] == 0;
++            j.ids = static_cast<const int32_t*>(a->t[2].data);
++            j.offset = static_cast<const int32_t*>(a->t[3].data);
++        }
++    }
++    return launch(j, w.dtype == RAD_F32 ? Float : ty->fmt, op, s);
++}
++
++// Scope the plugin to the six block types and four ops present in the
++// 1214 Uncensored RAD1. Every row supports the logical form for kbench too.
++static const RadConstraint dense[] = {
++    C_GE("M",1), C_GE("N",1), C_GE("K",256), C_DIV("K",256),
++    C_IN("type","q5_K q6_K"), C_IN("dtype","bf16")};
++static const RadConstraint dense32[] = {
++    C_GE("M",1), C_GE("N",1), C_GE("K",32), C_DIV("K",32),
++    C_IN("type","q8_0"), C_IN("dtype","bf16")};
++static const RadConstraint experts[] = {
++    C_GE("M",1), C_GE("N",1), C_GE("K",256), C_DIV("K",256),
++    C_GE("n_expert",1), C_LE("n_expert",1024), C_GE("top_k",1),
++    C_IN("a_order","token sorted"), C_IN("type","iq2_xxs iq3_xxs"), C_IN("dtype","bf16")};
++static const RadConstraint vocab[] = {
++    C_GE("M",1), C_GE("n_vocab",1), C_GE("n_embd",256), C_DIV("n_embd",256),
++    C_IN("type","q6_K"), C_IN("dtype","bf16")};
++static const RadConstraint engram[] = {
++    C_GE("M",1), C_GE("n_vocab",1), C_GE("n_embd",32), C_DIV("n_embd",32),
++    C_IN("type","iq4_nl"), C_IN("dtype","bf16")};
++#define GG_ROW(name, op, fam, kind, constraint, text) \
++    {name, #op, fam, text, "wave32 gfx1151", "BF16, GGML blocks or F32 logical form", \
++     RAD_DOMAIN_DEVICE, 50, ROW(constraint), NOTUNE, nullptr, nullptr, bind<kind>, nullptr, \
++     r4d_ds41_ggml_layout, r4d_ds41_ggml_relayout, r4d_shape_##op, r4d_ds41_ggml_unrelayout}
++static const RadKernelInfo rows[] = {
++    GG_ROW("gg1151_q56",gemm_nt_ggml,"gemm",Dense,dense,"Q5_K or Q6_K projection"),
++    GG_ROW("gg1151_q8",gemm_nt_ggml,"gemm",Dense,dense32,"Q8_0 projection"),
++    GG_ROW("gg1151_iq23",moe_gemm_ggml,"moe",Experts,experts,"Sorted IQ2_XXS or IQ3_XXS expert GEMM"),
++    GG_ROW("gg1151_head",logits_gemm_ggml,"vocab",Logits,vocab,"Q6_K logits with F32 output"),
++    GG_ROW("gg1151_embed",embed_lookup_ggml,"vocab",Embed,vocab,"Q6_K embedding"),
++    GG_ROW("gg1151_iq4",embed_lookup_ggml,"vocab",Embed,engram,"IQ4_NL embedding"),
++};
++#undef GG_ROW
++const RadKernelSchemaSubset& schemas() {
++    static const auto sub = rad_build_kernel_schema_subset(rows, NELEM(rows));
++    return sub;
++}
++} // namespace gg1151
++
++extern "C" uint32_t rad_plugin_abi_version() { return RAD_ABI_VERSION; }
++RAD_PLUGIN_ABI_LAYOUT_EXPORT
++extern "C" const RadPluginInfo* rad_plugin_info() {
++    static const RadPluginInfo info = {RAD_PLUGIN_KERNEL, "libgg1151", "0.1.0",
++        "Strix Halo wave32 native GGML weights for DeepSeek 4.1", "gfx1151"};
++    return &info;
++}
++extern "C" int rad_kernel_schema_count() { return gg1151::schemas().count; }
++extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
++    return i >= 0 && i < rad_kernel_schema_count() ? gg1151::schemas().items[i] : nullptr;
++}
++extern "C" int rad_kernel_count() { return NELEM(gg1151::rows); }
++extern "C" const RadKernelInfo* rad_kernel_at(int i) {
++    return i >= 0 && i < rad_kernel_count() ? &gg1151::rows[i] : nullptr;
++}
++extern "C" int rad_kernel_concurrent(int i) { return rad_kernel_at(i) != nullptr; }
++extern "C" int rad_plugin_open() {
++    // Match libr3d's KFD probe, restricted to gfx1151. Do not initialize HIP here.
++    if (access("/dev/kfd", R_OK|W_OK)) return RAD_E_UNSUPPORTED;
++    const std::string base = "/sys/class/kfd/kfd/topology/nodes";
++    DIR* dir = opendir(base.c_str());
++    if (!dir) return RAD_E_UNSUPPORTED;
++    bool found = false;
++    while (dirent* d = readdir(dir)) {
++        if (d->d_name[0] == '.') continue;
++        FILE* f = std::fopen((base+"/"+d->d_name+"/properties").c_str(),"r");
++        if (!f) continue;
++        char key[64]; unsigned long long value = 0;
++        while (std::fscanf(f,"%63s %llu",key,&value)==2)
++            if (!std::strcmp(key,"gfx_target_version") && value == 110501) found=true;
++        std::fclose(f);
++    }
++    closedir(dir);
++    return found ? RAD_OK : RAD_E_UNSUPPORTED;
++}
+diff --git a/libgg1151/selected.h b/libgg1151/selected.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce80b171e8affd70584e84fde0663b540a89a1cb
+--- /dev/null
++++ b/libgg1151/selected.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "dispatch.h"
++#include "decode.h"
++
++namespace gg1151 {
++// Paired device trial iWF0mseepd. Admit a shape only after 8/8 wins
++// and median speedup >1.08. All other jobs keep the original launch.
++inline constexpr bool selected(const Job& j, Op op, Format f) {
++    if (j.x_pitch!=j.k || j.y_pitch!=j.n || j.logits) return false;
++    if (op==Experts) {
++        if ((f!=I2 && f!=I3) || j.experts!=384 || j.top_k!=6 || !j.table ||
++            (j.rows!=6 && j.rows!=96)) return false;
++        return j.sorted ? j.input_rows==j.rows && j.n==5120 && j.k==2304
++                        : j.input_rows==j.rows/6 && j.n==4608 && j.k==5120;
++    }
++    if (op!=Dense || j.input_rows!=j.rows || j.experts || j.sorted || j.table) return false;
++    const bool pp=j.rows==32 || j.rows==128;
++    switch (f) {
++    case Q5: return (j.rows==1 || pp) && j.n==5120 && j.k==8192;
++    case Q6: return pp && ((j.n==5120 && j.k==8192) || (j.n==32768 && j.k==1280) ||
++                          (j.n==1024 && j.k==4096));
++    case Q8: return (j.rows==1 || j.rows==32) && j.n==4608 && j.k==5120;
++    default: return false;
++    }
++}
++} // namespace gg1151
+diff --git a/libgg1151/tables.py b/libgg1151/tables.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3593c256808e8c7252cacf4fa9bc811af9e4a66
+--- /dev/null
++++ b/libgg1151/tables.py
+@@ -0,0 +1,11 @@
++"""Use the pinned libquant tables for the HIP and host decoders alike."""
++from pathlib import Path
++import re
++import sys
++
++text = (Path(__file__).resolve().parents[1] / "libquant/lq_ggml_tables.cpp").read_text()
++with Path(sys.argv[1]).open("w") as out:
++    for name in ("iq2xxs_grid", "iq3xxs_grid", "kvalues_iq4nl"):
++        data, = re.findall(r"GGML_TABLE_BEGIN\((\w+), "+name+r", (\d+)\)(.*?)GGML_TABLE_END\(\)", text, re.S)
++        dtype, size, body = data
++        out.write(f"GG_TABLE {dtype} {name}[{size}] = {{{body}}};\n")
+diff --git a/libgg1151/test.cpp b/libgg1151/test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3697cee57c65407947ee0701fe8bb369102d4cc
+--- /dev/null
++++ b/libgg1151/test.cpp
+@@ -0,0 +1,356 @@
++// SPDX-License-Identifier: Apache-2.0
++// CPU build links no HIP code. The optional HIP build goes through the actual
++// plugin ABI. Both use a separate reference implementation from libquant.
++#include "dispatch.h"
++#include "decode.h"
++#include "lq_ggml_dequant.h"
++#include "lq_ggml_planes.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <numeric>
++#include <vector>
++#ifdef DEVICE_TEST
++#include <hip/hip_runtime_api.h>
++#include <dlfcn.h>
++extern "C" int rad_plugin_open();
++#endif
++
++#define CHECK(x) do { if (!(x)) { \
++    std::fprintf(stderr,"failed at line %d: %s\n",__LINE__,#x); std::exit(1); } } while (0)
++
++using namespace gg1151;
++using std::vector;
++static uint32_t seed = 1151;
++static uint32_t rnd() { seed ^= seed<<13; seed ^= seed>>17; seed ^= seed<<5; return seed; }
++
++static vector<uint8_t> weights(Format f, int rows, int K) {
++    vector<uint8_t> b(int64_t(rows)*(K/block(f))*bytes(f));
++    for (auto& i : b) i=uint8_t(rnd());
++    for (size_t i=0; i<b.size(); i+=bytes(f)) {
++        auto scale=[&](size_t ofs) {
++            uint16_t bits=uint16_t(0x0c00+(rnd()&4095)) | (rnd()&0x8000);
++            std::memcpy(&b[i+ofs],&bits,2);
++        };
++        scale(f==Q6 ? 208 : 0);
++        if (f==Q5) scale(2);
++    }
++    return b;
++}
++
++static RadTensor tensor(void* p, uint32_t dt, std::initializer_list<int64_t> shape) {
++    RadTensor t{}; t.data=p; t.dtype=dt; t.rank=shape.size();
++    std::copy(shape.begin(),shape.end(),t.shape); rad_tensor_pack(&t);
++    return t;
++}
++
++template<Format F>
++static void oracle(const Type& t, const RadKernelInfo* row, int K) {
++    const auto* kind=lq::ggml::plane_kind(t.ggml);
++    CHECK(kind && !std::strcmp(t.name,kind->name) && block(F)==kind->block && bytes(F)==int(kind->block_bytes));
++    const auto dequant=lq::ggml::dequant_of(t.ggml);
++    CHECK(dequant);
++    constexpr int N=41;
++    auto b=weights(F,N,K);
++    const int pitch=K/block(F)*bytes(F);
++    RadParam p[]={RAD_STR("type",t.name), RAD_INT("K",K), RAD_INT("n_embd",K)};
++    const auto enc=lq::ggml::encoding_of(kind->type);
++    const auto count=enc.n_planes;
++    vector<vector<uint8_t>> data(count);
++    vector<RadTensor> planes(count);
++    vector<int> sel(count);
++    for (int i=0;i<count;++i) {
++        const auto& pl=enc.plane[i];
++        int64_t n,k;
++        rad_enc_plane_dims(&pl,N,K,&n,&k);
++        data[i].resize(rad_enc_plane_bytes(&pl,N,K));
++        planes[i]=tensor(data[i].data(),pl.dtype,{n,k}); sel[i]=i;
++    }
++    RadLayout layout{};
++    CHECK(row->layout(p,3,1,&enc,sel.data(),planes.data(),count,&layout)==RAD_OK);
++    CHECK(layout.dtype==RAD_U8 && layout.bytes==int64_t(b.size()) && layout.shape[1]==pitch);
++    CHECK(row->unrelayout(p,3,1,&enc,sel.data(),b.data(),b.size(),planes.data(),count)==RAD_OK);
++    vector<uint8_t> repacked(b.size());
++    CHECK(row->relayout(p,3,1,&enc,sel.data(),planes.data(),count,repacked.data(),repacked.size())==RAD_OK);
++    CHECK(b==repacked);
++    std::swap(sel[0],sel[1]);
++    CHECK(row->layout(p,3,1,&enc,sel.data(),planes.data(),count,&layout)<0);
++    vector<float> w(K);
++    double max_err=0;
++    for (int r=0;r<N;++r) {
++        const auto* ptr=b.data()+r*pitch;
++        dequant(ptr,w.data(),K);
++        double exact=0,l1=0;
++        float result=0;
++        for (int k=0;k<K;k+=16) {
++            Group g[2]={decode<F>(ptr,k),decode<F>(ptr,k+8)};
++            CHECK(g[0].scale==g[1].scale && g[0].bias==g[1].bias);
++            float dot=0, sum=0;
++            for (int i=0;i<16;++i) {
++                const auto& d=g[i/8];
++                const float v=float(d.value[i%8]);
++                CHECK(d.weight(i%8)==w[k+i] && v==widen(bf16(v)));
++                const float a=widen(bf16(float(int8_t(rnd()))/31));
++                exact+=double(a)*w[k+i]; l1+=std::abs(double(a)*w[k+i]);
++                dot+=a*v; sum+=a;
++            }
++            result=std::fma(dot,g[0].scale,result);
++            if constexpr (F==Q5) result=std::fma(sum,g[0].bias,result);
++        }
++        CHECK(l1>0 && std::abs(result-exact)<2e-6*l1);
++        max_err=std::max(max_err,std::abs(result-exact)/l1);
++    }
++    std::printf("host %s packed_roundtrip=ok exact_values=%d grouped_abs_over_l1=%.4g\n",t.name,N*K,max_err);
++}
++
++#ifndef DEVICE_TEST
++// Host-only stub catches accidental dispatch of invalid ABI operands.
++static int dispatches=0;
++int gg1151::launch(const Job& j,int format,Op op,RadStream) {
++    CHECK(j.w && j.y && (j.x || op==Embed));
++    CHECK(j.rows>0 && j.k>0 && j.n>0 && j.w_pitch>0 && format>=I2 && format<=Float);
++    if (op==Experts) CHECK(j.offset && j.ids && j.experts>0 && j.top_k>0);
++    ++dispatches;
++    return RAD_OK;
++}
++#endif
++
++// Mock exactly the ABI descriptors on CPU, copy the same buffers to the
++// device in the separate executable. No model or host service is needed.
++#ifdef DEVICE_TEST
++#define HIP(call) do { hipError_t status=(call); if(status!=hipSuccess) { \
++    std::fprintf(stderr,"HIP %s at line %d: %s\n",#call,__LINE__,hipGetErrorString(status)); std::exit(2); \
++} } while(0)
++#endif
++struct Storage {
++#ifdef DEVICE_TEST
++    vector<void*> allocations;
++    ~Storage() { for (auto p:allocations) HIP(hipFree(p)); }
++#endif
++    template<class T> T* copy(vector<T>& a) {
++#ifdef DEVICE_TEST
++        void* p=nullptr;
++        HIP(hipMalloc(&p,a.size()*sizeof(T)));
++        allocations.push_back(p);
++        HIP(hipMemcpy(p,a.data(),a.size()*sizeof(T),hipMemcpyHostToDevice));
++        return static_cast<T*>(p);
++#else
++        return a.data();
++#endif
++    }
++};
++
++static void trial(const Type& type,int index,int m,int n,int k,bool table=false,bool sorted=false,
++                  bool logical=false,bool time=false) {
++    const bool moe=index==2, head=index==3, embed=index>=4;
++    const auto* kernel=rad_kernel_at(index);
++    const int ne=moe ? time?384:4 : 1, top=moe ? time?6:2 : 1;
++    const int physical=moe && time ? (m==1?6:24) : ne;
++    const int interval=ne/physical;
++    const int rows=m*top, ar=sorted?rows:m;
++    const int cols=embed?k:n, xp=time?k:k+3, yp=time?cols:cols+5;
++    const int pitch=k/block(type.fmt)*bytes(type.fmt);
++    vector<int32_t> ids(rows), off(ne+1);
++    for (int i=0;i<rows;++i) ids[i]=embed ? i+1 : rows-1-i;
++    if (moe && !time) {
++        off={0, rows/3, rows/3, rows-1, rows};
++        ids[rows/2]=-1;
++    } else if (moe) {
++        // Six distinct assignments/token from 384, balanced across 6 or
++        // 24 resident experts. Repeated offsets skip the unassigned experts.
++        CHECK(table && ne%physical==0 && rows%physical==0);
++        const int group=rows/physical;
++        for (int e=0;e<=ne;++e) off[e]=((e+interval-1)/interval)*group;
++        for (int i=0;i<rows;++i) ids[i]=i/group+(i%group)*physical;
++    } else off[ne]=rows;
++    vector<uint16_t> x(ar*xp);
++    for (auto& i:x) i=bf16(float(int8_t(rnd()))/31);
++    auto packed=weights(type.fmt,physical*n,k);
++    vector<float> w;
++    const auto dequant=lq::ggml::dequant_of(type.ggml);
++    if (logical) {
++        w.resize(ne*n*k);
++        dequant(packed.data(),w.data(),w.size());
++    }
++    Storage mem;
++    auto* wd=logical ? reinterpret_cast<uint8_t*>(mem.copy(w)) : mem.copy(packed);
++    if (table) {
++        vector<uint8_t*> tp(ne);
++        for (int i=0;i<physical;++i) tp[i*interval]=wd+i*n*(logical?4*k:pitch);
++        wd=reinterpret_cast<uint8_t*>(mem.copy(tp));
++    }
++    auto wt=moe ? tensor(wd,logical?RAD_F32:RAD_U8,{ne,n,k})
++                : tensor(wd,logical?RAD_F32:RAD_U8,{n,k});
++    if (table) wt.stride[0]=0;
++    vector<uint8_t> y(rows*yp*(head?4:2),0x6a);
++    auto yt=tensor(mem.copy(y),head?RAD_F32:RAD_BF16,{rows,cols});
++    yt.stride[0]=yp;
++    auto xt=tensor(mem.copy(x),RAD_BF16,{ar,k});
++    xt.stride[0]=xp;
++    auto tid=tensor(mem.copy(ids),RAD_I32,{rows});
++    auto ofs=tensor(mem.copy(off),RAD_I32,{ne+1});
++    vector<RadTensor> operands{embed?tid:xt,wt};
++    if (moe) { operands.push_back(tid); operands.push_back(ofs); }
++    operands.push_back(yt);
++    vector<RadParam> p={RAD_STR("type",type.name),RAD_STR("dtype","bf16"),RAD_INT("M",m),
++        RAD_INT("N",n),RAD_INT("K",k),RAD_INT("n_vocab",n),RAD_INT("n_embd",k),
++        RAD_INT("n_expert",ne),RAD_INT("top_k",top),RAD_STR("a_order", sorted?"sorted":"token"),
++        RAD_INT("vocab_offset",2),RAD_F64("mult",0.75)};
++    RadArgs args{operands.data(),int(operands.size()),p.data(),int(p.size())};
++    for (int i=0;i<args.n_t;++i) {
++        RadOpdDesc desc{};
++        CHECK(kernel->opd_shape(p.data(),args.n_p,i,&desc)==RAD_OK);
++        CHECK(desc.rank==operands[i].rank);
++        for (int d=0;d<int(desc.rank);++d) CHECK(desc.shape[d]==operands[i].shape[d]);
++    }
++    p[0]=RAD_STR("type","unknown"); CHECK(kernel->launch(&args,nullptr)==RAD_E_DTYPE);
++    p[0]=RAD_STR("type",type.name);
++    --operands[1].shape[wt.rank-1]; CHECK(kernel->launch(&args,nullptr)<0);
++    operands[1]=wt;
++    CHECK(kernel->launch(&args,nullptr)==RAD_OK);
++#ifdef DEVICE_TEST
++    HIP(hipDeviceSynchronize());
++    if (time) {
++        // Load the immutable, independently tested library, not a second build
++        // of a substitute baseline. Both launches see the exact same operands.
++        static void* reference=dlopen("/probe/control.so",RTLD_NOW|RTLD_LOCAL);
++        CHECK(reference);
++        static auto lookup=(decltype(&rad_kernel_at))dlsym(reference,"rad_kernel_at");
++        CHECK(lookup && lookup!=&rad_kernel_at);
++        const auto* base=lookup(index);
++        CHECK(base && base->launch!=kernel->launch && !std::strcmp(base->op,kernel->op));
++        vector<uint8_t> expected(y.size());
++        HIP(hipMemcpy(yt.data,y.data(),y.size(),hipMemcpyHostToDevice));
++        CHECK(base->launch(&args,nullptr)==RAD_OK);
++        HIP(hipMemcpy(expected.data(),yt.data,y.size(),hipMemcpyDeviceToHost));
++        HIP(hipMemcpy(yt.data,y.data(),y.size(),hipMemcpyHostToDevice));
++        CHECK(kernel->launch(&args,nullptr)==RAD_OK);
++        HIP(hipMemcpy(y.data(),yt.data,y.size(),hipMemcpyDeviceToHost));
++        CHECK(expected==y);
++        hipEvent_t start,stop;
++        HIP(hipEventCreate(&start)); HIP(hipEventCreate(&stop));
++        constexpr int rounds=8;
++        std::printf("pair %s N=%d K=%d M=%d active=%d total=%d outputs=%d exact=1 control_us:candidate_us",
++                    type.name,n,k,m,physical,ne,rows*cols);
++        for (int repeat=0;repeat<8;++repeat) {
++            double us[2]{};
++            for (int turn=0;turn<2;++turn) {
++                const int variant=turn^(repeat&1);
++                const auto* run=variant?kernel:base;
++                CHECK(run->launch(&args,nullptr)==RAD_OK);
++                HIP(hipEventRecord(start,nullptr));
++                for (int i=0;i<rounds;++i) CHECK(run->launch(&args,nullptr)==RAD_OK);
++                HIP(hipEventRecord(stop,nullptr)); HIP(hipEventSynchronize(stop));
++                float ms=0; HIP(hipEventElapsedTime(&ms,start,stop)); CHECK(ms>0);
++                us[variant]=double(ms)*1000/rounds;
++                HIP(hipMemcpy(y.data(),yt.data,y.size(),hipMemcpyDeviceToHost));
++                CHECK(expected==y);
++            }
++            std::printf(" %.3f:%.3f",us[0],us[1]);
++        }
++        HIP(hipEventDestroy(start)); HIP(hipEventDestroy(stop));
++        std::puts("");
++    }
++    HIP(hipMemcpy(y.data(),yt.data,y.size(),hipMemcpyDeviceToHost));
++    size_t count=0, exact=0;
++    double max_err=0;
++    vector<float> ref(k);
++    for (int row=0;row<rows;row++) {
++        const int e=int(std::upper_bound(off.begin(),off.end(),row)-off.begin())-1;
++        const int xr=moe ? (sorted ? row : ids[row]/top) : row;
++        const auto* yp0=y.data()+row*yp*(head?4:2);
++        for (int i=cols*(head?4:2);i<yp*(head?4:2);++i) CHECK(yp0[i]==0x6a);
++        for (int col=0;col<cols;col+=time&&n>64?211:1) {
++            double value=0, l1=0;
++            if (embed) {
++                const int id=ids[row]-2;
++                if (id>=0 && id<n) {
++                    if (col==0) dequant(packed.data()+id*pitch,ref.data(),k);
++                    value=ref[col]*0.75f;
++                }
++            } else if (!moe || ids[row]>=0) {
++                dequant(packed.data()+((e/interval)*n+col)*pitch,ref.data(),k);
++                for (int i=0;i<k;++i) {
++                    double prod=double(ref[i])*widen(x[xr*xp+i]);
++                    value+=prod; l1+=std::abs(prod);
++                }
++            }
++            float got=0;
++            if (head) std::memcpy(&got,yp0+4*col,4);
++            else { uint16_t bits=0; std::memcpy(&bits,yp0+2*col,2); got=widen(bits); }
++            const double rounded=head ? float(value) : widen(bf16(float(value)));
++            if (got==rounded) ++exact;
++            ++count;
++            const double err=std::abs(got-value);
++            max_err=std::max(max_err,err/std::max(l1,1.0));
++            if (embed ? got!=rounded : !(err<=2e-6*l1+(head?0.0:0.0040*std::abs(value)))) {
++                std::fprintf(stderr,"mismatch %s m=%d row=%d col=%d ref=%.9g actual=%.9g l1=%.8g\n",
++                             type.name,m,row,col,value,got,l1);
++                std::exit(3);
++            }
++        }
++    }
++    std::printf("device %s %s m=%d table=%d sorted=%d logical=%d outputs=%zu exact=%zu max_abs_over_l1=%.3g\n",
++                kernel->op,type.name,m,int(table),int(sorted),int(logical),count,exact,max_err);
++#endif
++}
++
++static void scenarios() {
++    for (int i:{0,1}) {
++        for (int m:{1,19}) for (bool sorted:{false,true}) for (bool table:{false,true})
++            trial(types[i],2,m,19,sorted?2304:5120,table,sorted);
++        trial(types[i],2,5,21,512,true,false,true);
++    }
++    for (int m:{1,17}) {
++        for (int i:{2,3,4}) trial(types[i],i==4?1:0,m,33,5120);
++        trial(types[3],3,m,19,5120);
++    }
++    trial(types[3],4,9,5,5120);
++    trial(types[5],5,9,5,256);
++#ifdef DEVICE_TEST
++    for (int m:{252,256}) for (int i:{0,1})
++        trial(types[i],2,m,64,256,true,i==1,false,true);
++    for (int m:{1,16}) for (int i:{0,1}) {
++        trial(types[i],2,m,4608,5120,true,false,false,true);
++        trial(types[i],2,m,5120,2304,true,true,false,true);
++    }
++    for (int m:{1,32,128}) {
++        trial(types[2],0,m,5120,8192,false,false,false,true);
++        trial(types[3],0,m,5120,8192,false,false,false,true);
++        trial(types[3],0,m,32768,1280,false,false,false,true);
++        trial(types[3],0,m,1024,4096,false,false,false,true);
++        trial(types[4],1,m,4608,5120,false,false,false,true);
++    }
++#else
++    CHECK(dispatches==28);
++#endif
++}
++
++int main(int argc, char** argv) {
++#ifdef DEVICE_TEST
++    CHECK(argc==2 && !std::strcmp(argv[1],"--device-test"));
++    CHECK(rad_plugin_open()==RAD_OK);
++    int devices=0; HIP(hipGetDeviceCount(&devices)); CHECK(devices==1);
++    hipDeviceProp_t dev{}; HIP(hipGetDeviceProperties(&dev,0));
++    CHECK(!std::strncmp(dev.gcnArchName,"gfx1151",7) && dev.warpSize==32);
++    std::printf("GPU=%s wave=%d\n",dev.gcnArchName,dev.warpSize);
++#endif
++    CHECK(rad_plugin_abi_version()==54 && rad_plugin_abi_layout());
++    CHECK(!std::strcmp(rad_plugin_info()->build_target,"gfx1151"));
++    CHECK(rad_kernel_count()==6 && rad_kernel_schema_count()==4);
++    CHECK(!rad_kernel_at(-1) && !rad_kernel_at(6));
++    for (int i=0;i<rad_kernel_count();++i) {
++        const auto* row=rad_kernel_at(i);
++        CHECK(row && row->launch(nullptr,nullptr)<0 && row->opd_shape && row->domain==RAD_DOMAIN_DEVICE);
++    }
++    oracle<I2>(types[0],rad_kernel_at(2),5120);
++    oracle<I3>(types[1],rad_kernel_at(2),2304);
++    oracle<Q5>(types[2],rad_kernel_at(0),8192);
++    oracle<Q6>(types[3],rad_kernel_at(0),5120);
++    oracle<Q8>(types[4],rad_kernel_at(1),2304);
++    oracle<I4>(types[5],rad_kernel_at(5),256);
++    scenarios();
++    std::puts("ok ABI=54 rows=6 schemas=4 cases=28");
++}
+diff --git a/libgg1151/test_selected.cpp b/libgg1151/test_selected.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e26c3987cccbbd58c887ee05803a2c4a054d88f
+--- /dev/null
++++ b/libgg1151/test_selected.cpp
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: Apache-2.0
++// Compile-time checks of the host dispatch predicate. No driver or weights.
++#include <initializer_list>
++#include "selected.h"
++using namespace gg1151;
++
++constexpr Job projection(int m,int n,int k) {
++    Job j{};
++    j.rows=m; j.input_rows=m; j.n=n; j.k=k; j.x_pitch=k; j.y_pitch=n;
++    return j;
++}
++constexpr Job expert(int m,bool sorted) {
++    Job j=sorted ? projection(m*6,5120,2304) : projection(m*6,4608,5120);
++    j.top_k=6; j.experts=384; j.table=true; j.sorted=sorted;
++    if (!sorted) j.input_rows=m;
++    return j;
++}
++constexpr bool cases() {
++    int selected_count=0;
++    for (int m : {1,16}) for (Format f : {I2,I3}) for (bool s : {true,false}) {
++        auto j=expert(m,s);
++        if (!selected(j,Experts,f)) return false;
++        ++selected_count;
++        auto bad=j; bad.experts=512;
++        if (selected(bad,Experts,f)) return false;
++        bad=j; bad.top_k=5;
++        if (selected(bad,Experts,f)) return false;
++        bad=j; bad.table=false;
++        if (selected(bad,Experts,f)) return false;
++        bad=j; bad.sorted=!s;
++        if (selected(bad,Experts,f)) return false;
++    }
++    for (int m : {1,32,128}) {
++        for (auto j : {projection(m,5120,8192),projection(m,32768,1280),projection(m,1024,4096)}) {
++            if (selected(j,Dense,Q6)!=(m!=1)) return false;
++            selected_count+=selected(j,Dense,Q6);
++            if (selected(j,Logits,Q6)) return false;
++            j.x_pitch+=16;
++            if (selected(j,Dense,Q6)) return false;
++        }
++        auto q5=projection(m,5120,8192),q8=projection(m,4608,5120);
++        if (!selected(q5,Dense,Q5) || selected(q8,Dense,Q8)!=(m!=128)) return false;
++        selected_count+=selected(q5,Dense,Q5)+selected(q8,Dense,Q8);
++        q5.y_pitch+=128;
++        if (selected(q5,Dense,Q5)) return false;
++    }
++    return selected_count==19 && !selected(expert(128,true),Experts,I2)
++        && !selected(projection(64,5120,8192),Dense,Q5)
++        && !selected(projection(1,5120,8192),Dense,Float)
++        && !selected(projection(32,5120,8191),Dense,Q6);
++}
++static_assert(cases());

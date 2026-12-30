@@ -1,0 +1,304 @@
+diff --git a/core/place/stager.cpp b/core/place/stager.cpp
+index 9b9e2735643fa7e423bbb6cd643495e520a1331c..1a03c1e6ef66e047460bf4744b87de6b981c233d 100644
+--- a/core/place/stager.cpp
++++ b/core/place/stager.cpp
+@@ -1,5 +1,6 @@
+ /* stager.cpp -- see stager.h. */
+ #include "place/stager.h"
++#include "runtime/first_route.h"
+
+ #include <algorithm>
+
+@@ -477,6 +478,7 @@ int FileStager::init(const Program& prog, const Plan& plan, Mover* mover,
+      * reported yet is read whole). */
+     routes_ = routes;
+     routes_ud_ = routes_ud;
++    ds41_table_ = ds41_first::compatible(prog);
+     if (routes_ && prog.meta.n_expert > 0) {
+         scratch_n_ = prog.meta.n_expert;
+         scratch_ = (int32_t*)rad_dev_alloc((size_t)scratch_n_ * sizeof(int32_t),
+@@ -566,6 +568,9 @@ bool FileStager::begin_pass(const RadBatch* b) {
+     pass_kind_ = PassKind{ b->draft_pass, b->gen, b->enc };
+     last_issued_ = -1;
+     whole_ = whole_rows_ > 0 && b->n_tok >= whole_rows_;
++    // Suppress only the first pass's speculative whole-layer prefetch.
++    // start() still executes at the trigger even without a routing row.
++    ds41_rows_ = ds41_table_ && pass_last_.empty() && ds41_first::supported(b) ? b->n_tok : 0;
+     deposit_ = !(b->phase == RAD_PHASE_PREFILL && b->n_tok > 0);
+     return true;
+ }
+@@ -579,7 +584,7 @@ bool FileStager::counted(int32_t li) const {
+     if (!routes_ || whole_) return false;
+     int64_t n = 0;
+     const int32_t* dev = routes_(routes_ud_, layers_[(size_t)li].layer, &n);
+-    return dev && n > 0 && n <= scratch_n_;
++    return ds41_rows_ || (dev && n > 0 && n <= scratch_n_);
+ }
+
+ /* Called only at the layer's trigger or a repeat of it, so the router of the rows about to run
+@@ -593,6 +598,12 @@ int FileStager::counts(int32_t li, RadStream s, const int32_t** ecnt, int32_t* n
+     if (!dev || n <= 0 || n > scratch_n_) return RAD_OK;
+     RAD_TRY(rad_memcpy_async(scratch_, dev, (size_t)n * sizeof(int32_t), s));
+     RAD_TRY(rad_stream_sync(s));
++    if (ds41_rows_) {
++        // Null means "read the entire layer". Never skip on partial counts.
++        if (!ds41_first::valid(scratch_, n, ds41_rows_)) return RAD_OK;
++        RAD_INFO("ds41 first pass: stream-synced layer %d, rows %lld", layers_[(size_t)li].layer,
++                 (long long)ds41_rows_);
++    }
+     *ecnt = scratch_;
+     *n_expert = (int32_t)n;
+     return RAD_OK;
+diff --git a/core/place/stager.h b/core/place/stager.h
+index 48609356bc8122a112cc45c32448ba4d3e3fdfc8..ab958617ca5b46904ea59a41061ad2c93ca4a8e5 100644
+--- a/core/place/stager.h
++++ b/core/place/stager.h
+@@ -351,6 +351,8 @@ private:
+     PassKind pass_kind_{};
+     int32_t  last_issued_ = -1;
+     std::map<PassKind, int32_t> pass_last_;   /* by pass kind: the last op such a pass issued */
++    bool     ds41_table_ = false;
++    int64_t  ds41_rows_ = 0;
+     int64_t  whole_rows_ = 0;
+     bool     whole_ = false;                 /* this pass reads every layer whole (whole_rows) */
+     bool     deposit_ = true;                /* false during pure prefill to avoid pool churn */
+diff --git a/core/runtime/ctx.cpp b/core/runtime/ctx.cpp
+index d95c4622d4aa871cde6a690c2433a3cc8c9e2ee1..4544a6e730ae4a64a465393135b2be9e07a60cde 100644
+--- a/core/runtime/ctx.cpp
++++ b/core/runtime/ctx.cpp
+@@ -2,6 +2,7 @@
+  * routing handoff and opt-in per-op timing. The hot path is issue.cpp.
+  */
+ #include "ctx.h"
++#include "first_route.h"
+ #include "kvstream/bind.h"
+ #include "kvstream/stage.h"
+ #include "xp_state.h"
+@@ -854,7 +855,17 @@ const int32_t* Ctx::route_counts_device(int layer, int64_t* n_expert) const {
+      * the same stream, so a stream-ordered copy reads the counts of the rows about to run. The
+      * counts are indexed by the rank's local expert slot (the kernel subtracts expert_base),
+      * which is also what the mover's units carry. */
+-    if (!s.routing.expert_count || s.reported < 0) return nullptr;
++    if (!s.routing.expert_count || s.reported < 0) {
++        // This method is consulted first for prefetch, later at the layer
++        // trigger. Only the latter can have seen this layer's own scatter.
++        if (ds41_watch_ && lane_ == 0 && ds41_scattered_ == layer &&
++            s.reported < 0 && !s.routing.expert_count) {
++            const auto* row = route_counts(layer, ds41_first::experts);
++            if (row && n_expert) *n_expert = ds41_first::experts;
++            return row;
++        }
++        return nullptr;
++    }
+     /* A transient buffer is at another offset at another arena level, and liveness lets a
+      * later buffer share its bytes, since no declared op reads the counts (the report is a
+      * handoff, not an op): the bytes under the last pass's pointer may be anything. A whole read
+@@ -1676,6 +1687,11 @@ int Ctx::run_step(const RadBatch* b) {
+     /* Before the residency sync, which carries any weights a declining stager gave back into the
+      * tables (runtime/stager.h). */
+     staging_ = stager_ != nullptr && stager_->begin_pass(b);
++    ds41_scattered_ = -1;
++    ds41_watch_ = !ds41_seen_ && staging_ && route_dev_arena_ && world_size_ == 1 && rank_ == 0 &&
++                  route_n_expert_ == ds41_first::experts && route_.size() == ds41_first::layers &&
++                  ds41_first::supported(b) && ds41_first::compatible(*program_);
++    ds41_seen_ = true;
+
+     sync_residency();
+
+diff --git a/core/runtime/ctx.h b/core/runtime/ctx.h
+index bb7dcc5af5b3f1b34d54a6c73efb6dc739b80f5d..7ce61d8c247dcc74c5a2172495ef484c80d121ba 100644
+--- a/core/runtime/ctx.h
++++ b/core/runtime/ctx.h
+@@ -1040,6 +1040,8 @@ private:
+     int32_t*               route_dev_      = nullptr;   /* card */
+     /* The card rows are the plugin's buffer (rad_route_table), which the arena owns. */
+     bool                   route_dev_arena_ = false;
++    bool                   ds41_seen_ = false, ds41_watch_ = false;
++    int                    ds41_scattered_ = -1;
+     RadEvent               route_done_[kRouteBanks] = {};
+     /* The layers this pass reported into `route_bank_`, as [lo, hi]; lo > hi when none. */
+     int                    route_bank_ = -1, route_lo_ = 1, route_hi_ = 0;
+diff --git a/core/runtime/first_route.h b/core/runtime/first_route.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..04c40ece64d27dec1ae6e7bcc4452736093a79d7
+--- /dev/null
++++ b/core/runtime/first_route.h
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: Apache-2.0
++// Scoped to the isolated, explicitly patched DS41 executable.
++#pragma once
++#include "rad_core.h"
++#include <cstring>
++
++namespace rad::ds41_first {
++inline constexpr int experts = 384;
++inline constexpr int layers = 40;
++inline constexpr int top_k = 6;
++
++inline bool compatible(const Program& p) {
++    const auto& m = p.meta;
++    const auto& c = p.ctx;
++    if (!m.arch_id || std::strcmp(m.arch_id, "deepseek41") || m.n_layers != layers ||
++        m.n_embd != 5120 || m.n_expert != experts || m.n_expert_used != top_k ||
++        c.rank != 0 || c.world_size != 1 || c.max_spec != 0 || c.is_draft ||
++        c.max_ctx != 8192 || c.max_tok != 128 || c.max_seqs != 1 ||
++        !p.route_table || p.route_table >= p.buffers.size()) return false;
++    const auto& t = p.buffers[p.route_table];
++    const auto& d = t.decl;
++    return d.kind == RAD_BUF_PERSIST && d.domain == RAD_DOMAIN_DEVICE && d.dtype == RAD_I32 &&
++           d.rank == 2 && d.shape[0] == layers && d.shape[1] == experts &&
++           t.bytes == layers * experts * static_cast<int64_t>(sizeof(int32_t));
++}
++
++inline bool supported(const RadBatch* b) {
++    return b && b->phase == RAD_PHASE_PREFILL && b->n_seq == 1 && b->n_tok > 0 &&
++           b->n_tok <= 128 && !b->draft_pass && !b->n_spec && !b->enc && !b->gen;
++}
++
++// Requires a successful standalone scatter of the entire batch to precisely
++// one row of this context's registered table, on the ordinary compute lane.
++inline int observed(rad_buf table, const RadOperand* operands, int count,
++                    int64_t rows, int64_t tokens, int lane) {
++    if (!table || !operands || (count != 4 && count != 5) || lane || rows != tokens ||
++        tokens <= 0 || tokens > 128) return -1;
++    const auto& o = operands[3];
++    if (o.kind != RAD_OPK_BUF || o.handle != table || o.rows != 1 || o.cols ||
++        o.offset < 0 || o.offset >= layers * experts || o.offset % experts) return -1;
++    return static_cast<int>(o.offset / experts);
++}
++
++inline bool valid(const int32_t* row, int64_t width, int64_t tokens) {
++    if (!row || width != experts || tokens < 1 || tokens > 128) return false;
++    int64_t sum = 0;
++    for (int i = 0; i < experts; ++i) {
++        if (row[i] < 0 || row[i] > tokens) return false;
++        sum += row[i];
++    }
++    return sum == tokens * top_k;
++}
++} // namespace rad::ds41_first
+diff --git a/core/runtime/issue.cpp b/core/runtime/issue.cpp
+index 386e5d586cdd3109250a427039738146d2b48da5..0c529672e289df2f94b69880e9dc98b2b5776585 100644
+--- a/core/runtime/issue.cpp
++++ b/core/runtime/issue.cpp
+@@ -10,6 +10,7 @@
+  * the host. See ctx.h for the cost budget (spec §3.2).
+  */
+ #include "ctx.h"
++#include "first_route.h"
+ #include "device/device.h"
+ #include "kvstream/bind.h"
+ #include "util/simd.h"
+@@ -581,6 +582,10 @@ int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+     if (resync) sync_residency();
+     const int rc = issue_body(h, opd, n_opd, n);
+     if (rc < 0) return rc;
++    if (ds41_watch_ && static_cast<size_t>(h) < program_->ops.size() &&
++        program_->ops[h].op == "moe_scatter") {
++        ds41_scattered_ = ds41_first::observed(program_->route_table, opd, n_opd, n, batch_->n_tok, lane_);
++    }
+     const int sa = stager_->after_op(h, cur_stream());
+     if (sa < 0)
+         return abort_step_msg(h, sa, "the weight stager could not release this op's weights");
+diff --git a/core/runtime/test_ds41_first.cpp b/core/runtime/test_ds41_first.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..27af51e819f5602461d3dd309649ea04adec3b92
+--- /dev/null
++++ b/core/runtime/test_ds41_first.cpp
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "first_route.h"
++#include <cassert>
++#include <cstdio>
++
++int main() {
++    namespace f = rad::ds41_first;
++    rad::Program p;
++    auto& m = p.meta;
++    auto& c = p.ctx;
++    m.arch_id = "deepseek41";
++    m.n_layers = 40;
++    m.n_embd = 5120;
++    m.n_expert = 384;
++    m.n_expert_used = 6;
++    c.world_size = 1;
++    c.max_ctx = 8192;
++    c.max_tok = 128;
++    c.max_seqs = 1;
++    p.route_table = 1;
++    p.buffers.resize(2);
++    auto& d = p.buffers[1].decl;
++    d.kind = RAD_BUF_PERSIST;
++    d.domain = RAD_DOMAIN_DEVICE;
++    d.dtype = RAD_I32;
++    d.rank = 2;
++    d.shape[0] = 40;
++    d.shape[1] = 384;
++    p.buffers[1].bytes = 40 * 384 * 4;
++    assert(f::compatible(p));
++#define REJECT(expr, field, value) do { auto old = field; field = value; assert(!(expr)); field = old; } while (0)
++    REJECT(f::compatible(p), m.arch_id, "hyv4flash");
++    REJECT(f::compatible(p), m.n_expert_used, 5);
++    REJECT(f::compatible(p), c.world_size, 2);
++    REJECT(f::compatible(p), c.max_spec, 1);
++    REJECT(f::compatible(p), c.is_draft, 1);
++    REJECT(f::compatible(p), c.max_seqs, 2);
++    REJECT(f::compatible(p), p.route_table, 0);
++    REJECT(f::compatible(p), p.route_table, 2);
++    REJECT(f::compatible(p), p.buffers[1].bytes, 0);
++    REJECT(f::compatible(p), d.kind, RAD_BUF_TRANSIENT);
++    REJECT(f::compatible(p), d.dtype, RAD_F32);
++    REJECT(f::compatible(p), d.domain, RAD_DOMAIN_HOST);
++    REJECT(f::compatible(p), d.shape[1], 383);
++
++    RadBatch b{};
++    b.phase = RAD_PHASE_PREFILL;
++    b.n_tok = 21;
++    b.n_seq = 1;
++    assert(f::supported(&b));
++    REJECT(f::supported(&b), b.phase, RAD_PHASE_DECODE);
++    REJECT(f::supported(&b), b.enc, 1);
++    REJECT(f::supported(&b), b.gen, 1);
++    REJECT(f::supported(&b), b.n_spec, 1);
++    REJECT(f::supported(&b), b.draft_pass, -1);
++    REJECT(f::supported(&b), b.n_tok, 0);
++    REJECT(f::supported(&b), b.n_tok, 129);
++    REJECT(f::supported(&b), b.n_seq, 2);
++
++    RadOperand o[5]{};
++    auto& row = o[3];
++    row.kind = RAD_OPK_BUF;
++    row.handle = 1;
++    row.rows = 1;
++    for (int i = 0; i < 40; ++i) {
++        row.offset = 384 * i;
++        assert(f::observed(1, o, 4, 21, 21, 0) == i);
++        assert(f::observed(1, o, 5, 76, 76, 0) == i);
++    }
++    assert(f::observed(1, o, 3, 21, 21, 0) < 0);
++    assert(f::observed(1, o, 4, 1, 21, 0) < 0);
++    assert(f::observed(1, o, 4, 21, 21, 1) < 0);
++    REJECT(f::observed(1, o, 4, 21, 21, 0) >= 0, row.kind, RAD_OPK_RAW);
++    REJECT(f::observed(1, o, 4, 21, 21, 0) >= 0, row.handle, 2);
++    REJECT(f::observed(1, o, 4, 21, 21, 0) >= 0, row.offset, 1);
++    REJECT(f::observed(1, o, 4, 21, 21, 0) >= 0, row.offset, 40 * 384);
++    REJECT(f::observed(1, o, 4, 21, 21, 0) >= 0, row.rows, 2);
++    REJECT(f::observed(1, o, 4, 21, 21, 0) >= 0, row.cols, 1);
++
++    // Independent trusted rows and poison on both sides of their bounds.
++    for (int tokens = 1; tokens <= 128; ++tokens) {
++        int32_t counts[384]{};
++        for (int n = 0; n < tokens; ++n)
++            for (int i = 0; i < 6; ++i) ++counts[(n * 53 + i * 19) % 384];
++        assert(f::valid(counts, 384, tokens));
++        assert(!f::valid(counts, 383, tokens));
++        assert(!f::valid(nullptr, 384, tokens));
++        --counts[0];
++        assert(!f::valid(counts, 384, tokens));
++        counts[0] = -1;
++        assert(!f::valid(counts, 384, tokens));
++        counts[0] = tokens + 1;
++        assert(!f::valid(counts, 384, tokens));
++    }
++    std::puts("ok DS41 declaration, pass, 40 rows, 128 histograms and refusal cases");
++}
