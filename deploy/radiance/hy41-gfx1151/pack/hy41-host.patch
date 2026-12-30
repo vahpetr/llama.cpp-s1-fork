@@ -1,0 +1,120 @@
+diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
+--- a/core/CMakeLists.txt
++++ b/core/CMakeLists.txt
+@@ -166 +166,14 @@
+ endif()
++
++# Opt-in host-only derivative of the pinned host layout callback; no new
++# device kernels, plugin exports or changes to shared libhalo objects.
++add_library(hy41_pack STATIC
++    ${CMAKE_SOURCE_DIR}/libhalo/hy41_layout.cpp
++    ${CMAKE_SOURCE_DIR}/libr4d/r4d_hsimd_kernels.cpp)
++target_include_directories(hy41_pack PRIVATE
++    ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/kernelcommon)
++target_compile_options(hy41_pack PRIVATE -O3 -ffp-contract=off -fvisibility=hidden)
++set_source_files_properties(${CMAKE_SOURCE_DIR}/libr4d/r4d_hsimd_kernels.cpp PROPERTIES
++    COMPILE_DEFINITIONS R4D_HSIMD_LEVEL=3
++    COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-mpopcnt")
++target_link_libraries(rad_core PUBLIC hy41_pack)
+diff --git a/core/engine_load.cpp b/core/engine_load.cpp
+--- a/core/engine_load.cpp
++++ b/core/engine_load.cpp
+@@ -16,2 +16,3 @@
+ #include "rad_plugin.h"
++#include "hy41_fast.h"
+
+@@ -983,4 +984,3 @@
+             who = ki->name;
+-            st = ki->relayout ? ki->relayout(r.geom.params(), r.geom.n_params(), w.lay_operand,
+-                                             &w.enc, w.sel, pt, w.n_sel, out, n)
++            st = ki->relayout ? hy41::pack(*s.prog, w, r, pt, out, n, false)
+                               : RAD_E_UNSUPPORTED;
+diff --git a/core/place/mover.cpp b/core/place/mover.cpp
+--- a/core/place/mover.cpp
++++ b/core/place/mover.cpp
+@@ -9,2 +9,3 @@
+ #include "../runtime/wtab.h"
++#include "hy41_fast.h"
+
+@@ -1009,4 +1010,3 @@
+     }
+-    const int rc = ki->relayout(res.geom.params(), res.geom.n_params(), w.lay_operand,
+-                                &w.enc, w.sel, pt, w.n_sel, out, w.stored_bytes);
++    const int rc = hy41::pack(*prog_, w, res, pt, out, w.stored_bytes, true);
+     if (rc < 0)
+diff --git a/core/hy41_fast.h b/core/hy41_fast.h
+new file mode 100644
+--- /dev/null
++++ b/core/hy41_fast.h
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: Apache-2.0
++// Opt-in Hy4.1 T2 libhalo host-side packing, based on Radiance 9de96b5f.
++// The plugin continues to own layout, device code, launch and storage.
++#pragma once
++#include "rad_core.h"
++#include "rad_plugin.h"
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++extern "C" int hy41_rad_relayout_moe_iqr(const RadParam*, int, int,
++    const RadEncoding*, const int*, const RadTensor*, int, void*, int64_t);
++namespace rad::hy41 {
++
++inline bool eligible(int tp, const WeightInfo& w, const Resolved& r, int64_t n) {
++    if (tp != 1 || !r.row || r.row->plugin != "libhalo" || !r.row->info) return false;
++    const auto* ki = r.row->info;
++    if (!ki->relayout || !ki->name || !ki->op || ki->domain != RAD_DOMAIN_DEVICE ||
++        std::strcmp(ki->name, "moe_gemm_iqr") || std::strcmp(ki->op, "moe_gemm_q"))
++        return false;
++    if ((w.lay_operand != 2 && w.lay_operand != 6) || w.layout_tag != "r4d.iqr.w" ||
++        w.source.find(".ffn_gate_up_exps.") == std::string::npos ||
++        n != 2359808 || n != w.stored_bytes ||
++        !w.row_order.empty() || w.n_sel != 3 || w.sel[0] != 0 || w.sel[1] != 2 || w.sel[2] != 3 ||
++        w.enc.n_planes != 5 || std::strncmp(w.enc.transform, "fwht128", RAD_ENC_STR) ||
++        w.enc.plane[0].dtype != RAD_U4 || w.sel_rows[0] != 3072 || w.sel_cols[0] != 1536 ||
++        w.sel_rows[1] != 65536 || w.sel_cols[1] != 1 || w.sel_rows[2] != 2 || w.sel_cols[2] != 1 ||
++        std::strncmp(w.enc.plane[0].role, "codes", RAD_ENC_STR) ||
++        std::strncmp(w.enc.plane[2].role, "trellis", RAD_ENC_STR) ||
++        std::strncmp(w.enc.plane[3].role, "trellis.mad", RAD_ENC_STR))
++        return false;
++    const auto* p = r.geom.params();
++    const int np = r.geom.n_params();
++    auto val = [&](const char* k) { return rad_param_geti(p, np, k, -1); };
++    if (val("N") != 3072 || val("K") != 1536 || val("group") != 128 ||
++        val("n_expert") != 512 || val("top_k") != 16 || val("parts") != 2 ||
++        (w.lay_operand == 6 && (val("N_odd") != 3072 || val("K_odd") != 1536)) ||
++        std::strcmp(rad_param_gets(p, np, "dtype", ""), "i8a8h"))
++        return false;
++    return __builtin_cpu_supports("x86-64-v3");
++}
++
++// Startup workers can race. Each of the two operands is validated once per
++// path against the actual loaded plugin before its first output is published.
++// Up to two 2.26 MiB temporary allocations during parallel startup only.
++inline int pack(const Program& prog, const WeightInfo& w, const Resolved& r, const RadTensor* pt,
++                void* dst, int64_t n, bool from_file) {
++    const auto original = r.row->info->relayout;
++    auto run = [&](RadRelayoutFn fn, void* d) {
++        return fn(r.geom.params(), r.geom.n_params(), w.lay_operand,
++                  &w.enc, w.sel, pt, w.n_sel, d, n);
++    };
++    if (!eligible(prog.ctx.world_size, w, r, n)) return run(original, dst);
++    const int rc = run(hy41_rad_relayout_moe_iqr, dst);
++    if (rc != RAD_OK) return rc;
++    struct Proof { std::once_flag once; int result = RAD_E_STATE; };
++    static Proof proof[2][2];
++    Proof& state = proof[from_file][w.lay_operand == 6];
++    std::call_once(state.once, [&] {
++        void* ref = std::aligned_alloc(256, static_cast<size_t>(n));
++        if (!ref) { state.result = RAD_E_NOMEM; return; }
++        state.result = run(original, ref);
++        if (state.result == RAD_OK && std::memcmp(ref, dst, static_cast<size_t>(n)))
++            state.result = RAD_E_FORMAT;
++        std::free(ref);
++        RAD_INFO("HY41_PACK path=%s operand=%d bytes=%lld avx2=1 reference_rc=%d",
++            from_file ? "ssd" : "load", w.lay_operand, (long long)n, state.result);
++    });
++    return state.result;
++}
++} // namespace rad::hy41

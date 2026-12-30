@@ -1,0 +1,4 @@
+{
+    global: rad_plugin_*; rad_kernel_*;
+    local: *;
+};

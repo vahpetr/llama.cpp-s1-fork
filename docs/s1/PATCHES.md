@@ -577,4 +577,6 @@ COMPOSITION risk. Timing comparisons apply only to the measured configurations.
 | 0604 | `[TAG_V84_RAD]` [long chat deadlines](../../deploy/image/gateway-long.patch) | SCHED. Ten Go tests including body and timeout checks. |
 | 0605 | `[TAG_S1_DS41_RAD]` [external gfx1151 plug-in](../../deploy/radiance/port/gfx1151.patch) | COMPOSITION. CPU format and dispatch tests, synthetic GPU comparisons. |
 | 0606 | `[TAG_S1_DS41_RAD]` [first-pass routing](../../deploy/radiance/port/first-pass.patch) | SCHED. Route guards and full-weight A/B/B/A with FFmpeg. |
+| 0607 | `[TAG_HY41_RAD]` [Hy4.1 T2 gfx1151](../../deploy/radiance/hy41-gfx1151/README.md) | External Radiance plug-in, independent CPU and GPU probes. |
+| 0608 | `[TAG_HY41_RAD]` [Hy4.1 packing](../../deploy/radiance/hy41-gfx1151/pack/README.md) | Experimental AVX2 weight packing, with a separate executable. |
 | v84 setup | `[TAG_S1_RAD_DEFAULT]` 1M Radiance default and explicit alternatives | Deployment only. Compose profiles and dry-run routing. |

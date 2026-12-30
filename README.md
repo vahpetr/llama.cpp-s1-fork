@@ -26,6 +26,11 @@ The main server in `v84` includes sparse KV recovery from v82.
 The separate [Hy4.1 Flash server](deploy/hy41/README.md) includes the
 v83 DFly path. The earlier DeepSeek server remains independent.
 
+The [experimental Hy4.1 T2 profile](deploy/radiance/experimental/README.md)
+uses a separately compiled [HIP plug-in](deploy/radiance/hy41-gfx1151/README.md)
+on gfx1151. It runs offline using the upstream Radiance image, with no
+published ports. The v84 images and the default profile are unchanged.
+
 The GGUF Qwen3.8 profiles and the 780M hands publish port 8000 on `127.0.0.1`.
 For a trusted LAN, set `LLAMA_S1_BIND` to the host's private IP before running setup.
 The previous `0.0.0.0` binding exposes all interfaces, including privileged slot operations.

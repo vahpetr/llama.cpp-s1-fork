@@ -37,6 +37,20 @@ shorter API and browser smoke test covered each production gateway.
 This checks specific prompts and does not establish accuracy on arbitrary
 long tasks.
 
+## Separate experiment for Hy4.1 Flash T2
+
+The [gfx1151 plug-in](hy41-gfx1151/README.md) provides 15 HIP operations for
+Hy4.1 attention, gating, Engram and DFly selection. The
+[isolated example](experimental/README.md) uses a separate upstream image
+and a read-only plug-in mount. It has no WebUI or host port. Use the
+[GGUF profiles](../hy41/README.md) to run this family with llama.cpp.
+
+Build the plug-in and probes in a private directory. For containers
+running as UID 65532, check that `libhy1151.so` is readable and that
+`device-test` and `device-layer` are readable and executable. If your
+umask is 077, use `umask 022` in the build subshell. Keep the parent
+directory private and mount only the required artifacts read-only.
+
 ## Run locally
 
 For the default 1M profile, run `deploy/s1/setup-brain.sh --dry-run`,

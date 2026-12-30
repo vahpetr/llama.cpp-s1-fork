@@ -1,0 +1,80 @@
+{
+  "candidate": "hy41_rad_relayout_moe_iqr + r4d_hsimd_iqr_trellis_tile_v2",
+  "compiler": "GCC 13.3.0",
+  "engine_sha256": "29e08a73c40c26c9b9f8e44e0740040ec6ae6c577032cbc524d09e1b34a1624c",
+  "isa": "x86-64-v3",
+  "measured_pairs": 5,
+  "model_sha256": "27e8959caf1262d120b6b8c1c4100c50d591c89d5eae5e8dba685e63bef9ff85",
+  "probe_sha256": "efc33150eaa1427a1b656e21b0b3f8b00d99999fbe614b24362e6f9179093399",
+  "radiance": "9de96b5faed138c869a36611e8f269d229454c4c",
+  "reference": "halo_rad_relayout_moe_iqr",
+  "rows": [
+    {
+      "bytes": 2359808,
+      "exact": "6/6",
+      "expert": 0,
+      "layer": 1,
+      "op": 2,
+      "ref_us": 57462.72,
+      "roundtrip": 1,
+      "test_us": 431.63
+    },
+    {
+      "bytes": 2359808,
+      "exact": "6/6",
+      "expert": 511,
+      "layer": 1,
+      "op": 6,
+      "ref_us": 57300.04,
+      "roundtrip": 1,
+      "test_us": 437.06
+    },
+    {
+      "bytes": 2359808,
+      "exact": "6/6",
+      "expert": 0,
+      "layer": 21,
+      "op": 2,
+      "ref_us": 57431.55,
+      "roundtrip": 1,
+      "test_us": 431.94
+    },
+    {
+      "bytes": 2359808,
+      "exact": "6/6",
+      "expert": 511,
+      "layer": 21,
+      "op": 6,
+      "ref_us": 57362.87,
+      "roundtrip": 1,
+      "test_us": 431.8
+    },
+    {
+      "bytes": 2359808,
+      "exact": "6/6",
+      "expert": 0,
+      "layer": 41,
+      "op": 2,
+      "ref_us": 57427.48,
+      "roundtrip": 1,
+      "test_us": 432.45
+    },
+    {
+      "bytes": 2359808,
+      "exact": "6/6",
+      "expert": 511,
+      "layer": 41,
+      "op": 6,
+      "ref_us": 57457.47,
+      "roundtrip": 1,
+      "test_us": 432.41
+    }
+  ],
+  "source_sha256": {
+    "hy41-host.patch": "6709159daf1cd6be20423373daf87aaed688065a19ea7eb409740831d4bd2060",
+    "prepare.py": "b055d124729d57572db2e46375bfb83ead5d550a2810b2f5d85aad888a0f5c45",
+    "probe.cpp": "d00634e97c0bacaa8ee63df9f911006f6f782ad4b7e908d45b6356362fbb2945"
+  },
+  "timing": "Median CPU callback time per expert in microseconds. Excludes O_DIRECT read, inverse, comparisons and model execution.",
+  "warmups": 1
+}

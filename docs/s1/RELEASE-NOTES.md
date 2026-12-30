@@ -1,5 +1,12 @@
 # Release notes
 
+## After v84
+
+The [Hy4.1 Flash T2 experiment](../../deploy/radiance/experimental/README.md)
+adds sources, probes, checksums and isolated launch instructions for
+Radiance 2.14.0 on gfx1151. The published v84 images and tag
+`s1-public-b11481-c3d4259` are unchanged. No model or binary is included.
+
 ## v84
 
 `deploy/s1/setup-brain.sh` defaults to **Qwen3.8 Flash-Next Uncensored

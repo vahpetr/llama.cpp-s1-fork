@@ -1,0 +1,58 @@
+# Dedicated idle test host only. Pinned upstream engine with a separately built plug-in.
+name: hy41-t2-gfx1151
+services:
+  radiance:
+    profiles: [gfx1151]
+    image: stilldeadcode/radiance@sha256:4ffffc0fc6415aedb17a276ee1eb28c2e49bb73b7756714040c02ae59ef571b2
+    pull_policy: never
+    network_mode: none
+    restart: "no"
+    init: true
+    read_only: true
+    user: "65532:65532"
+    group_add: ["${RENDER_GID:?numeric rendering GID}"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ipc: private
+    ulimits: {core: 0}
+    pids_limit: 384
+    mem_limit: 92160m
+    memswap_limit: 92160m
+    stop_grace_period: 120s
+    tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777"]
+    environment: {HOME: /tmp, TMPDIR: /tmp}
+    devices:
+      - /dev/kfd:/dev/kfd:rw
+      - /dev/dri/renderD128:/dev/dri/renderD128:rw
+    logging:
+      driver: json-file
+      options: {max-size: 32m, max-file: "1"}
+    volumes:
+      - type: bind
+        source: "${T2_RAD:?absolute path to the verified T2 file}"
+        target: /model.rad
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${T2_PLUGIN:?absolute path to libhy1151.so}"
+        target: /opt/radiance/share/radiance/kernels/libhy1151.so
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "./hy41-t2-gfx1151-d${T2_DRAFT:-0}-76g.yaml"
+        target: /config/radiance.yaml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: "${T2_CORE:?absolute path to the host packing executable}"
+        target: /opt/radiance/bin/radiance
+        read_only: true
+        bind: {create_host_path: false}
+    entrypoint: ["/opt/radiance/bin/radiance"]
+    command: ["--config", "/config/radiance.yaml"]
+    healthcheck:
+      test: ["CMD", "curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "5", "http://127.0.0.1:18081/health"]
+      start_period: 390s
+      interval: 10s
+      timeout: 7s
+      retries: 3

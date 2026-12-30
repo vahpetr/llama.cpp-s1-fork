@@ -1,0 +1,103 @@
+--- a/libr4d/r4d_gdn_wmma.h
++++ b/libr4d/r4d_gdn_wmma.h
+@@ -8,0 +9 @@
++#include "rdna35.h"
+@@ -103 +104 @@
+-  return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
++  return hyv4::step<hyv4::Short16>(a, b, c);
+--- a/libr4d/r4d_mla_kv_bf16.hip
++++ b/libr4d/r4d_mla_kv_bf16.hip
+@@ -56,0 +57 @@
++#include "rdna35.h"
+@@ -76 +77 @@
+-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
++    return hyv4::step<hyv4::Short16>(a, b, c);
+@@ -101,4 +102 @@
+-        if constexpr (VEC) {
+-            return load_tr_b128(wb + (long)(k0 + 8 * (lane >> 4) + (lane & 7)) * wp + o0 +
+-                                8 * ((lane >> 3) & 1));
+-        } else {
++        {   // gfx11 has no global_load_tr. Load each of the eight rows across lanes.
+--- a/libr4d/r4d_attn_kv_sink_h256.hip
++++ b/libr4d/r4d_attn_kv_sink_h256.hip
+@@ -49,0 +50 @@
++#include "rdna35.h"
+@@ -141 +142 @@
+-    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
++    return hyv4::step<hyv4::Short16>(a, b, c);
+@@ -144 +145 @@
+-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
++    return hyv4::step<hyv4::Half16>(a, b, c);
+--- a/libr4d/r4d_common.h
++++ b/libr4d/r4d_common.h
+@@ -306,12 +306 @@
+-#if defined(__HIP_DEVICE_COMPILE__)
+-    // On gfx1201, LLVM omits s_wait_dscnt 0 for a local-only fence; emit it explicitly so LDS
+-    // stores land before the workgroup barrier.
+-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+-#if defined(__GFX12__)
+-    asm volatile("s_wait_dscnt 0" ::: "memory");
+-#endif
+-    __builtin_amdgcn_s_barrier();
+-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+-#else
+-    __syncthreads();
+-#endif
++    __syncthreads();  // gfx1151 uses a different wait-counter ISA.
+--- a/libr4d/r4d_mla_sink.hip
++++ b/libr4d/r4d_mla_sink.hip
+@@ -1057,26 +1057,3 @@
+-    /* More heads a workgroup load each key chunk once for more of them: the widest group (64,
+-     * 32 or 16 heads) that still leaves 64 workgroups, two to each of the card's 32 WGPs. The
+-     * choice moves no bits. */
+-    int hg = 1;
+-    for (int g : { 4, 2 })
+-        if (heads > 16 * (g / 2) && rows * splits * ((heads + 16 * g - 1) / (16 * g)) >= 64) {
+-            hg = g;
+-            break;
+-        }
+-    if (form == 1) hg = 1;
+-    if (form == 2 && heads > 16) hg = 2;
+-    if (form == 5 && heads > 32) hg = 4;
+-    /* The `hg` axis: rad-tune's, the same sixteen-head groups the law above and the form pins
+-     * take -- 1, 2 or 4 a workgroup, 0 the law. The pin above wins where it is set, so the test that
+-     * compares the forms still pins them. A group the shape cannot fill (the law's own bound,
+-     * heads > 16 * (hg / 2): a workgroup more than half used) is refused rather than launched with
+-     * idle groups, and every accepted value computes each head exactly as the others do, so the
+-     * choice moves no bits (tests/r4d_emu/test_mla_sink.cpp walks it). */
+-    if (!form) {
+-        const long long hgb = r4d_geti_or(a, "hg", 0);
+-        if (hgb) {
+-            if (hgb != 1 && hgb != 2 && hgb != 4) return RAD_E_UNSUPPORTED;
+-            if (heads <= 16 * (hgb / 2)) return RAD_E_UNSUPPORTED;
+-            hg = (int)hgb;
+-        }
+-    }
++    // One 16-head group. Explicitly keep all page/sequence laws and both
++    // stable/split modes. The optional gfx12 single-dispatch reduction is off.
++    if (r4d_geti_or(a, "hg", 0) > 1) return RAD_E_UNSUPPORTED;
+@@ -1143,5 +1120 @@
+-#define SINK_EMIT2(HG, WD, K8, KB)                                                                 \
+-    (fused ? SINK_EMIT3(HG, WD, K8, true, KB, false)                                               \
+-           : (last_reduce ? SINK_EMIT3(HG, WD, K8, false, KB, true)                                \
+-                          : SINK_EMIT3(HG, WD, K8, false, KB, false)))
+-/* `kb`: one key buffer (a second workgroup a WGP) or two (a barrier a chunk fewer). */
++#define SINK_EMIT2(HG, WD, K8, KB) (fused ? SINK_EMIT3(HG, WD, K8, true, KB, false) : SINK_EMIT3(HG, WD, K8, false, KB, false))
+@@ -1150,10 +1123,2 @@
+-    if (kv8) {
+-        if (hg == 4) rc = SINK_EMIT(4, true, true);
+-        else if (hg == 2) rc = SINK_EMIT(2, true, true);
+-        else rc = SINK_EMIT(1, true, true);
+-    } else if (hg == 4)
+-        rc = wide ? SINK_EMIT(4, true, false) : SINK_EMIT(4, false, false);
+-    else if (hg == 2)
+-        rc = wide ? SINK_EMIT(2, true, false) : SINK_EMIT(2, false, false);
+-    else
+-        rc = wide ? SINK_EMIT(1, true, false) : SINK_EMIT(1, false, false);
++    if (kv8) rc = SINK_EMIT(1, true, true);
++    else rc = wide ? SINK_EMIT(1, true, false) : SINK_EMIT(1, false, false);
+--- a/libr4d/r4d_idx_pool_gated_f32.hip
++++ b/libr4d/r4d_idx_pool_gated_f32.hip
+@@ -237 +237 @@
+-    (fp8 ? R4D_IPOOL1(G_, IM_, true, CH_) : R4D_IPOOL1(G_, IM_, false, CH_))
++    (fp8 ? RAD_E_UNSUPPORTED : R4D_IPOOL1(G_, IM_, false, CH_))
