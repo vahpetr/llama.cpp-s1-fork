@@ -63,5 +63,5 @@ if __name__ == "__main__":
     inspected = subprocess.check_output(
         ["docker", "image", "inspect", "--format", "{{.Id}}", V84],
         text=True, timeout=10)
-    check(inspected.strip() == CONFIG, "pull the published Linux amd64 v84 image first")
+    check(inspected.strip() in (CONFIG, V84.split("@")[1]), "pull the published Linux amd64 v84 image first")
     extract(root)

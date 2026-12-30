@@ -567,3 +567,14 @@ for the measured profiles and [settings](KNOBS.md#v79) for defaults.
 The protocol and storage checks do not constitute an EXACT gate on every model or
 prompt length. Speculative execution can change batching and is treated as a
 COMPOSITION risk. Timing comparisons apply only to the measured configurations.
+
+## v83 and v84
+
+| No. | Change | Class and checks |
+|---|---|---|
+| 0602 | `[TAG_HY41_DFLY]` [separate branch](../../deploy/hy41/README.md), DFly2 and DFly2.1 greedy | COMPOSITION. CPU architecture tests and Vulkan retrieval with both quants. |
+| 0603 | `[TAG_V84_RAD]` [gateway](../../tools/radiance-gateway/) | Opt-in HTTP routing and chat defaults. Seven Go tests. |
+| 0604 | `[TAG_V84_RAD]` [long chat deadlines](../../deploy/image/gateway-long.patch) | SCHED. Ten Go tests including body and timeout checks. |
+| 0605 | `[TAG_S1_DS41_RAD]` [external gfx1151 plug-in](../../deploy/radiance/port/gfx1151.patch) | COMPOSITION. CPU format and dispatch tests, synthetic GPU comparisons. |
+| 0606 | `[TAG_S1_DS41_RAD]` [first-pass routing](../../deploy/radiance/port/first-pass.patch) | SCHED. Route guards and full-weight A/B/B/A with FFmpeg. |
+| v84 setup | `[TAG_S1_RAD_DEFAULT]` 1M Radiance default and explicit alternatives | Deployment only. Compose profiles and dry-run routing. |

@@ -11,6 +11,19 @@ The historical tables describe v77 (fork revision `ba604efa9`, `p16f-tool-limits
 (`deploy/s1/`, v77); "-" = unset (the default). Rows marked (?) I have not re-checked
 against the code for this table.
 
+## v83 and v84
+
+| Control | Default and scope |
+|---|---|
+| `BRAIN_MODEL`, `BRAIN_CTX` | `[TAG_S1_RAD_DEFAULT]` Setup selects `radiance` and `1m`. Use `256k` for native. `qwen38` and `qwen4` select GGUF. The old `524k` command still selects GGUF. |
+| `RAD_MODEL`, `RENDER_GID` | Absolute .rad path and render group. Setup derives them from the model directory and the device. |
+| `LLAMA_S1_LONG_IMAGE` | Radiance 1M, defaults to `vahpetr/llama-cpp-s1-fork:v84-long`. `LLAMA_S1_IMAGE` controls other images. |
+| `RAD_CHAT_DEFAULTS=qwen38-fast` | `[TAG_V84_RAD]` Flash-Next gateway sampling defaults. Explicit request fields take precedence. |
+| `RAD_LONG_CHAT=1` | `[TAG_V84_RAD]` SCHED. Only on the long image for a matching Flash-Next YAML hash. |
+| `DS41_PLUGIN`, `DS41_ENGINE` | `[TAG_S1_DS41_RAD]` Read-only binds for [two local outputs](../../deploy/radiance/port/README.md). |
+| `HY41_MODELS_DIR`, `HY41_UID`, `HY41_GID` | `[TAG_HY41_DFLY]` [Hy GGUF](../../deploy/hy41/README.md) files and container identity. |
+| `--spec-type draft-dfly --spec-draft-n-max 3 --spec-draft-sampling greedy` | COMPOSITION. Only the separate Hy server. |
+
 ## v82
 
 No new switches. The 1M Flash-Next example keeps `LLAMA_SPARSE_KV_RESERVE_MIB=8192`

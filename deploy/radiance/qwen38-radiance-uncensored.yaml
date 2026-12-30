@@ -1,0 +1,32 @@
+server:
+  host: 127.0.0.1
+  port: 18081
+  no-cors: true
+memory:
+  gpu-memory-mib: 81920
+  host-mib: 8192
+  host-headroom-mib: 10240
+models:
+  flashnext:
+    model: /model.rad
+    tp: 1
+    placement: all_vram
+    ngram-placement: disk
+    max-model-len: 262144
+    vision-tower-placement: disk
+    kv-cache-dtype: i8
+    max-num-seqs: 1
+    max-num-batched-tokens: 1024
+    checkpoint-interval: 256
+    prefill-span: 4
+    prefill-span-pass: step
+    checkpoint-slots: 2
+    prefix-cache-mib: 512
+    prefix-resume: nearest
+    num-speculative-tokens: 5
+    draft-hybrid: off
+    draft-depth: fixed
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: token
+    chat-template-kwargs: '{"enable_thinking":false}'

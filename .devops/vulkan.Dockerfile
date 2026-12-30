@@ -186,6 +186,66 @@ RUN --network=none set -eu; \
     printf '%s\n' "$deepseek" | grep -F 'build 0, commit 41a7f3c68c01af07d5be88a5887908484c647523)'
 LABEL org.opencontainers.image.version=ffb9df672-s1-v82-source
 
+FROM docker.io/ubuntu:26.04 AS s1-hy41-builder
+RUN test "$(dpkg --print-architecture)" = amd64 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates git build-essential cmake glslc libvulkan-dev spirv-headers \
+        libshaderc-dev=2026.1-1 libshaderc1=2026.1-1 mesa-vulkan-drivers \
+    && mkdir -p /shaderc/usr/include \
+    && cp -a /usr/include/shaderc /shaderc/usr/include/
+RUN git init -q /repo \
+    && git -C /repo fetch --no-tags --depth=1 https://github.com/vahpetr/llama.cpp-s1-fork.git \
+        dca54bdf2cb897160df61357ebc66e8c5559d03b
+COPY deploy/image/build-hy41.sh deploy/image/system-shaderc.cmake deploy/image/hy41-server /recipe/
+RUN --network=none bash /recipe/build-hy41.sh
+
+# [TAG_HY41_DFLY] Keep both server ABIs outside /app.
+FROM s1-v82 AS s1-v83
+COPY --from=s1-hy41-builder --chown=0:0 --chmod=0555 /opt/hy41/ /opt/hy41/
+COPY --from=s1-web --chown=0:0 --chmod=0555 /app/tools/ui/dist/ /opt/hy41/ui/
+RUN --network=none set -eu; \
+    test -s /opt/hy41/ui/index.html; \
+    version="$(/opt/hy41/llama-server --version 2>&1)"; \
+    printf '%s\n' "$version" | grep -F 'commit e73911744-dfly-9c3441fb2)'
+LABEL org.opencontainers.image.version=ffb9df672-s1-v83-source
+
+# [TAG_V84_RAD] The extended deadlines require a separate build and pinned YAML.
+FROM build-src AS s1-long-source
+RUN --network=none git apply --no-index --unidiff-zero deploy/image/gateway-long.patch
+
+FROM golang@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS s1-go
+WORKDIR /src
+ENV CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off GOMAXPROCS=3 GOMEMLIMIT=500MiB
+
+FROM s1-go AS s1-gw
+COPY tools/radiance-gateway/ ./
+RUN --network=none go test -timeout 15s -count=1 -v ./... && \
+    go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /serve . && \
+    echo 'd5015a3285f5e30cd1a2448069e8c2485c00cb98ef7d62dc8f09a3591cacd000  /serve' | sha256sum -c -
+
+FROM s1-go AS s1-gw-long
+COPY --from=s1-long-source /app/tools/radiance-gateway/ ./
+RUN --network=none go test -timeout 15s -count=1 -v ./... && \
+    go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /serve . && \
+    echo '15001c930b7a81cfba3665e48f8c16955f9faf1cbb8e26408edb3f91d262c10f  /serve' | sha256sum -c -
+
+FROM stilldeadcode/radiance@sha256:4ffffc0fc6415aedb17a276ee1eb28c2e49bb73b7756714040c02ae59ef571b2 AS s1-rad-engine
+FROM s1-v83 AS s1-v84
+COPY --from=s1-rad-engine /opt/radiance/ /opt/radiance/
+COPY --from=s1-rad-engine /usr/lib/x86_64-linux-gnu/ /opt/radiance/runtime/lib/
+COPY --from=s1-rad-engine /lib64/ld-linux-x86-64.so.2 /opt/radiance/runtime/
+COPY --from=s1-rad-engine /usr/share/common-licenses/ /opt/radiance/runtime/common-licenses/
+COPY --from=s1-rad-engine /usr/share/doc/ /opt/radiance/runtime/doc/
+COPY --from=s1-go /usr/local/go/LICENSE /opt/radiance/share/doc/gateway/GO.LICENSE
+COPY LICENSE /opt/radiance/share/doc/gateway/LLAMA.LICENSE
+COPY --from=s1-gw --chmod=0555 /serve /opt/radiance/serve
+LABEL org.opencontainers.image.version=ffb9df672-s1-v84-source
+
+FROM s1-v84 AS s1-v84-long
+COPY --from=s1-gw-long --chmod=0555 /serve /opt/radiance/serve
+LABEL org.opencontainers.image.version=ffb9df672-s1-v84-long-source
+
 ### Server, Server only
 FROM base AS server
 

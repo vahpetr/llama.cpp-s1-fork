@@ -1,0 +1,57 @@
+# [TAG_HY41_DFLY] Text-only Hy4.1 Flash with DFly3. No persistent slot cache.
+name: s1-hy4-1-flash
+services:
+  server:
+    image: "${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v84}"
+    entrypoint: ["/opt/hy41/llama-server"]
+    init: true
+    restart: "no"
+    stop_grace_period: 90s
+    read_only: true
+    user: "${HY41_UID:-1000}:${HY41_GID:-1000}"
+    group_add: ["${RENDER_GID:?set the renderD128 group ID}"]
+    security_opt: ["no-new-privileges"]
+    cap_drop: ["ALL"]
+    ulimits: { core: 0 }
+    devices: ["/dev/dri/renderD128:/dev/dri/renderD128:rw"]
+    working_dir: /tmp
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=512m"]
+    ports: ["127.0.0.1:8000:8000"]
+    healthcheck:
+      test: ["CMD", "curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "5", "http://127.0.0.1:8000/health"]
+      start_period: 300s
+      interval: 10s
+      timeout: 7s
+      retries: 3
+    environment:
+      HOME: /tmp
+      MESA_SHADER_CACHE_DIR: /tmp
+      GGML_VK_VISIBLE_DEVICES: "0"
+      GGML_VK_SUBALLOCATION_BLOCK_SIZE: "4293918720"
+      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/radeon_icd.json
+    volumes:
+      - type: bind
+        source: "${HY41_MODELS_DIR:?set the model directory}/Hy4.1-flash-IQ4_XS-00001-of-00002.gguf"
+        target: /models/Hy4.1-flash-IQ4_XS-00001-of-00002.gguf
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: "${HY41_MODELS_DIR:?set the model directory}/Hy4.1-flash-IQ4_XS-00002-of-00002.gguf"
+        target: /models/Hy4.1-flash-IQ4_XS-00002-of-00002.gguf
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: "${HY41_MODELS_DIR:?set the model directory}/dfly-Hy4.1-flash-Q8_0.gguf"
+        target: /models/dfly-Hy4.1-flash-Q8_0.gguf
+        read_only: true
+        bind: { create_host_path: false }
+    command: >-
+      -m /models/Hy4.1-flash-IQ4_XS-00001-of-00002.gguf --alias Hy4.1-flash
+      -md /models/dfly-Hy4.1-flash-Q8_0.gguf -ngld 99
+      --spec-type draft-dfly --spec-draft-n-max 3 --spec-draft-sampling greedy
+      --load-mode none --lazy-mode on --device Vulkan0 -ngl 99 -fa on
+      --parallel 1 -c 32768 -b 1024 -ub 1024 -ctk f16 -ctv f16 --fit off
+      --cache-ram 0 --ctx-checkpoints 0 --no-context-shift --jinja
+      --chat-template-kwargs '{"reasoning_effort":"no_think"}'
+      --offline --ui --path /opt/hy41/ui --no-slots --metrics -lv 4 --log-colors off
+      --host 0.0.0.0 --port 8000 --timeout 21600

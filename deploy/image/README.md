@@ -1,4 +1,38 @@
-# Build and verify the v82 candidate
+# Build and verify the v84 images
+
+The [Vulkan Dockerfile](../../.devops/vulkan.Dockerfile) keeps its
+original default target. To build **Radiance 1M**, select `s1-v84-long`.
+For the [native alternative](../radiance/README.md), [Hy GGUF](../hy41/README.md)
+and existing profiles select `s1-v84`. Run from a clean checkout with
+Docker BuildKit, Git, network access to the pinned sources and enough
+disk and memory for a full Vulkan compile.
+
+```bash
+set -eo pipefail
+git archive HEAD | docker build --platform linux/amd64 --target s1-v84-long \
+  -f .devops/vulkan.Dockerfile -t llama-s1:v84-long-local -
+export LLAMA_S1_LONG_IMAGE=llama-s1:v84-long-local
+deploy/s1/setup-brain.sh --dry-run
+git archive HEAD | docker build --platform linux/amd64 --target s1-v84 \
+  -f .devops/vulkan.Dockerfile -t llama-s1:v84-local -
+export LLAMA_S1_IMAGE=llama-s1:v84-local
+```
+
+* `s1-v82` builds the main llama.cpp server and keeps DeepSeek as
+  described below. `s1-v83` builds Hy from the exact `s1-hy41` commit
+  and tree and runs CPU architecture tests. The UI comes from the same
+  source checkout as the main server.
+* `s1-v84` adds the pinned 2.14.0 Radiance runtime and the
+  [MIT gateway](../../tools/radiance-gateway/). `s1-v84-long` replaces
+  just that gateway with the [deadline patch](gateway-long.patch).
+  Both builds test the Go code offline and check the executable digest.
+  The optional [DS41 build](../radiance/port/README.md) is external.
+* The [published amd64 manifests](../../docs/s1/RELEASE-NOTES.md#v84)
+  identify the measured payloads. These recipes build from source.
+  Compiler, UI, version data and resulting image digests can differ.
+  The default image entry point is the main llama.cpp server in all cases.
+
+## Historical v82 build
 
 The `s1-v82` target in the [Vulkan Dockerfile](../../.devops/vulkan.Dockerfile)
 builds the main server from this checkout for Linux amd64. It replaces seven
@@ -29,7 +63,7 @@ engine sources with a locally generated WebUI. Revision metadata, UI bytes and
 compiler packages can differ from the measured build, so the binaries and
 image digest can differ too.
 
-## Verify the measured candidate
+## Verify the measured v82 runtime
 
 Use [the seven-file manifest](v82.sha256) only with the measured candidate
 (`ffb9df672-s1-v82`). Set `image` to its trusted local reference. The inherited
@@ -42,7 +76,7 @@ docker run --rm --network none --no-healthcheck -i --workdir /opt/deepseek41/bin
   --entrypoint sha256sum "$image" -c - < deploy/image/measured.sha256
 ```
 
-# Running DeepSeek V4.1 from the v81 image
+## Running DeepSeek V4.1 from the v81 image
 
 The default entry point remains `/app/llama-server` for Qwen and Muse. The
 DeepSeek server has its own launcher and libraries. Pass absolute paths to it.

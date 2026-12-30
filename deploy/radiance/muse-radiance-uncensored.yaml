@@ -1,0 +1,23 @@
+server:
+  host: 127.0.0.1
+  port: 18081
+  no-cors: true
+memory:
+  gpu-memory-mib: 81920
+  host-mib: 8192
+  host-headroom-mib: 10240
+models:
+  muse:
+    model: /model.rad
+    tp: 1
+    placement: all_vram
+    max-model-len: 131072
+    kv-cache-dtype: i8
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 2048
+    checkpoint-slots: 2
+    prefix-cache-mib: 512
+    prefix-resume: nearest
+    num-speculative-tokens: 15
+    draft-hybrid: off

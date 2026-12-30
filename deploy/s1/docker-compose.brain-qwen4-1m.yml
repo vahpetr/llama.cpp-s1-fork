@@ -8,7 +8,7 @@ services:
       context: ../..
       dockerfile: .devops/vulkan.Dockerfile
       target: s1-server
-    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v82}
+    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v84}
     container_name: llama-s1-brain-qwen4
     restart: unless-stopped
     stop_grace_period: 90s
@@ -70,7 +70,7 @@ services:
     volumes:
       - ${MODELS_DIR:-./models}/qwen4-35b-a3b:/models/qwen4-35b-a3b:ro
       - type: bind
-        source: ${SLOTS_DIR:-./slots}/v82/qwen4-${QWEN4_CTX:-1048576}-v${QWEN4_VISION:-1}-mtp${QWEN4_MTP:-0}
+        source: ${SLOTS_DIR:-./slots}/v84/qwen4-${QWEN4_CTX:-1048576}-v${QWEN4_VISION:-1}-mtp${QWEN4_MTP:-0}
         target: /slots
         bind: { create_host_path: false }
     entrypoint:

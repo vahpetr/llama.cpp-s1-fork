@@ -16,7 +16,7 @@ if [[ $1 != --inner ]]; then
     if [[ ! -e "$work/sdk" ]]; then
         python3 -IB "$here/libraries.py" "$work"
     fi
-    (cd "$work/sdk/lib"; sha256sum --check ../runtime.sha256)
+    (cd "$work/sdk/lib"; sha256sum --check "$here/ffmpeg.sha256")
     recipe=$here
     exec bwrap --die-with-parent --new-session --unshare-all --clearenv \
         --setenv PATH /usr/bin:/bin \

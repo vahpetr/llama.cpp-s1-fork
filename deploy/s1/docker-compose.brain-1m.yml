@@ -1,4 +1,4 @@
-# Brain, 1M context, one slot - AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S / gfx1151), 128 GB, Vulkan. Engine v82.
+# Brain, 1M context, one slot - AMD Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S / gfx1151), 128 GB, Vulkan. Image v84, engine v82.
 #
 # Model: Qwen3.8-Flash-Next-Uncensored i1-Q4_K_M (mradermacher) + the MTP draft head + the vision projector.
 # Context: 1 048 576 tokens in one slot = static YaRN x4 over the native 262 144 + QSA sparse attention from 64k.
@@ -8,7 +8,7 @@
 #   deploy/s1/setup-brain.sh        # downloads + checks the weights, pulls the image, starts this file, smoke-tests it
 #   direct Compose: create the private slot directory and export LLAMA_GTT_USED_PATH (deploy/README.md)
 #
-# Volumes: ./models holds the GGUFs (see deploy/README.md for the download commands), ./slots/v82 holds saved slots and the disk
+# Volumes: ./models holds the GGUFs (see deploy/README.md for the download commands), ./slots/v84 holds saved slots and the disk
 # prompt cache. Run only ONE server on the GPU at a time: a second model load next to this one runs the box out of memory.
 name: llama-s1-brain-1m
 services:
@@ -17,7 +17,7 @@ services:
       context: ../..
       dockerfile: .devops/vulkan.Dockerfile
       target: s1-server
-    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v82}
+    image: ${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v84}
     container_name: llama-s1-brain-1m
     restart: unless-stopped
     stop_grace_period: 90s            # on SIGTERM the server writes its slot to the disk prompt cache (a few seconds at 1M)
@@ -96,7 +96,7 @@ services:
     volumes:
       - ${MODELS_DIR:-./models}:/models:ro
       - type: bind
-        source: ${SLOTS_DIR:-./slots}/v82/brain-1m
+        source: ${SLOTS_DIR:-./slots}/v84/brain-1m
         target: /slots
         bind: { create_host_path: false }
       - ../../models/templates:/app/models/templates:ro   # chat template files of this tree (the image ships no models/)

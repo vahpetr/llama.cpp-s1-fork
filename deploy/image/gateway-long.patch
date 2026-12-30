@@ -1,0 +1,199 @@
+diff --git a/tools/radiance-gateway/gateway.go b/tools/radiance-gateway/gateway.go
+--- a/tools/radiance-gateway/gateway.go
++++ b/tools/radiance-gateway/gateway.go
+@@ -6,0 +7 @@
++	"crypto/sha256"
+@@ -8,0 +10 @@
++	"fmt"
+@@ -22,0 +25 @@
++	longChat      *http.Transport
+@@ -30,0 +34,27 @@
++}
++
++// Extended chat is opt-in. Accept the exact single-slot Qwen3.8 long
++// profiles from context.config plus the UI setting and final newline.
++// A client cannot enable the option or change either deadline.
++func (g *gateway) longProfile(b []byte, profile string) error {
++	if profile == "" {
++		return nil
++	}
++	if !g.fast || profile != "1" {
++		return errors.New("expected RAD_LONG_CHAT=1 and qwen38-fast")
++	}
++	var length string
++	switch fmt.Sprintf("%x", sha256.Sum256(b)) {
++	case "7211cc6ec580a28b48c2639fe1879745d683e055b1d6f7e96cd4ef47cf6e9ff2":
++		length = "524288"
++	case "7c8f8bcf02c87b8a11731f36071ce1de9cbbef7742174bd56fccc464a6e4de9f":
++		length = "1048576"
++	default:
++		return errors.New("expected pinned long Qwen3.8 profile")
++	}
++	if !bytes.Contains(b, []byte("\n    max-model-len: "+length+"\n")) {
++		return errors.New("unexpected context length")
++	}
++	g.longChat = g.transport.Clone()
++	g.longChat.ResponseHeaderTimeout = 40 * time.Minute
++	return nil
+@@ -210 +240 @@
+-	timeout := g.timeout
++	transport, timeout := g.transport, g.timeout
+@@ -212,0 +243,2 @@
++	} else if g.longChat != nil && path == "/v1/chat/completions" {
++		transport, timeout = g.longChat, 45*time.Minute
+@@ -226 +258 @@
+-	resp, err := g.transport.RoundTrip(req)
++	resp, err := transport.RoundTrip(req)
+diff --git a/tools/radiance-gateway/main.go b/tools/radiance-gateway/main.go
+--- a/tools/radiance-gateway/main.go
++++ b/tools/radiance-gateway/main.go
+@@ -117,0 +118,4 @@
++	h := newGateway("http://127.0.0.1:18081", os.DirFS("/opt/hy41/ui"), profile == "qwen38-fast")
++	if err = h.longProfile(b, os.Getenv("RAD_LONG_CHAT")); err != nil {
++		return err
++	}
+@@ -123 +126,0 @@
+-	h := newGateway("http://127.0.0.1:18081", os.DirFS("/opt/hy41/ui"), profile == "qwen38-fast")
+diff --git a/tools/radiance-gateway/main_test.go b/tools/radiance-gateway/main_test.go
+--- a/tools/radiance-gateway/main_test.go
++++ b/tools/radiance-gateway/main_test.go
+@@ -258,0 +259,139 @@
++
++// SHA-checked recipe from context.py plus the UI default used on s1.
++const half = `server:
++  host: 127.0.0.1
++  port: 18081
++  no-cors: true
++memory:
++  gpu-memory-mib: 81920
++  host-mib: 8192
++  host-headroom-mib: 10240
++models:
++  flashnext:
++    model: /model.rad
++    tp: 1
++    placement: all_vram
++    ngram-placement: disk
++    max-model-len: 524288
++    rope-scaling: yarn:2
++    vision-tower-placement: disk
++    kv-cache-dtype: i8
++    max-num-seqs: 1
++    max-num-batched-tokens: 1024
++    checkpoint-interval: 256
++    prefill-span: 4
++    prefill-span-pass: step
++    checkpoint-slots: 2
++    prefix-cache-mib: 512
++    prefix-resume: nearest
++    num-speculative-tokens: 5
++    draft-hybrid: off
++    draft-depth: fixed
++    draft-window: fixed
++    draft-coupling: on
++    draft-verify: token
++    chat-template-kwargs: '{"enable_thinking":false}'
++`
++
++func TestLongProfile(t *testing.T) {
++	full := strings.NewReplacer("524288", "1048576", "yarn:2", "yarn:4").Replace(half)
++	for _, b := range []string{half, full} {
++		g := newGateway("", nil, true)
++		if !localConfig([]byte(b)) || g.longProfile([]byte(b), "") != nil || g.longChat != nil {
++			t.Fatal("enabled long profile without opt-in")
++		}
++		if err := g.longProfile([]byte(b), "1"); err != nil {
++			t.Fatal(err)
++		}
++		if g.longChat == nil || g.longChat.ResponseHeaderTimeout != 40*time.Minute ||
++			g.timeout != 30*time.Minute || g.transport.ResponseHeaderTimeout != 10*time.Minute {
++			t.Fatal("unexpected deadlines")
++		}
++	}
++	for _, cfg := range []struct {
++		yaml, flag string
++		fast       bool
++	}{
++		{half, "true", true},
++		{half, "1", false},
++		{strings.Replace(half, "false}'", "true}'", 1), "1", true},
++		{strings.Replace(half, `    chat-template-kwargs: '{"enable_thinking":false}'`+"\n", "", 1), "1", true},
++		{half + "\n", "1", true},
++		{strings.Replace(half, "flashnext:", "other:", 1), "1", true},
++		{strings.Replace(half, "524288", "131072", 1), "1", true},
++		{strings.Replace(half, "524288", "1048576", 1), "1", true},
++		{strings.Replace(full, "yarn:4", "yarn:2", 1), "1", true},
++	} {
++		g := newGateway("", nil, cfg.fast)
++		if g.longProfile([]byte(cfg.yaml), cfg.flag) == nil || g.longChat != nil {
++			t.Fatal("accepted incorrect profile")
++		}
++	}
++}
++
++func TestLongChatIsolation(t *testing.T) {
++	g := fixture(t, func(w http.ResponseWriter, r *http.Request) {
++		time.Sleep(70 * time.Millisecond)
++		w.Header().Set("Content-Type", "application/json")
++		fmt.Fprint(w, "{}")
++	})
++	if err := g.longProfile([]byte(half), "1"); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(g.longChat.CloseIdleConnections)
++	g.timeout = 20 * time.Millisecond
++	g.transport.ResponseHeaderTimeout = 20 * time.Millisecond
++	if response(g, "POST", chat, "{}").Code != 200 {
++		t.Fatal("long chat inherited short deadline")
++	}
++	for _, path := range []string{"/tokenize", "/apply-template"} {
++		if response(g, "POST", path, "{}").Code != 504 {
++			t.Fatal("extended unrelated POST", path)
++		}
++	}
++}
++
++// The UI sends automatic ceilings even when the user has left the
++// reasoning selector at Default. Do not treat these as an effort request
++// or overwrite them. The backend applies its model-level fallback.
++// The two ceilings are examples taken from the 128K browser test.
++func TestLongBrowserDefaultAndLow(t *testing.T) {
++	for _, low := range []bool{false, true} {
++		ceiling := "60193"
++		if low {
++			ceiling = "512"
++		}
++		g := fixture(t, func(w http.ResponseWriter, r *http.Request) {
++			var body fields
++			if json.NewDecoder(r.Body).Decode(&body) != nil ||
++				string(body["thinking_budget_tokens"]) != ceiling ||
++				string(body["reasoning_budget_tokens"]) != ceiling ||
++				string(body["temperature"]) != "0" || body["reasoning_effort"] != nil ||
++				body["thinking_token_budget"] != nil || body["tools"] == nil {
++				t.Error("browser controls lost or rewritten")
++			}
++			if low {
++				var kw fields
++				if json.Unmarshal(body["chat_template_kwargs"], &kw) != nil ||
++					string(kw["enable_thinking"]) != "true" {
++					t.Error("lost explicit Low")
++				}
++			} else if body["chat_template_kwargs"] != nil {
++				t.Error("Default should use the pinned YAML fallback")
++			}
++			w.Header().Set("Content-Type", "application/json")
++			fmt.Fprint(w, "{}")
++		})
++		if err := g.longProfile([]byte(half), "1"); err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(g.longChat.CloseIdleConnections)
++		body := fmt.Sprintf(`{"tools":[{"type":"function"}],"thinking_budget_tokens":%s,"reasoning_budget_tokens":%s`, ceiling, ceiling)
++		if low {
++			body += `,"chat_template_kwargs":{"enable_thinking":true}`
++		}
++		if response(g, "POST", chat, body+"}").Code != 200 {
++			t.Fatal("long chat UI defaults")
++		}
++	}
++}

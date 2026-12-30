@@ -3,7 +3,9 @@
 # verifies the weights, pulls the image, starts the compose file and smoke-tests it. Idempotent: re-run it any time, finished
 # steps are skipped (a downloaded file is re-hashed only if its size or mtime changed).
 #
-#   deploy/s1/setup-brain.sh                    # 1M context (108 GiB host setting, see docs/s1/DEPLOY.md)
+#   deploy/s1/setup-brain.sh                    # Radiance 1M by default
+#   BRAIN_CTX=256k deploy/s1/setup-brain.sh     # native Radiance 256k
+#   BRAIN_MODEL=qwen38 deploy/s1/setup-brain.sh # GGUF 1M
 #   BRAIN_CTX=524k deploy/s1/setup-brain.sh     # 524k context (fits GTT 104 GiB)
 #   BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh  # native Qwen4-35B-A3B, vision on, optional QWEN4_MTP=1
 #   deploy/s1/setup-brain.sh --dry-run          # print every step and size, change nothing
@@ -21,8 +23,15 @@ usage() { sed -n '2,/^set -/ { /^set -/!p; }' "${BASH_SOURCE[0]}" | sed 's/^# \{
 parse_args "$@"
 [ "$ONLY" = encode ] && die "the brain has no encode step (--only download | up)"
 
-BRAIN_MODEL="${BRAIN_MODEL:-qwen38}"
+# [TAG_S1_RAD_DEFAULT] Keep the pre-existing 524k command on its GGUF profile.
 BRAIN_CTX="${BRAIN_CTX:-1m}"
+if [[ $BRAIN_CTX == 524k ]]; then BRAIN_MODEL=${BRAIN_MODEL:-qwen38}; fi
+BRAIN_MODEL=${BRAIN_MODEL:-radiance}
+if [[ $BRAIN_MODEL == radiance ]]; then
+    source "$HERE/setup-radiance.sh"
+    rad_setup
+    exit 0
+fi
 PORT=8000
 case "$BRAIN_CTX" in
     1m)   COMPOSE="$HERE/docker-compose.brain-1m.yml";   CONTAINER=llama-s1-brain-1m;   NEED_GTT_MIB=110592
@@ -55,7 +64,7 @@ case "$BRAIN_MODEL" in
         PORT="${QWEN4_PORT:-8000}"
         EXPECT="native Qwen4, one slot of $QWEN4_CTX tokens, vision=$QWEN4_VISION MTP=$QWEN4_MTP"
         ;;
-    *) die "BRAIN_MODEL must be qwen38 or qwen4" ;;
+    *) die "BRAIN_MODEL must be radiance, qwen38 or qwen4" ;;
 esac
 MODELS_DIR=$(realpath -m -- "${MODELS_DIR:-$HERE/models}")
 export MODELS_DIR
@@ -65,7 +74,7 @@ if [ "${BUILD:-0}" = 1 ]; then
     # Keep local builds separate from the published image tag.
     LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-llama-s1:local}"
 fi
-export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v82}"
+export LLAMA_S1_IMAGE="${LLAMA_S1_IMAGE:-vahpetr/llama-cpp-s1-fork:v84}"
 
 # ---- weights, sha256 as published on Hugging Face (LFS oid) and checked against my local files, as of 2026-10-10 ----------
 # Target: mradermacher's imatrix Q4_K_M of orcarouter/Qwen3.8-Flash-Next-Uncensored, published as 3 parts to concatenate.
@@ -224,7 +233,7 @@ if want up; then
     if [ "$BRAIN_MODEL" = qwen4 ]; then
         slot_profile="qwen4-$QWEN4_CTX-v$QWEN4_VISION-mtp$QWEN4_MTP"
     fi
-    (umask 077; run mkdir -p "$SLOTS_DIR/v82/$slot_profile")
+    (umask 077; run mkdir -p "$SLOTS_DIR/v84/$slot_profile")
     if [ "$DRY_RUN" = 0 ] && docker ps --format '{{.Names}}' | grep -qE '^llama-s1-(brain|hands)' \
         && ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER"; then
         warn "another llama-s1 container is running; two model loads on one GPU run the box out of memory"

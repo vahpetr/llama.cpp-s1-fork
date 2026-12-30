@@ -1,5 +1,32 @@
 # Release notes
 
+## v84
+
+`deploy/s1/setup-brain.sh` defaults to **Qwen3.8 Flash-Next Uncensored
+Radiance 1M**. Select `BRAIN_CTX=256k` for 262,144 native positions,
+or `BRAIN_MODEL=qwen38` to keep using Vulkan GGUF. The default image
+entry point stays unchanged. Stop the previous GPU server first.
+
+| Linux amd64 image on Docker Hub | Manifest digest |
+|---|---|
+| `vahpetr/llama-cpp-s1-fork:v84` and `:v84k` | `sha256:4dd83ddc445760a086a93d9121d731dac4954f2515729ed2631d670606673c4c` |
+| `vahpetr/llama-cpp-s1-fork:v84-long` | `sha256:0e99d22e9c802b5ea4bea7eae4241ada3a0089f9fffe8071d414f553ebc14fd9` |
+
+These images include the v82 main server, independent v81 DeepSeek
+server and [v83 Hy4.1 GGUF server with DFly](../../deploy/hy41/README.md).
+The [Radiance profiles](../../deploy/radiance/README.md) are separate,
+without access to host tools or llama.cpp slot files. The long image
+extends deadlines for approved Qwen chat configurations. Use a new
+`v84/` directory for GGUF and keep v81 or local v82 data for rollback.
+The historical v82 and v83 image tags were local.
+
+## v83
+
+The [independent branch](https://github.com/vahpetr/llama.cpp-s1-fork/tree/dca54bdf2cb897160df61357ebc66e8c5559d03b)
+adds greedy DFly to e73911744. The 32K IQ4_XS example uses a 1,024-token
+microbatch. The Q3_K_M 1M example passed allocation with an 8K retrieval
+test. It has no measurement of a full 1M prompt.
+
 ## v82
 
 **Automatic recovery after a sparse KV refusal (release candidate)**
@@ -7,8 +34,7 @@
 The main server in the measured Linux amd64 build reports `b11402-ffb9df672-s1-v82`.
 Patch 0601 extends the [v81 public checkout](https://github.com/vahpetr/llama.cpp-s1-fork/commit/9801101cb428df50ffd771d73ded45ca7ec00be4).
 The separate DeepSeek server and CPU backends come from [v81](#v81).
-**Availability is local only.** The Compose defaults `:v82` and `:v82k` are planned
-tags. The [source build](../../deploy/image/README.md) produces a separate
+**Availability is local only.** The [source build](../../deploy/image/README.md) produces a separate
 `ffb9df672-s1-v82-source` build with its own WebUI and revision metadata.
 Use fresh `v82/` directories and
 keep the previous checkout, image and slot files for [rollback](DEPLOY.md#5-rollback).

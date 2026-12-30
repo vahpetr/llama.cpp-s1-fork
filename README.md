@@ -1,40 +1,56 @@
-# llama.cpp for Strix Halo — Qwen3.8 Flash-Next on Vulkan
+# llama.cpp for Strix Halo
 
-The default s1 brain runs **Qwen3.8-Flash-Next Uncensored i1-Q4_K_M** in one 1,048,576-token slot on an
-AMD Ryzen AI Max+ 395 (Radeon 8060S, gfx1151, 128 GB) with Vulkan/RADV. Run `deploy/s1/setup-brain.sh`
-for this profile. Choose `BRAIN_CTX=524k` for the smaller Flash-Next context. The same engine image,
-`vahpetr/llama-cpp-s1-fork:v82`, also supports **Qwen4-35B-A3B** and **Muse Glimmer 1.5 30B**.
+Run **Qwen3.8 Flash-Next Uncensored Radiance at 1M** with
+`deploy/s1/setup-brain.sh`. The default profile uses IQR V4,
+1,048,576 positions with YaRN ×4, INT8 KV, MTP5 and API ID `flashnext`.
+The WebUI and API listen on `http://127.0.0.1:8000/`. The tested host
+has a Ryzen AI Max+ 395 (gfx1151), 128 GB RAM, 108 GiB GTT, KFD and
+local NVMe storage. The weights alone take 121.7 GB.
 
-**v82 release candidate.** A shorter text request can now recover the idle slot after
-a live sparse KV memory refusal. The server checks actual headroom before proceeding.
-All five Compose profiles use `/app/llama-server`. The [separate DeepSeek server](deploy/image/README.md)
-is unchanged from v81. The examples target `:v82` and `:v82k` once published.
-For a [local build](deploy/image/README.md), set `LLAMA_S1_IMAGE=llama-s1:v82-local` before setup.
-[Release notes and recovery guidance](docs/s1/RELEASE-NOTES.md#v82)
+```bash
+deploy/s1/setup-brain.sh --dry-run
+deploy/s1/setup-brain.sh
+```
 
-Qwen3.8 and the 780M hands publish port 8000 on `127.0.0.1`.
+[Weight and launch instructions](deploy/radiance/README.md) include all
+seven profiles, the smaller native 262,144-token alternative and the
+[DeepSeek 1214 plug-in build](deploy/radiance/port/README.md).
+The default setup uses `v84-long` and explicitly launches the Radiance
+gateway. The image's normal entry point stays `/app/llama-server`.
+See [release digests](docs/s1/RELEASE-NOTES.md#v84).
+
+## Vulkan and GGUF alternatives
+
+For persistent slots, use `BRAIN_MODEL=qwen38 deploy/s1/setup-brain.sh`.
+The main server in `v84` includes sparse KV recovery from v82.
+The separate [Hy4.1 Flash server](deploy/hy41/README.md) includes the
+v83 DFly path. The earlier DeepSeek server remains independent.
+
+The GGUF Qwen3.8 profiles and the 780M hands publish port 8000 on `127.0.0.1`.
 For a trusted LAN, set `LLAMA_S1_BIND` to the host's private IP before running setup.
 The previous `0.0.0.0` binding exposes all interfaces, including privileged slot operations.
-Keep those endpoints behind access controls. Use a fresh `slots/v82/` directory for this release
+Keep those endpoints behind access controls. Use a fresh `slots/v84/` directory for this release
 and keep your earlier checkout and slot files for [rollback](docs/s1/DEPLOY.md#5-rollback).
-The 1M Flash-Next profile requires [sparse KV headroom](deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
+The 1M GGUF Flash-Next profile requires [sparse KV headroom](deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
 including at least 8 GiB of available host memory after growth and 8 GiB of free swap.
 Setup detects the GPU counter. Set `LLAMA_GTT_USED_PATH`
 explicitly for direct Compose use.
 
 | Model | Context | Setup |
 |---|---:|---|
-| Qwen3.8-Flash-Next Uncensored i1-Q4_K_M (default) | 1,048,576 with YaRN | `deploy/s1/setup-brain.sh` |
+| Qwen3.8 Flash-Next Radiance IQR V4 (default) | 1,048,576 with YaRN | `deploy/s1/setup-brain.sh` |
+| Qwen3.8 Flash-Next Radiance IQR V4 | 262,144 native | `BRAIN_CTX=256k deploy/s1/setup-brain.sh` |
+| Qwen3.8-Flash-Next Uncensored i1-Q4_K_M | 1,048,576 with YaRN | `BRAIN_MODEL=qwen38 deploy/s1/setup-brain.sh` |
 | Qwen3.8-Flash-Next Uncensored i1-Q4_K_M | 525,312 with YaRN | `BRAIN_CTX=524k deploy/s1/setup-brain.sh` |
 | Qwen4-35B-A3B Q4_K_M (optional) | 1,048,576 native | `BRAIN_MODEL=qwen4 deploy/s1/setup-brain.sh` |
 | Muse Glimmer 1.5 30B INT4 (optional) | 1,048,576 | [Local weights and Compose](deploy/README.md#muse-glimmer-15-30b) |
 
 The v82 engine builds on the [v80 engine](https://github.com/vahpetr/llama.cpp-s1-fork/commit/9ee5586717d7d7e971a58291ebb73b4a75faaccf)
 and supports atomic restore into an empty slot, structured chat with literal media markers, and optional
-sparse KV allocation. The 1M Flash-Next profile allocates target KV in 8,192-token steps.
-Both Flash-Next profiles use the Flash-Next template and MTP head. Qwen4 uses its embedded
+sparse KV allocation. The 1M GGUF Flash-Next profile allocates target KV in 8,192-token steps.
+Both GGUF Flash-Next profiles use the Flash-Next template and MTP head. Qwen4 uses its embedded
 template and defaults to vision on and MTP off. Muse uses host DFlash2 and stores the local
-attention rings with a manual slot save. The 780M hands use `:v82k`.
+attention rings with a manual slot save. The 780M hands use `:v84k`.
 
 [Deployment and rollback](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
 
@@ -121,7 +137,7 @@ not tested.
 
 ```sh
 git clone -b s1-public https://github.com/vahpetr/llama.cpp-s1-fork && cd llama.cpp-s1-fork
-deploy/s1/setup-brain.sh --dry-run && deploy/s1/setup-brain.sh           # Strix Halo: default Qwen3.8 Flash-Next 1M brain
+deploy/s1/setup-brain.sh --dry-run && deploy/s1/setup-brain.sh           # Strix Halo: default Radiance 1M brain
 bash deploy/balkon/setup-hands.sh --dry-run && bash deploy/balkon/setup-hands.sh   # Radeon 780M: 5-slot hands
 ```
 
@@ -133,17 +149,17 @@ Choose one brain profile per GPU. Qwen4 can also be started directly with its
 
 1. Entry points: `deploy/s1/setup-brain.sh` (brain), `deploy/balkon/setup-hands.sh` (hands), `deploy/setup-common.sh` (shared
    checks), `deploy/README.md` (what the scripts do, by-hand route).
-2. Compose files: `deploy/s1/docker-compose.brain-1m.yml` (1M), `deploy/s1/docker-compose.brain-524k.yml` (524k),
+2. [Radiance](deploy/radiance/README.md), [Hy4.1](deploy/hy41/README.md) and GGUF Compose files: `deploy/s1/docker-compose.brain-1m.yml` (1M), `deploy/s1/docker-compose.brain-524k.yml` (524k),
    `deploy/s1/docker-compose.brain-qwen4-1m.yml` (native Qwen4), `deploy/s1/docker-compose.brain-muse-1m.yml` (Muse),
    `deploy/balkon/docker-compose.hands.yml` (hands).
 3. Run every script with `--dry-run` first: it prints each check, file and size and changes nothing.
-4. The scripts check docker and the compose plugin, the Hugging Face CLI, free disk, the GTT limit and the Vulkan device; they
+4. For GGUF the scripts check docker and the compose plugin, the Hugging Face CLI, free disk, the GTT limit and the Vulkan device; they
    download the weights, check sha256, (hands) re-encode with `tools/s1/gguf_hc_q8.py`, pull the image, start the compose and
    smoke-test it.
 5. Hardware for the 1M brain: Strix Halo with 128 GB and GTT 108 GiB (`ttm.pages_limit=28311552`). For the hands: a Radeon
    780M-class box with 96 GB and GTT 78 GiB.
-6. Weights and sha256: [docs/s1/WEIGHTS.md](docs/s1/WEIGHTS.md). About 160 GB free disk for Flash-Next brain downloads and 150 GB for the hands. Qwen4 sizes and the separate Muse files are listed with the weights.
-7. Choose the v82 candidate with `LLAMA_S1_IMAGE`. For an s1 source build, use the [tracked-source build recipe](deploy/README.md#the-image).
+6. GGUF weights and sha256: [docs/s1/WEIGHTS.md](docs/s1/WEIGHTS.md). About 160 GB free disk for Flash-Next brain downloads and 150 GB for the hands. Qwen4 sizes and the separate Muse files are listed with the weights.
+7. For GGUF builds choose the v84 image with `LLAMA_S1_IMAGE`. For an s1 source build, use the [tracked-source build recipe](deploy/README.md#the-image).
 8. Verify: `curl -sf http://127.0.0.1:8000/health`, `/props` shows `n_ctx` 1048576, then one chat request
    ([docs/s1/DEPLOY.md](docs/s1/DEPLOY.md), "Smoke checks").
 9. Flags and environment knobs with defaults and classes: [docs/s1/KNOBS.md](docs/s1/KNOBS.md).
@@ -156,7 +172,7 @@ Choose one brain profile per GPU. Qwen4 can also be started directly with its
 - Two slots give no extra total throughput on these boxes; a second slot is for concurrency only.
 - After a checkpoint rewind the continuation can differ from a fresh prefill at near-tie tokens (same math, different batch
   shape). The restored state is verified; the text is not guaranteed byte-identical.
-- Disk-cache entries are tied to a cache key. Keep v82 storage separate from earlier releases. [docs/s1/DEPLOY.md](docs/s1/DEPLOY.md) has the details.
+- Disk-cache entries are tied to a cache key. Keep v84 storage separate from earlier releases. [docs/s1/DEPLOY.md](docs/s1/DEPLOY.md) has the details.
 - One model load per GPU at a time: a build or a second load next to a loaded 1M model has run the 128 GB box out of memory.
 - Single-user setups; no multi-tenant hardening beyond upstream's.
 - The 524k profile has no v73 measurements; the 780M chat number comes from v77k. See the [v81 validation scope](docs/s1/RELEASE-NOTES.md#v81) for earlier single-slot results.
