@@ -543,6 +543,20 @@ target_compile_features(test-rad1 PRIVATE cxx_std_17)
 llama_test(test-rad1)
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
+    # [TAG_RAD1_CPU] Test-only single-node graphs require the built-in CPU backend.
+    if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+        foreach(model IN ITEMS qwen38 mistral5)
+            set(probe test-rad1-${model})
+            add_executable(${probe} ${probe}.cpp rad1-${model}.cpp rad1-catalog.cpp)
+            target_compile_features(${probe} PRIVATE cxx_std_17)
+            target_link_libraries(${probe} PRIVATE ggml ggml-cpu)
+            if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+                target_compile_options(${probe} PRIVATE -ffp-contract=off)
+            endif()
+            llama_test(${probe})
+        endforeach()
+    endif()
+
     # Needs non-public ggml-impl.h
     llama_build_and_test(test-gguf.cpp)
 

@@ -223,12 +223,13 @@ struct sample {
 };
 
 std::vector<sample> directory(table dir, table encs, table planes, uint64_t start, uint64_t end,
-                              strings & text, std::ostream * out) {
+                              strings & text, std::ostream * out, std::vector<rad1_matrix> & matrices) {
     check_experts(dir);
     std::unordered_set<view> names;
     std::vector<sample> samples;
     uint64_t next = start;
     uint64_t used = 0;
+    uint64_t remaining = 128u << 20;
     for (size_t i = 0; i < dir.size(); ++i) {
         const auto e = dir[i];
         const auto name = text.get(e.u64(0));
@@ -271,6 +272,23 @@ std::vector<sample> directory(table dir, table encs, table planes, uint64_t star
         }
         // Some block tensors have a global placement ID (layer == -1).
         const bool selected = (layer == 0 && expert == 0) || (expert < 0 && name.substr(0, 6) == "blk.0.");
+        // [TAG_RAD1_CPU] Save the caller's selection, in caller order. Do not
+        // read any weights until the entire catalog has passed validation.
+        auto matrix = std::find_if(matrices.begin(), matrices.end(),
+                                   [&](const rad1_matrix & m) { return m.name == name; });
+        if (matrix != matrices.end()) {
+            require(rank == 2, "requested tensor is not a matrix");
+            matrix->scheme = enc.label(0);
+            matrix->transform = enc.label(24);
+            matrix->quant = quant;
+            matrix->options = options;
+            matrix->layer = layer;
+            matrix->expert = expert;
+            matrix->slot = e.i32(88);
+            matrix->rows = rows;
+            matrix->cols = cols;
+            matrix->enc = e.u32(24);
+        }
         uint64_t cursor = off;
         for (size_t k = 0; k < n; ++k) {
             const auto plane = planes[size_t(first) + k];
@@ -280,7 +298,15 @@ std::vector<sample> directory(table dir, table encs, table planes, uint64_t star
                     "plane out of bounds");
             require(size == plane_size(descriptor(enc, k), rows, cols), "wrong plane byte count");
             cursor = base + size;
-            if (selected) {
+            if (matrix != matrices.end()) {
+                require(size <= remaining, "RAD1 matrix selection exceeds 128 MiB");
+                remaining -= size;
+                const auto p = descriptor(enc, k);
+                matrix->planes.push_back({std::string(p.label(0)), p.u32(24), p.u32(28),
+                                          p.u64(32), p.u64(40), p.u64(48), p.u64(56), base,
+                                          std::vector<uint8_t>(size_t(size))});
+            }
+            if (selected && matrices.empty()) {
                 require(samples.size() < 1024, "excessive block sample count");
                 samples.push_back({i, k, base, size});
             }
@@ -362,9 +388,7 @@ std::string read_at(std::istream & input, uint64_t off, size_t count) {
     return bytes;
 }
 
-} // namespace
-
-void inspect_rad1(std::istream & input, std::ostream * out) {
+void read_catalog(std::istream & input, std::ostream * out, view arch, std::vector<rad1_matrix> & matrices) {
     input.seekg(0, std::ios::end);
     const std::streamoff size = input.tellg();
     require(size >= 248, "truncated header");
@@ -404,6 +428,9 @@ void inspect_rad1(std::istream & input, std::ostream * out) {
     }
     for (size_t p = 16; p <= 48; p += 8) {
         const auto str = text.get(h.u64(p));
+        if (p == 16 && !matrices.empty()) {
+            require(str == arch, "wrong RAD1 architecture");
+        }
         if (out) {
             *out << '\t' << hex(str);
         }
@@ -427,7 +454,7 @@ void inspect_rad1(std::istream & input, std::ostream * out) {
     for (size_t i = 0; i < encs.size(); ++i) {
         check_encoding(encs[i], out);
     }
-    const auto samples = directory(dir, encs, planes, data, uint64_t(size), text, out);
+    const auto samples = directory(dir, encs, planes, data, uint64_t(size), text, out, matrices);
     vocabulary(prefix, h.u64(136), vocab.size(), text, out);
 
     // All bounds and geometries have been checked before any weight reads.
@@ -446,4 +473,34 @@ void inspect_rad1(std::istream & input, std::ostream * out) {
         }
         require(out->flush().good(), "cannot write dump");
     }
+}
+
+} // namespace
+
+void inspect_rad1(std::istream & input, std::ostream * out) {
+    std::vector<rad1_matrix> none;
+    read_catalog(input, out, {}, none);
+}
+
+std::vector<rad1_matrix> load_rad1(std::istream & input, const std::string & arch,
+                                   const std::vector<std::string> & names) {
+    require(!arch.empty() && !names.empty() && names.size() <= 32, "invalid RAD1 matrix selection");
+    std::unordered_set<view> seen;
+    std::vector<rad1_matrix> matrices(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+        require(!names[i].empty() && seen.insert(names[i]).second, "empty or duplicate requested name");
+        matrices[i].name = names[i];
+    }
+    read_catalog(input, nullptr, arch, matrices);
+    for (const auto & m : matrices) {
+        require(!m.planes.empty(), "requested RAD1 matrix missing");
+    }
+    for (auto & m : matrices) {
+        for (auto & p : m.planes) {
+            input.seekg(std::streamoff(p.offset));
+            input.read(reinterpret_cast<char *>(p.data.data()), std::streamsize(p.data.size()));
+            require(input.good(), "short matrix read");
+        }
+    }
+    return matrices;
 }

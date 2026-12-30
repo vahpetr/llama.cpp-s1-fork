@@ -16,6 +16,8 @@ against the code for this table.
 | Command | Scope |
 |---|---|
 | `test-rad1 [--dump] FILE` | `[TAG_RAD1_CATALOG]` DIAG. Read-only RAD1 v2 catalog check. Omit all arguments to run the synthetic CTest. `--dump` emits TSV including template, vocabulary and small weight samples. Keep it private. |
+| `test-rad1-qwen38 [--bench] [FILE]` | `[TAG_RAD1_CPU]` DIAG. Qwen3.8 Flash-Next IQR V4, layer 0 expert 0, gate/up and down. |
+| `test-rad1-mistral5 [FILE]` | `[TAG_RAD1_CPU]` DIAG. Mistral 5 Nano IQ8R RTN, block 0 GDP output projection. |
 
 The probe requires ordered, non-overlapping tables, entries and planes. Tables
 must precede the weight pool, with at most 64 MiB of front matter and 128 MiB
@@ -26,6 +28,81 @@ checks plane geometry and samples up to 16 bytes at each end of the nonexpert
 planes in block 0 and the planes of layer 0 expert 0 (1,024 planes maximum).
 It does not decode weights or change the model loader.
 Compare locally with `python3 -IB tests/rad1-reference.py --check build/bin/test-rad1 FILE`.
+
+The two numerical tests use the built-in GGML CPU backend (`GGML_CPU=ON`,
+`GGML_BACKEND_DL=OFF`, `LLAMA_USE_SYSTEM_GGML=OFF`). Run without model
+arguments for synthetic fixtures. A local file selects real matrices by name
+after catalog validation (up to 32 matrices and 128 MiB of plane data).
+Each test executes a custom GGML CPU node with F32 activation and result
+tensors. Its callback retains the prepared weights outside the graph.
+These measurements cover individual operations only. Neither test starts
+a server, samples tokens or changes the GGUF path.
+
+```bash
+cmake --build build --target test-rad1 test-rad1-qwen38 test-rad1-mistral5 test-gguf
+ctest --test-dir build -R '^(test-rad1(-qwen38|-mistral5)?|test-gguf)$' --output-on-failure
+build/bin/test-rad1-qwen38 --bench "$QWEN_RAD"
+build/bin/test-rad1-mistral5 "$MISTRAL_RAD"
+```
+
+For an optional comparison against a local Radiance 2.14.0 checkout
+(`9de96b5faed138c869a36611e8f269d229454c4c`), use the following from the
+fork root after a shared Linux CPU build. The Qwen reference expects AVX2
+and FMA, and the Mistral reference expects AVX-512. The regular targets
+are independent of that checkout.
+
+```bash
+bash tests/rad1-qwen38-upstream.sh "$RADIANCE" build "$QWEN_RAD"
+bash tests/rad1-mistral5-reference.sh "$RADIANCE" build "$MISTRAL_RAD"
+```
+
+## Optional gfx1151 tests
+
+The HIP SDK under `$ROCM_PATH` must provide `llvm/bin/clang++`, `include/hip`,
+`amdgcn/bitcode` and `lib/libamdhip64.so.7`. The two build scripts print the
+executable SHA-256 without opening the GPU. The pinned checkout above adds
+Radiance's original `libhalo` kernels for paired timings. Passing `-` as the
+second argument builds `test-rad1-mistral5-hip-native` or
+`test-rad1-qwen38-hip-native` for correctness checks only. Each takes the
+same single model argument as its paired counterpart.
+
+```bash
+bash tests/rad1-mistral5-hip.sh "$ROCM_PATH" "$RADIANCE" build
+bash tests/rad1-qwen38-hip.sh "$ROCM_PATH" "$RADIANCE" build
+```
+
+Run the following commands only in an authorized exclusive GPU window on
+an idle Linux gfx1151 wave32 host, under its GPU lock and job limits.
+Use the reviewed executables and the same SDK.
+
+```bash
+LD_LIBRARY_PATH="$ROCM_PATH/lib" build/bin/test-rad1-mistral5-hip "$MISTRAL_RAD"
+LD_LIBRARY_PATH="$ROCM_PATH/lib" build/bin/test-rad1-qwen38-hip "$QWEN_RAD"
+```
+
+Both Qwen executables run two gate/up paths automatically. `control`
+reproduces libhalo's biased accumulation. Its `original_f32_gate=FAIL`
+is diagnostic and disqualifies that path as a candidate. `direct` converts
+integer dot products to FP32 without the bias. It must match the CPU wave
+simulation in BF16 and stay within 0.02 relative RMS of the FP32 projection.
+Both down projections must stay within 0.005. The paired build requires
+BF16 parity with libhalo for control gate/up and both down projections.
+It reports direct gate/up differences separately.
+
+The probes use synthetic activations and one selected projection or expert.
+Timings cover repeated launches on prepared buffers. They exclude startup,
+tokenization, KV cache management and full-model inference. These tests do
+not register a GGML GPU backend or establish TTFT or tokens per second.
+
+The numerical probes adapt Radiance's `core/runtime/cputail*.cpp`,
+`kernelcommon/rad_gpu_iqr.h`, `kernelcommon/rad_gpu_iqr_dec.h`,
+`kernelcommon/rad_gpu_fwht_gfx11.h`,
+`libquant/lq_grid.cpp`, `abi/rad_plugin.h`, `libref` routines and
+`libhalo/{halo_q8.h,halo_gemm_fp8a8.hip,halo_moe_iqr.hip,halo_moe_gemv.hip}`.
+Copyright 2026 Deadcode and the radiance contributors.
+Retain the [Apache-2.0 license](../../deploy/radiance/port/LICENSE),
+[notices](../../deploy/radiance/port/NOTICE) and [GGML attribution](../../deploy/radiance/port/LICENSE.ggml)
+with redistributed adaptations. The surrounding fork retains its MIT license.
 
 ## v83 and v84
 

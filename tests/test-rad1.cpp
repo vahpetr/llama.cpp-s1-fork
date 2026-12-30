@@ -112,7 +112,43 @@ void self_test() {
         }
     }
 
+    // [TAG_RAD1_CPU] Names are resolved in request order. Read a full plane,
+    // not the packed size inferred from the product of the dimensions.
+    const auto matrices = load_rad1(input, "test", {"b", "a"});
+    const auto & b0 = matrices.at(0);
+    const auto & codes = b0.planes.at(0);
+    if (b0.name != "b" || b0.rows != 2 || b0.cols != 3 || b0.slot != 1 || b0.scheme != "plain" ||
+            codes.role != "codes" || codes.dtype != 19 || codes.offset != data_start + 4096 ||
+            codes.data != std::vector<uint8_t>{'A', 'B', 'C', 'D'} || matrices.at(1).slot != 0) {
+        throw std::runtime_error("incorrect selected matrix");
+    }
+
     size_t negatives = 0;
+    auto reject_selection = [&](const std::string & bytes, const char * arch,
+                                const std::vector<std::string> & names, const char * reason) {
+        std::istringstream bad(bytes);
+        try {
+            load_rad1(bad, arch, names);
+        } catch (const std::runtime_error & e) {
+            if (std::string(e.what()).find(reason) != std::string::npos) {
+                ++negatives;
+                return;
+            }
+            throw;
+        }
+        throw std::runtime_error(std::string("accepted invalid selection, expected ") + reason);
+    };
+    reject_selection(valid, "other", {"a"}, "architecture");
+    reject_selection(valid, "test", {"c"}, "missing");
+    reject_selection(valid, "test", {"b", "b"}, "duplicate");
+    reject_selection(valid, "test", {}, "selection");
+    auto rank_one = valid;
+    put(rank_one, dir + 28, 1, 4);
+    put(rank_one, dir + 32, 7);
+    reject_selection(rank_one, "test", {"a"}, "not a matrix");
+    auto bad_vocab = valid;
+    put(bad_vocab, vocab + 60, 2, 4);
+    reject_selection(bad_vocab, "test", {"a"}, "special token");
     auto reject = [&](const char * reason, auto mutate) {
         auto b = valid;
         mutate(b);
