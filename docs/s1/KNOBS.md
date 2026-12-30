@@ -276,6 +276,77 @@ Keep the [Apache-2.0 license](../../deploy/radiance/port/LICENSE),
 [notices](../../deploy/radiance/port/NOTICE) and [GGML attribution](../../deploy/radiance/port/LICENSE.ggml)
 with these adaptations. The surrounding fork retains its MIT license.
 
+## RAD1 HIP profiling and alternating prompts
+
+`[TAG_RAD1_GPU_TUNE]` DIAG 0616 uses the [same offline builds and model
+limits](#rad1-hip-block-probes). Both still process one token at a time.
+The kernel changes apply to these tests only. Server, GGUF, deployment
+and build defaults stay unchanged.
+
+| Option | Shared test protocol for the full stack with a bounded expert cache |
+|---|---|
+| `--profile` | Use `--repeat 5`, at least two predictions and neither `--check` nor `--alt-ids`. Only the last requested decode step of run 5 records HIP events. Earlier EOS fails the profile. |
+| `--alt-ids i,j,...` | Supply a different prompt B with the same length as A and `--repeat 3..32`. Every third run uses B. Each run resets sequence state and retains the expert cache. With `--check`, the first A and first B each get CPU replay. |
+
+Mistral enforces this protocol. Flash-Next can profile the final run of
+other repeat counts, permits identical A and B and accepts both options
+together. Use the shared settings for comparisons. Profile the 0615 Japan
+prompt with its original prediction count. For the alternating runs, add
+France as B and request two predictions per prompt. Check each command
+with `--plan` first. Run one command at a time under the exclusive GPU
+lock and limits in an authorized window as above.
+
+```bash
+LD_LIBRARY_PATH="$libs" "$qwen" --cache-pairs 3584 --profile --repeat 5 "${qwen_args[@]}"
+LD_LIBRARY_PATH="$libs" "$mistral" --cache-mib 10240 --profile --repeat 5 "${mistral_args[@]}"
+LD_LIBRARY_PATH="$libs" "$qwen" --cache-pairs 2048 --check --repeat 3 \
+    --alt-ids 760,6511,314,9338,369 --ids 760,6511,314,6124,369 --generate 2 "$QWEN_RAD"
+LD_LIBRARY_PATH="$libs" "$mistral" --cache-mib 5120 --check --repeat 3 \
+    --alt-ids 1,2599,9056,1398,10188,1460 "$MISTRAL_RAD" 1,2599,9056,1398,14756,1460 2
+```
+
+For timing, replace `--check --repeat 3` with `--repeat 11` (`AABAABAABAA`).
+Keep the same 2,048 pairs for Flash-Next and 5,120 MiB for Mistral.
+Record binary and model digests with standard output.
+`case`, `unique_pairs` and `union_pairs` identify the input, its distinct
+logical expert pairs and the cumulative set size. Check `route_hash`,
+greedy IDs and full logit hashes per input across runs. Flash-Next reports
+post-run route readback separately in `route_d2h_bytes`. Mistral counts
+routes before slot remapping. The [event report](../../tests/rad1-hip-profile.h)
+groups `calls` and `ms` by `stage`. Expect 905 labelled intervals across
+18 stages for Flash-Next and 498 across 21 stages for Mistral. Their sum
+`total_ms` includes queue gaps within those stages and skips host cache
+servicing. Measure throughput with profiling and CPU replay off.
+
+[Flash-Next](../../tests/rad1-flashnext-hip.hip) keeps the E4M3
+hyper-connection down projection (320 × 10,240) and BF16 matrices
+(4 × 10,240 and 1, 96 or 512 × 2,560) in row order. It sums FP32
+products in increasing column order. Normalization computes 2,560 squares
+in parallel and adds them in the original FP64 order. This adds 20,480
+bytes of on-chip LDS per normalization workgroup (30,728 bytes total)
+and leaves the external device allocation unchanged.
+
+[Mistral](../../tests/rad1-mistral5-device.h)
+packs affine I8 weights and BF16 scales in place at K = 4,096 or 12,288
+with N divisible by 32. Its top-10 router breaks ties by lower expert ID.
+The one-block Mistral `--check` also compares both packed shapes against
+the raw kernel and exercises routing ties. The [Flash-Next CPU fixture](../../tests/test-rad1-flashnext.cpp)
+checks the AAB schedule, pair counts and route order.
+
+The companion piagent runner labels these builds `qwen-norm-` (v3)
+and `m5-tuned-` (v2). Append `profile-smoke`, `profile`, `mix-check`
+or `mix-mid` to select the one-block check, event profile, CPU replay
+or 11-run timing. Compare with the corresponding `qwen-` or `m5-` control.
+For the mixed prompts above, expect 1,955 distinct expert pairs across
+both inputs on Flash-Next and 1,383 on Mistral. Require matching greedy
+IDs, logit and route hashes, counts and misses. These short token-ID runs
+showed no reliable first-run gain for Mistral. See the piagent report
+`docs/verification/2026-12-30-rad1-native-gpu-tuning.md` and adjacent CSV.
+
+Additional adaptations from the same Radiance revision and licenses above
+use `kernelcommon/rad_gpu_fp8_wmma_gfx11.h` and
+`libhalo/halo_{hc_read,gemm_fp8a8,router_sigmoid_gemm}.hip`.
+
 ## v83 and v84
 
 | Control | Default and scope |

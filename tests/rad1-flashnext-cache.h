@@ -9,6 +9,35 @@
 
 namespace q38 {
 
+// [TAG_RAD1_GPU_TUNE] The alternate route enters once every three runs,
+// after two passes on A. The cache survives across independent sequences.
+inline bool alternate_run(int run) { return run%3 == 0; }
+
+struct route_summary {
+    uint64_t hash = 14695981039346656037ull;
+    size_t unique = 0, cumulative = 0;
+
+    // ids is layer-major, then token-major, then rank-major. Count logical
+    // (layer, expert) keys including the protected BF16 pairs.
+    route_summary(const std::vector<int> & ids, size_t depth, size_t choices, std::vector<uint8_t> & seen) {
+        if (!depth || !choices || ids.empty() || ids.size()%depth || seen.size() != depth*choices) {
+            throw std::invalid_argument("invalid route dimensions");
+        }
+        std::vector<uint8_t> current(seen.size());
+        const size_t stride = ids.size()/depth;
+        for (size_t j = 0; j < ids.size(); ++j) {
+            if (ids[j] < 0 || size_t(ids[j]) >= choices) {
+                throw std::invalid_argument("invalid logical route ID");
+            }
+            const size_t key = (j/stride)*choices+ids[j];
+            hash = (hash^key)*1099511628211ull;
+            unique += !current[key];
+            current[key] = seen[key] = 1;
+        }
+        cumulative = std::count(seen.begin(),seen.end(),uint8_t(1));
+    }
+};
+
 // Every finite BF16 router vector has exactly one ID at each rank.
 // Count better IDs independently, preserving the reference's tie break.
 #if defined(__HIP__) || defined(__HIPCC__)

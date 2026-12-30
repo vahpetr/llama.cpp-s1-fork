@@ -8,6 +8,7 @@
 #include "rad1-flashnext.h"
 #include "rad1-graph.h"
 #include "rad1-hip-runtime.h"
+#include "rad1-hip-profile.h"
 #include "rad1-flashnext-cache.h"
 
 #include <algorithm>
@@ -167,30 +168,100 @@ __global__ void projected(matrix w, const int8_t * codes, const float * scales, 
     }
 }
 
-__global__ void dense(const uint16_t * w, const float * x, float * y, int rows, int cols, bool inject) {
-    const int r = blockIdx.x*blockDim.x+threadIdx.x;
-    if (r >= rows) {
-        return;
-    }
+// [TAG_RAD1_GPU_TUNE] DIAG 0616. Adapted from Radiance 9de96b5f,
+// kernelcommon/rad_gpu_fp8_wmma_gfx11.h (e4m3 fallback) and
+// libhalo/halo_hc_read.hip (hc_inj_kernel and hcf_down_dec1_gemv_body).
+// Preserve the two E4M3-fn NaNs, signed zero and the subnormal branch.
+__device__ __forceinline__ float e4m3(unsigned code) {
+    const unsigned sign = (code&128u)<<24, mag = code&127u;
+    const float normal = __uint_as_float((120u<<23)+(mag<<20));
+    const float value = mag < 8 ? float(mag)*0x1p-9f : normal;
+    return mag == 127 ? NAN : __uint_as_float(__float_as_uint(value)|sign);
+}
+
+// Keep the original contiguous RAD1 rows. Cooperatively load four products
+// per lane into LDS. The CPU reference rounds after each FP32 add, so one
+// lane per row consumes products in increasing K, without split-K or FMA.
+// For the one- and four-output gates a block holds a full row. Larger
+// matrices share the activation tile across multiple rows.
+static_assert(offsetof(workspace,x)%16 == 0 && offsetof(workspace,norm)%16 == 0);
+
+template<int rows, int cols, bool hc = false>
+__global__ __launch_bounds__(128) void ordered_rows(matrix m, const float * x, float * y) {
+    constexpr int tile = rows == 1 ? cols : 256;
+    constexpr int chunks = tile/4;
+    static_assert(cols%tile == 0 && tile%128 == 0 && rows*chunks%128 == 0);
+    // Pad the stride by one float4 so row owners read distinct LDS banks.
+    __shared__ float4 products[rows][chunks+1];
+    const int tid = threadIdx.x, first = blockIdx.x*rows;
+    const auto * a = reinterpret_cast<const float4 *>(x);
     float sum = 0;
-    for (int j = 0; j < cols; ++j) {
-        sum += x[j]*widen(w[j*rows+r]);
+#pragma unroll 1
+    for (int base = 0; base < cols/4; base += chunks) {
+#pragma unroll 4
+        for (int p = tid; p < rows*chunks; p += 128) {
+            const int r = p/chunks, c = p%chunks, k = base+c;
+            const int index = (first+r)*(cols/4)+k;
+            float4 v = a[k];
+            if constexpr (hc) {
+                const unsigned raw = static_cast<const uint32_t *>(m.codes)[index];
+                const float scale = static_cast<const float *>(m.scales)[index/32];
+                v.x *= e4m3(raw)*scale;
+                v.y *= e4m3(raw>>8)*scale;
+                v.z *= e4m3(raw>>16)*scale;
+                v.w *= e4m3(raw>>24)*scale;
+            } else {
+                const uint2 b = static_cast<const uint2 *>(m.codes)[index];
+                v.x *= widen(uint16_t(b.x));
+                v.y *= widen(uint16_t(b.x>>16));
+                v.z *= widen(uint16_t(b.y));
+                v.w *= widen(uint16_t(b.y>>16));
+            }
+            products[r][c] = v;
+        }
+        __syncthreads();
+        if (tid < rows) {
+#pragma unroll 16
+            for (int i = 0; i < chunks; ++i) {
+                const float4 v = products[tid][i];
+                sum += v.x;
+                sum += v.y;
+                sum += v.z;
+                sum += v.w;
+            }
+        }
+        if constexpr (cols > tile) {
+            __syncthreads();
+        }
     }
-    y[r] = bf(inject ? 2.f*sigmoid(sum/4.f) : sum);
+    if (tid < rows) {
+        if constexpr (hc) {
+            sum = silu(sum/4.f);
+        } else if constexpr (cols == width) {
+            sum = 2.f*sigmoid(sum/4.f);
+        }
+        y[first+tid] = bf(sum);
+    }
 }
 
 __global__ void normalize(const float * x, const float * gain, float * y, bool ple) {
     const int base = n*blockIdx.x;
     __shared__ float scale;
     __shared__ float values[n];
+    // [TAG_RAD1_GPU_TUNE] Compute independent squares across the block.
+    // Keep each product in FP64 and the reference's serial order of adds.
+    __shared__ double squares[n];
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        values[i] = x[base+i];
+        const float v = x[base+i];
+        values[i] = v;
+        squares[i] = double(v)*v;
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         double ss = 0;
+#pragma unroll 16
         for (int j = 0; j < n; ++j) {
-            ss += double(values[j])*values[j];
+            ss += squares[j];
         }
         scale = ple ? float(1./sqrt(ss/n+double(eps))) : 1.f/sqrtf(float(ss/n)+eps);
     }
@@ -200,9 +271,8 @@ __global__ void normalize(const float * x, const float * gain, float * y, bool p
     }
 }
 
-template<bool down>
-__global__ void hc_project(matrix m, const float * x, const float * fp8, float * y) {
-    constexpr int cols = down ? width : 320, rows = down ? 320 : width, group = down ? 128 : 80;
+__global__ void hc_up(matrix m, const float * x, const float * fp8, float * y) {
+    constexpr int cols = 320, rows = width, group = 80;
     const int r = blockIdx.x*blockDim.x+threadIdx.x;
     const auto * w = static_cast<const uint8_t *>(m.codes);
     const auto * f = static_cast<const float *>(m.scales);
@@ -214,7 +284,7 @@ __global__ void hc_project(matrix m, const float * x, const float * fp8, float *
             sum += x[j]*(fp8[w[j*rows+r]]*scale);
         }
     }
-    y[r] = down ? bf(silu(sum/4.f)) : bf(sigmoid(sum));
+    y[r] = bf(sigmoid(sum));
 }
 
 __global__ void mix_streams(workspace * w) {
@@ -523,8 +593,8 @@ static_assert(sizeof(packed_pair) == 2488408);
 struct options {
     const char * path = nullptr;
     int depth = layers, predict = 1, repeats = 1, pairs = 128;
-    std::vector<int> prompt{9419};
-    bool verify = false, resident = false, plan = false;
+    std::vector<int> prompt{9419}, alternate;
+    bool verify = false, resident = false, plan = false, profile = false;
     size_t capacity() const { return prompt.size() + predict - 1; }
     bool layer_major() const { return !resident && pairs < depth*top && prompt.size() > 1; }
 };
@@ -545,6 +615,9 @@ struct budget {
 budget preflight(const options & o, const rad1_reader & reader) {
     for (int id : o.prompt) {
         require(id >= 0 && size_t(id) < reader.tokens().size(), "unknown token ID");
+    }
+    for (int id : o.alternate) {
+        require(id >= 0 && size_t(id) < reader.tokens().size(), "unknown alternate token ID");
     }
     const size_t limit = o.resident ? 68*gib : o.pairs > 128 ? 15*gib : o.depth == 1 ? 768*mib : 5*gib;
     const size_t slots = o.resident ? layers*choices : o.pairs;
@@ -600,6 +673,9 @@ struct model {
     const rad1_reader & reader;
     runtime rt;
     hipStream_t stream;
+    // [TAG_RAD1_GPU_TUNE] Events are created only after the control runs.
+    // Restart at upload boundaries so host cache misses stay out of device totals.
+    radgpu::profile profile;
     workspace * w;
     const float * fp8;
     const float * rope;
@@ -642,7 +718,9 @@ struct model {
     const uint16_t * bf16(const string & tensor, uint64_t rows, uint64_t cols) {
         auto m = reader.load(tensor);
         q38::validate_plain(m,{rows,cols});
-        return upload(transpose<uint16_t>(m.planes[0].data,rows,cols));
+        auto * dst = array<uint16_t>(rows*cols);
+        rt.upload(dst,m.planes[0].data.data(),m.planes[0].data.size());
+        return dst;
     }
 
     matrix affine(const string & tensor, uint64_t rows, uint64_t cols) {
@@ -655,11 +733,15 @@ struct model {
         const uint64_t rows = up ? width : 320, cols = up ? 320 : width, group = up ? 80 : 128;
         auto m = reader.load(tensor);
         q38::validate_affine(m,{rows,cols},4,group,false);
-        const auto scales = transpose<float>(m.planes[1].data,rows,cols/group);
-        for (float v : scales) {
-            require(std::isfinite(v), "invalid HC scale");
+        const auto & scales = m.planes[1].data;
+        for (size_t j = 0; j < scales.size()/4; ++j) {
+            require(std::isfinite(read<float>(scales,j)), "invalid HC scale");
         }
-        return {upload(transpose<uint8_t>(m.planes[0].data,rows,cols)),upload(scales)};
+        if (!up) {
+            return {upload(m.planes[0].data),upload(scales)};
+        }
+        return {upload(transpose<uint8_t>(m.planes[0].data,rows,cols)),
+                upload(transpose<float>(scales,rows,cols/group))};
     }
 
     mixer connection(const string & p, bool output = false) {
@@ -861,12 +943,17 @@ struct model {
     }
 
     void hyper(const mixer & m) {
+        profile.start();
         normalize<<<4,256,0,stream>>>(w->h,m.norm,w->norm,false);
-        hc_project<true><<<5,64,0,stream>>>(m.down,w->norm,fp8,w->down);
-        hc_project<false><<<width/128,128,0,stream>>>(m.up,w->down,fp8,w->mix);
+        profile.mark("hc_norm");
+        ordered_rows<8,width,true><<<320/8,128,0,stream>>>(m.down,w->norm,w->down);
+        profile.mark("hc_down");
+        hc_up<<<width/128,128,0,stream>>>(m.up,w->down,fp8,w->mix);
         mix_streams<<<n/128,128,0,stream>>>(w);
+        profile.mark("hc_upmix");
         if (m.injection) {
-            dense<<<1,128,0,stream>>>(m.injection,w->norm,w->inject,4,width,true);
+            ordered_rows<1,width><<<4,128,0,stream>>>(matrix{m.injection,nullptr},w->norm,w->inject);
+            profile.mark("hc_inj");
         }
         check(hipGetLastError());
     }
@@ -875,6 +962,7 @@ struct model {
         auto row = q38::ple_row(reader,tokens,pos);
         require(row.size() == n, "wrong PLE row");
         rt.upload(w->x,row.data(),n*4);
+        profile.start();
         project(ple.key,w->x,w->key,width,n);
         project(ple.value,w->x,w->value,n,n);
         normalize<<<4,256,0,stream>>>(w->key,ple.wk,w->kn,true);
@@ -883,36 +971,46 @@ struct model {
         normalize<<<4,256,0,stream>>>(w->gv,ple.wc,w->gvn,true);
         convolution<<<width/128,128,0,stream>>>(ple.conv,w->gvn,ple.ker,3,w->gv,w->h);
         check(hipGetLastError());
+        profile.mark("ple");
     }
 
     void run_attention(const layer & l, int pos) {
         hyper(l.attention);
         if (l.keys) {
             project<true>(l.input,w->x,w->inz,2*nh*dk,n);
+            profile.mark("trunk");
             project(l.k,w->x,w->key,nkv*dk,n);
             project(l.v,w->x,w->value,nkv*dk,n);
             qk<<<nh+nkv,dk,0,stream>>>(w,l.qw,l.kw,rope,l.keys,l.values,pos);
             qsa<<<nh,dk,0,stream>>>(w,l.keys,l.values,pos);
+            profile.mark("qsa");
         } else {
-            dense<<<1,128,0,stream>>>(l.ab,w->x,w->ab,2*heads,n,false);
+            ordered_rows<4,n><<<2*heads/4,128,0,stream>>>(matrix{l.ab,nullptr},w->x,w->ab);
+            profile.mark("gdn_ab");
             project<true>(l.input,w->x,w->inz,width+heads*hd,n);
+            profile.mark("trunk");
             convolution<<<width/128,128,0,stream>>>(l.conv,w->inz,l.ker,1,nullptr,w->qkv);
             recurrent<<<heads,hd,0,stream>>>(w,l.recurrent,l.alog,l.dt,l.norm);
+            profile.mark("gdn");
         }
         check(hipGetLastError());
         project(l.out,w->context,w->y,n,heads*hd);
         write_streams<<<width/128,128,0,stream>>>(w);
         check(hipGetLastError());
+        profile.mark("attn_out");
     }
 
     void run_moe(int index, int pos) {
         const auto & l = block[index];
         int * ids = routes+(index*opt.capacity()+pos)*top;
         hyper(l.mlp);
-        dense<<<choices/128,128,0,stream>>>(l.router,w->x,w->logits,choices,n,false);
-        dense<<<1,128,0,stream>>>(l.share,w->x,&w->share_gate,1,n,false);
+        ordered_rows<8,n><<<choices/8,128,0,stream>>>(matrix{l.router,nullptr},w->x,w->logits);
+        profile.mark("router_dense");
+        ordered_rows<1,n><<<1,128,0,stream>>>(matrix{l.share,nullptr},w->x,&w->share_gate);
+        profile.mark("share_gate");
         route<<<1,choices,0,stream>>>(w,ids);
         check(hipGetLastError());
+        profile.mark("router_top");
         if (!l.directory) {
             int order[top];
             pair_ref selected[top];
@@ -922,20 +1020,25 @@ struct model {
                 selected[j] = acquire(index*choices+order[j]);
             }
             rt.upload(w->selected,selected,sizeof(selected));
+            profile.start();
         } else {
             hits += top;
         }
         project(l.shared_gu,w->x,w->gu,ffn,n);
         gated<<<inner/128,128,0,stream>>>(w);
         project(l.shared_dn,w->mid,w->shared,n,inner);
+        profile.mark("shared");
         quantize<<<n/128,128,0,stream>>>(w->x,w->a,w->s,&w->fault);
         expert<false><<<dim3(ffn/4,top),128,0,stream>>>(w,l.directory,ids,fp8);
+        profile.mark("expert_gu");
         gated<<<dim3(inner/128,top),128,0,stream>>>(w);
         quantize<<<top*inner/128,128,0,stream>>>(w->mid,w->a,w->s,&w->fault);
         expert<true><<<dim3(n/4,top),128,0,stream>>>(w,l.directory,ids,fp8);
+        profile.mark("expert_dn");
         combine<<<n/128,128,0,stream>>>(w);
         write_streams<<<width/128,128,0,stream>>>(w);
         check(hipGetLastError());
+        profile.mark("combine");
     }
 
     // One custom node dispatches the full causal stack. Intermediate block
@@ -1002,6 +1105,7 @@ struct model {
             rt.upload(w->h,src,width*4);
             hyper(final);
             radgpu::launch_head(head_codes,head_scales,w->x,logits,vocabulary,n,stream);
+            profile.mark("head");
             rt.download(dst,logits,vocabulary*4);
         });
         const float * out = graph.run(hidden.data());
@@ -1009,6 +1113,21 @@ struct model {
             require(std::isfinite(out[i]), "invalid Flash-Next logit");
         }
         return floats(out,out+vocabulary);
+    }
+
+    // Post-run diagnostics only. Logical order is always layer, token, rank.
+    // Read only generated positions if EOS left part of the window unused.
+    std::vector<int> logical_routes() {
+        const size_t count = tokens.size()*top;
+        std::vector<int> ids(opt.depth*count);
+        if (tokens.size() == opt.capacity()) {
+            rt.download(ids.data(),routes,ids.size()*sizeof(int));
+        } else {
+            for (int i = 0; i < opt.depth; ++i) {
+                rt.download(ids.data()+i*count,routes+i*opt.capacity()*top,count*sizeof(int));
+            }
+        }
+        return ids;
     }
 
     void compare(const char * field, int l, const floats & cpu, const float * gpu, bool host = false) {
@@ -1091,20 +1210,24 @@ options parse(int argc, char ** argv) {
             o.resident = true;
         } else if (arg == "--plan") {
             o.plan = true;
+        } else if (arg == "--profile") {
+            o.profile = true;
         } else if (arg == "--check") {
             o.verify = true;
-        } else if (arg == "--ids" && i+1 < argc) {
+        } else if ((arg == "--ids" || arg == "--alt-ids") && i+1 < argc) {
             string s(argv[++i]);
             require(!s.empty() && s.back() != ',', "empty token");
             std::istringstream input(s);
-            o.prompt.clear();
+            auto & selected = arg == "--ids" ? o.prompt : o.alternate;
+            selected.clear();
             while (std::getline(input,s,',')) {
-                o.prompt.push_back(number(s));
+                selected.push_back(number(s));
             }
         } else if (!o.path && !arg.empty() && arg.front() != '-') {
             o.path = argv[i];
         } else {
-            throw std::invalid_argument("usage: [--layers N] [--ids i,j,...] [--generate N] [--repeat N] "
+            throw std::invalid_argument("usage: [--layers N] [--ids i,j,...] [--alt-ids i,j,...] "
+                                        "[--generate N] [--repeat N] [--profile] "
                                         "[--plan] [--check] [--cache-pairs N | --resident] MODEL");
         }
     }
@@ -1113,6 +1236,9 @@ options parse(int argc, char ** argv) {
             o.capacity() <= q38::max_context, "unsupported model, depth, batch, repeat or context");
     require(o.pairs >= top && o.pairs <= 4096 && (!o.resident || (!specified && o.depth == layers)),
             "invalid expert cache");
+    require(o.alternate.empty() || (o.repeats >= 3 && o.alternate.size() == o.prompt.size()),
+            "mixed routes need equal prompt lengths and at least three runs");
+    require(!o.profile || o.predict >= 2, "profiling needs a decode step");
     return o;
 }
 
@@ -1136,18 +1262,29 @@ void run(const options & o) {
                 o.resident ? layers*choices : o.pairs,int(o.resident),plan.limit);
     std::fflush(stdout);
     using prediction = std::pair<int,uint64_t>;
-    std::vector<prediction> baseline;
+    std::array<std::vector<prediction>,2> baseline;
+    std::array<std::vector<int>,2> baseline_routes;
+    std::vector<uint8_t> seen(o.depth*choices);
     const bool full = o.depth == layers;
     for (int rep = 1; rep <= o.repeats; ++rep) {
+        const bool alt = !o.alternate.empty() && q38::alternate_run(rep);
+        const char label = alt ? 'B' : 'A';
+        const bool first = baseline[alt].empty();
+        const bool profiling = o.profile && rep == o.repeats;
         std::unique_ptr<q38::session> cpu;
-        if (rep == 1 && o.verify) {
+        if (first && o.verify) {
             cpu = std::make_unique<q38::session>(reader,o.depth);
         }
         std::vector<prediction> generated;
-        auto chunk = o.prompt;
+        auto chunk = alt ? o.alternate : o.prompt;
         size_t read = 0, h2d = 0, d2h = 0;
         double pp = 0, ttft = 0, tg = 0;
         for (int step = 0; step < o.predict; ++step) {
+            // Only the last requested decode step gets events. Event setup
+            // and the report itself stay outside the per-step timer.
+            if (profiling && step == o.predict-1) {
+                m.profile.prepare(24*layers,rt.stream);
+            }
             const size_t before = file.bytes, up = rt.h2d, down = rt.d2h;
             const auto t = clock_type::now();
             if (!step) {
@@ -1178,15 +1315,22 @@ void run(const options & o) {
             }
             chunk.assign(1,id);
         }
-        if (rep == 1) {
-            baseline = generated;
+        const size_t audit_start = rt.d2h;
+        const auto routes = m.logical_routes();
+        const q38::route_summary summary(routes,o.depth,choices,seen);
+        if (first) {
+            baseline[alt] = generated;
+            baseline_routes[alt] = routes;
         }
-        require(generated == baseline, "warm restart differs from first generation");
+        require(generated == baseline[alt], "warm restart differs from first generation");
+        require(routes == baseline_routes[alt], "warm restart changed a route");
         const size_t steps = generated.size()-1;
         std::printf("run=%d layers=%d prompt=%zu ttft_s=%.6f pp_s=%.6f pp_tps=%.6f tg_steps=%zu "
-                    "tg_s=%.6f tg_tps=%.6f read_bytes=%zu h2d_bytes=%zu d2h_bytes=%zu hits=%zu misses=%zu\n",
+                    "tg_s=%.6f tg_tps=%.6f read_bytes=%zu h2d_bytes=%zu d2h_bytes=%zu hits=%zu misses=%zu "
+                    "case=%c unique_pairs=%zu union_pairs=%zu route_hash=%016llx route_d2h_bytes=%zu\n",
                     rep,o.depth,o.prompt.size(),ttft,pp,o.prompt.size()/pp,steps,tg,tg ? steps/tg : 0,
-                    read,h2d,d2h,m.hits,m.misses);
+                    read,h2d,d2h,m.hits,m.misses,label,summary.unique,summary.cumulative,
+                    (unsigned long long)summary.hash,rt.d2h-audit_start);
         if (!o.resident) {
             // Versus streaming every packed reference. The reader also
             // validates the MAD table and the W4NL subscale and 16 levels.
@@ -1206,7 +1350,15 @@ void run(const options & o) {
             std::printf("residual_hash=%016llx\n",(unsigned long long)generated.front().second);
         }
         if (cpu) {
-            std::printf("check=exact layers=%d\n",o.depth);
+            std::printf("check=exact layers=%d",o.depth);
+            if (!o.alternate.empty()) {
+                std::printf(" case=%c",label);
+            }
+            std::putchar('\n');
+        }
+        if (profiling) {
+            require(m.profile.active(), "generation ended before the requested profile step");
+            m.profile.report(rep,steps);
         }
         std::fflush(stdout);
     }

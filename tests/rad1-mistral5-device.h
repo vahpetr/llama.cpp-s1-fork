@@ -231,6 +231,112 @@ __global__ void affine(const int8_t * q, const float * scale, const uint8_t * w,
     }
 }
 
+// [TAG_RAD1_GPU_TUNE] 0616. Adapt 0612 decode<1> and Radiance's
+// halo_gemm_fp8a8.hip i8v body for the 4096-byte stride and its multiples.
+// One workgroup reads a complete 16-row tile before replacing it in place.
+// Layout [tile, group, 8 fragments, 16 rows, 16 bytes], scales [tile, group, row].
+template<int groups>
+__global__ __launch_bounds__(512) void pack_affine(i4 * w, uint16_t * sw) {
+    static_assert(groups == 32 || groups == 96, "unsupported packed K");
+    const int tid = threadIdx.x;
+    constexpr int words = groups*8;
+    w += blockIdx.x*16*words;
+    sw += blockIdx.x*16*groups;
+    i4 code[groups/4];
+    uint16_t scale[groups/32];
+#pragma unroll
+    for (int j = 0; j < groups/4; ++j) {
+        code[j] = w[tid+j*512];
+    }
+#pragma unroll
+    for (int j = 0; j < groups/32; ++j) {
+        scale[j] = sw[tid+j*512];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < groups/4; ++j) {
+        const int at = tid+j*512;
+        w[at%words*16+at/words] = code[j];
+    }
+#pragma unroll
+    for (int j = 0; j < groups/32; ++j) {
+        const int at = tid+j*512;
+        sw[at%groups*16+at/groups] = scale[j];
+    }
+}
+
+// Two waves per tile. Rotate group issue order to spread weight reads
+// across channels, then fold every scaled dot in the original CPU order.
+template<int groups>
+__global__ void packed_affine(const i4 * __restrict__ q, const float * sx,
+                              const i4 * __restrict__ w, const uint16_t * sw, float * out) {
+    constexpr int half = groups/2;
+    __shared__ i4 act[groups*8];
+    __shared__ float terms[groups][32];
+    const int tid = threadIdx.x, tile = blockIdx.x*2+tid/64;
+    const int c = tid%16, part = tid/16%2, split = tid/32%2;
+    const int rot = tile%half;
+    struct slot {
+        i4 wb[4];
+        float ws, as;
+        int b;
+    };
+    auto fetch = [&](slot & v, int g) {
+        const int b = split*half+(g+rot < half ? g+rot : g+rot-half);
+        v.b = b;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v.wb[j] = w[((tile*groups+b)*8+2*j+part)*16+c];
+        }
+        v.ws = read(sw,(tile*groups+b)*16+c);
+        v.as = sx[b];
+    };
+    i4 a[groups/16];
+#pragma unroll
+    for (int j = 0; j < groups/16; ++j) {
+        a[j] = q[tid+128*j];
+    }
+    slot ring[2];
+    fetch(ring[0],0);
+    fetch(ring[1],1);
+#pragma unroll
+    for (int j = 0; j < groups/16; ++j) {
+        act[tid+128*j] = a[j];
+    }
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#pragma unroll 2
+    for (int g = 0; g < half; ++g) {
+        slot & v = ring[g%2];
+        int dot = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const i4 x = act[v.b*8+2*j+part];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                dot = __builtin_amdgcn_sudot4(true,v.wb[j][i],true,x[i],dot,false);
+            }
+        }
+        const int sum = dot+__shfl_xor(dot,16,32);
+        if (!part) {
+            terms[v.b][tid/64*16+c] = (float(sum)*v.as)*v.ws;
+        }
+        if (g+2 < half) {
+            fetch(v,g+2);
+        }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        float sum = 0;
+#pragma unroll 8
+        for (int b = 0; b < groups; ++b) {
+            sum += terms[b][tid];
+        }
+        out[blockIdx.x*32+tid] = bf(sum);
+    }
+}
+
 // E4M3FN bytes and UE8M0 powers reproduce the 0614 and libref round-to-even
 // path. The scale of a zero group is different for KV and expert inputs.
 __device__ inline uint8_t e4(float x) {
@@ -355,22 +461,51 @@ __global__ void select(const float * logits, const float * correction, route * p
         atomicOr(fault,8u);
     }
     __syncthreads();
-    if (j == 0) {
+    // [TAG_RAD1_GPU_TUNE] Adapt the wave max/min selection from Radiance
+    // 9de96b5f libhalo/halo_router_sigmoid_gemm.hip. Resolve equal ranks
+    // by lowest ID and add the uncorrected scores strictly in choice order.
+    if (j < 32) {
+        float local[experts/32];
+#pragma unroll
+        for (int k = 0; k < experts/32; ++k) {
+            local[k] = rank[32*k+j];
+        }
         float sum = 0;
         for (int t = 0; t < top; ++t) {
-            int best = 0;
-            for (int k = 1; k < experts; ++k) {
-                if (rank[k] > rank[best]) {
-                    best = k;
+            int best = j;
+            float value = local[0];
+#pragma unroll
+            for (int k = 1; k < experts/32; ++k) {
+                if (local[k] > value) {
+                    best = 32*k+j;
+                    value = local[k];
                 }
             }
-            pick->id[t] = best;
-            sum += score[best];
-            rank[best] = -INFINITY;
+#pragma unroll
+            for (int step = 16; step; step >>= 1) {
+                const int id = __shfl_xor(best,step,32);
+                const float v = __shfl_xor(value,step,32);
+                if (v > value || (v == value && id < best)) {
+                    best = id;
+                    value = v;
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < experts/32; ++k) {
+                if (best == 32*k+j) {
+                    local[k] = -INFINITY;
+                }
+            }
+            if (!j) {
+                pick->id[t] = best;
+                sum += score[best];
+            }
         }
-        const float gain = divide(3.16f,sum+1e-20f);
-        for (int t = 0; t < top; ++t) {
-            pick->weight[t] = score[pick->id[t]]*gain;
+        if (!j) {
+            const float gain = divide(3.16f,sum+1e-20f);
+            for (int t = 0; t < top; ++t) {
+                pick->weight[t] = score[pick->id[t]]*gain;
+            }
         }
     }
 }

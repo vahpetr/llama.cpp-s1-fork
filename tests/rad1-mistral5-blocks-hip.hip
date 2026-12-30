@@ -7,10 +7,12 @@
 #include "rad1-mistral5-blocks.h"
 #include "rad1-graph.h"
 #include "rad1-hip-runtime.h"
+#include "rad1-hip-profile.h"
 #include "rad1-mistral5-device.h"
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -65,11 +67,12 @@ void exact(const T * a, const T * b, size_t n, const string & what) {
 }
 
 struct options {
-    bool verify = false, resident = false, plan = false;
+    bool verify = false, resident = false, plan = false, profile = false;
     size_t repeats = 1, cache_mib = 768, count = 2, depth = full_depth;
     string path;
-    std::vector<uint32_t> ids{1};
+    std::vector<uint32_t> ids{1}, alt;
     size_t length() const { return ids.size()+count-1; }
+    bool tracked() const { return profile || !alt.empty(); }
 };
 
 uint32_t number(const string & s, uint32_t lo, uint32_t hi) {
@@ -78,6 +81,20 @@ uint32_t number(const string & s, uint32_t lo, uint32_t hi) {
     const auto r = std::from_chars(s.data(),end,n);
     require(r.ec == std::errc{} && r.ptr == end && n>=lo && n<=hi,"invalid number");
     return n;
+}
+
+std::vector<uint32_t> parse_ids(const string & s) {
+    std::vector<uint32_t> ids;
+    size_t pos = 0;
+    for (;;) {
+        const size_t j = s.find(',',pos);
+        ids.push_back(number(s.substr(pos,j-pos),0,vocabulary_size-1));
+        require(ids.size()<=max_steps,"excessive prompt");
+        if (j == string::npos) {
+            return ids;
+        }
+        pos = j+1;
+    }
 }
 
 options parse(int argc, char ** argv) {
@@ -90,6 +107,10 @@ options parse(int argc, char ** argv) {
             o.verify = true;
         } else if (arg == "--plan") {
             o.plan = true;
+        } else if (arg == "--profile") {
+            o.profile = true;
+        } else if (arg == "--alt-ids" && i < argc) {
+            o.alt = parse_ids(argv[i++]);
         } else if (arg == "--resident") {
             o.resident = true;
         } else if (arg == "--repeat" && i < argc) {
@@ -102,21 +123,11 @@ options parse(int argc, char ** argv) {
         }
     }
     require(i < argc && i+4 >= argc && !(o.resident && cache_set),
-            "usage: [--plan] [--check] [--resident|--cache-mib N] [--repeat N] MODEL [IDS [COUNT [DEPTH]]]");
+            "usage: [--plan] [--check] [--resident|--cache-mib N] [--repeat N] "
+            "[--profile|--alt-ids IDS] MODEL [IDS [COUNT [DEPTH]]]");
     o.path = argv[i++];
     if (i < argc) {
-        const string s(argv[i++]);
-        o.ids.clear();
-        size_t pos = 0;
-        for (;;) {
-            const size_t j = s.find(',',pos);
-            o.ids.push_back(number(s.substr(pos,j-pos),0,vocabulary_size-1));
-            require(o.ids.size()<=max_steps,"excessive prompt");
-            if (j == string::npos) {
-                break;
-            }
-            pos = j+1;
-        }
+        o.ids = parse_ids(argv[i++]);
     }
     if (i < argc) {
         o.count = number(argv[i++],1,max_steps);
@@ -127,6 +138,14 @@ options parse(int argc, char ** argv) {
     require(o.length() <= max_steps,"SDSA supports only the dense prefix");
     require(o.depth == full_depth || (o.count == 1 && !o.resident),
             "partial stack requires COUNT=1 without --resident");
+    // [TAG_RAD1_GPU_TUNE] The bounded path already reads route IDs. Never
+    // add per-layer synchronizations to the resident path just for counters.
+    require(!o.tracked() || (!o.resident && o.depth == full_depth),
+            "route tracking requires a bounded full stack");
+    require(!o.profile || (o.repeats == 5 && o.count >= 2 && !o.verify && o.alt.empty()),
+            "--profile requires --repeat 5, COUNT >= 2, no --check or --alt-ids");
+    require(o.alt.empty() || (o.alt.size() == o.ids.size() && o.alt != o.ids && o.repeats >= 3),
+            "--alt-ids requires a different same-length prompt and --repeat >= 3");
     return o;
 }
 
@@ -287,6 +306,86 @@ struct layout {
     layout(const layout &) = delete;
 };
 
+// [TAG_RAD1_GPU_TUNE] The 4096 and 12288-wide down projections alias
+// DRAM channels in row-major order. Repack once, in the final buffers.
+void pack(uint8_t * codes, uint16_t * scales, int n, int k, hipStream_t stream) {
+    if (k == 4096 || k == 12288) {
+        require(n%32 == 0,"invalid packed projection shape");
+        auto * w = reinterpret_cast<i4 *>(codes);
+        if (k == 4096) {
+            pack_affine<32><<<n/16,512,0,stream>>>(w,scales);
+        } else {
+            pack_affine<96><<<n/16,512,0,stream>>>(w,scales);
+        }
+        check(hipGetLastError());
+    }
+}
+
+void launch_affine(const matrix & m, work * w, float * out, hipStream_t stream) {
+    const auto * a = reinterpret_cast<const i4 *>(w->codes);
+    const auto * b = reinterpret_cast<const i4 *>(m.codes);
+    if (m.k == 4096) {
+        packed_affine<32><<<m.n/32,128,0,stream>>>(a,w->scales,b,m.scales,out);
+    } else if (m.k == 12288) {
+        packed_affine<96><<<m.n/32,128,0,stream>>>(a,w->scales,b,m.scales,out);
+    } else {
+        affine<<<m.n/16,128,0,stream>>>(w->codes,w->scales,m.codes,m.scales,out,m.k/128);
+    }
+}
+
+// Caller provides zeroed work, at least 399360 writable scratch bytes.
+void tune_selftest(runtime & rt, work * w, uint8_t * d) {
+    // Both packed strides against the original raw-plane kernel. Exercise
+    // distinct scales, signed codes and wrap-around in the rotated groups.
+    for (const int k : {4096,12288}) {
+        constexpr int n = 32;
+        static_assert(n*12288*65/64 <= 2*65536*sizeof(float), "table scratch too small");
+        const int groups = k/128;
+        std::vector<int8_t> codes(n*k);
+        std::vector<uint16_t> sw(n*groups);
+        std::vector<float> sx(groups);
+        for (size_t i = 0; i < codes.size(); ++i) {
+            codes[i] = int8_t(int((i*127+i/131)%255)-127);
+        }
+        for (int i = 0; i < n*groups; ++i) {
+            sw[i] = uint16_t(0x3900+i%1531);
+        }
+        for (int i = 0; i < groups; ++i) {
+            sx[i] = 0.0007f*(i+1);
+        }
+        auto * weights = reinterpret_cast<uint16_t *>(d+n*k);
+        rt.upload(w->codes,codes.data(),k);
+        rt.upload(w->scales,sx.data(),groups*4);
+        rt.upload(d,codes.data(),codes.size());
+        rt.upload(weights,sw.data(),sw.size()*2);
+        affine<<<n/16,128,0,rt.stream>>>(w->codes,w->scales,d,weights,w->proj,groups);
+        check(hipGetLastError());
+        pack(d,weights,n,k,rt.stream);
+        launch_affine({d,weights,n,k},w,w->mix,rt.stream);
+        check(hipGetLastError());
+        std::array<float,n> raw, packed;
+        rt.download(raw.data(),w->proj,n*4);
+        rt.download(packed.data(),w->mix,n*4);
+        exact(raw.data(),packed.data(),n,"packed affine");
+    }
+    // Equal scores across and within lanes must preserve smallest-ID ties.
+    std::array<float,experts> correction{};
+    for (const int i : {511,32,31,255,0}) {
+        correction[i] = 1;
+    }
+    correction[96] = 2;
+    rt.upload(w->tmp,correction.data(),sizeof(correction));
+    select<<<1,experts,0,rt.stream>>>(w->router,w->tmp,&w->picked,&w->fault);
+    check(hipGetLastError());
+    route picked;
+    rt.download(&picked,&w->picked,sizeof(picked));
+    const int32_t expected_route[top] = {96,0,31,32,255,511,1,2,3,4};
+    exact(expected_route,picked.id,top,"route ties");
+    unsigned fault;
+    rt.download(&fault,&w->fault,sizeof(fault));
+    require(!fault,"packed affine or route fault");
+}
+
 struct machine {
     layout & plan;
     runtime & rt;
@@ -300,6 +399,10 @@ struct machine {
     uint8_t * pool = nullptr;
     std::vector<uint8_t> pair;
     std::vector<int32_t> cached;
+    // [TAG_RAD1_GPU_TUNE] Logical pairs before the cache slot remap.
+    std::bitset<full_depth*experts> seen, all_seen;
+    uint64_t route_hash = 0;
+    radgpu::profile timing;
     size_t kept = 0, hits = 0, misses = 0, read_bytes = 0, position = 0;
     const rad1_m5::result * reference = nullptr;
     rad1_graph trunk_graph, head_graph;
@@ -320,7 +423,9 @@ struct machine {
                 rt.upload(embedding,row.data(),row.size());
             }
             const auto * src = embedding+(plan.opt.resident ? token*width : 0);
+            timing.start();
             embed<<<wide/256,256,0,stream>>>(src,w->streams);
+            timing.mark("embed");
             check(hipGetLastError());
             // One GGML node from token ID to the final wide residual.
             // Only the comparator downloads each intermediate layer.
@@ -338,10 +443,19 @@ struct machine {
         }),
         head_graph(wide,vocabulary_size,1,[this](const float * x, float * dst, size_t) {
             rt.upload(w->streams,x,wide*4);
+            timing.mark(nullptr); // Skip trunk readback and GGML head input.
             read_stream(plan.lm,w->x);
             radgpu::launch_head(head_codes,head_scales,w->x,logits,vocabulary_size,width,stream);
+            timing.mark("head");
             rt.download(dst,logits,vocabulary_size*4);
         }) {
+        if (p.opt.verify && p.opt.depth == 1) {
+            // The one-block smoke otherwise never reaches the router.
+            // Reuse the activation table allocation before its first upload.
+            check(hipMemsetAsync(w,0,sizeof(work),stream));
+            tune_selftest(rt,w,reinterpret_cast<uint8_t *>(table));
+            std::puts("synthetic=exact packed_k=4096,12288 route_ties=10");
+        }
         const auto clamp = rad1_m5::gpu_activation_table();
         rt.upload(table,clamp.data(),clamp.size()*4);
         for (auto & b : p.entries) {
@@ -354,9 +468,12 @@ struct machine {
                 rt.upload(ptr,src.data(),src.size());
                 return ptr;
             };
-            m.codes = copy(0);
+            auto * codes = copy(0);
+            m.codes = codes;
             if (host.planes.size() == 2) {
-                m.scales = reinterpret_cast<const uint16_t *>(copy(1));
+                auto * scales = reinterpret_cast<uint16_t *>(copy(1));
+                m.scales = scales;
+                pack(codes,scales,m.n,m.k,stream);
             }
         }
         for (auto & l : plan.layers) {
@@ -458,7 +575,12 @@ struct machine {
         rt.download(ids.data(),w->picked.id,sizeof(ids));
         for (int i = 0; i < top; ++i) {
             require(ids[i]>=0 && ids[i]<experts,"expert ID out of bounds");
-            auto & slot = cached[l.moe*experts+ids[i]];
+            const int key = l.moe*experts+ids[i];
+            if (plan.opt.tracked()) {
+                seen.set(key);
+                route_hash = (route_hash^uint64_t(key))*1099511628211ull;
+            }
+            auto & slot = cached[key];
             if (slot >= 0) {
                 ++hits;
                 ids[i] = slot;
@@ -484,11 +606,12 @@ struct machine {
     void project(const matrix & m, const float * x, float * out) {
         const int groups = m.k/128;
         rotate<<<groups,32,0,stream>>>(x,w->codes,w->scales,&w->fault);
-        affine<<<m.n/16,128,0,stream>>>(w->codes,w->scales,m.codes,m.scales,out,groups);
+        launch_affine(m,w,out,stream);
     }
 
     void recurrent_step(const layer & l) {
         plain<<<1,128,0,stream>>>(w->x,l.ab.bf16(),w->ab,96,false);
+        timing.mark("gdp_ab");
         conv<<<channels/256,256,0,stream>>>(w->tmp,l.kernel.bf16(),l.rec,w->qkv);
         gdp<<<heads,64,0,stream>>>(w->tmp,w->ab,w->qkv,l.alog.bf16(),l.bias.bf16(),l.gain.bf16(),l.rec,w->mix);
     }
@@ -506,19 +629,26 @@ struct machine {
 
     void routed(const layer & l) {
         plain<<<4,128,0,stream>>>(w->shortcut,l.router.bf16(),w->router,experts,true);
+        timing.mark("router");
         select<<<1,experts,0,stream>>>(w->router,reinterpret_cast<const float *>(l.correction.codes),
                                       &w->picked,&w->fault);
+        timing.mark("select");
         const auto * slots = resolve(l);
         const auto * base = l.resident ? l.resident : pool;
+        timing.mark(nullptr); // Skip synchronous route IDs and weights.
         project(l.latent_in,w->shortcut,w->latent_x);
+        timing.mark("latent_in");
         mx_quant<<<latent/128,128,0,stream>>>(w->latent_x,w->mx,w->factors,&w->fault);
         mx_project<false><<<dim3(hidden/16,top),128,0,stream>>>(w->mx,w->factors,base,slots,w->up,&w->fault);
+        timing.mark("mx_up");
         activation<<<top*hidden/256,256,0,stream>>>(w->up,table+65536,top*hidden);
         mx_quant<<<top*hidden/128,128,0,stream>>>(w->up,w->mx,w->factors,&w->fault);
         mx_project<true><<<dim3(latent/16,top),128,0,stream>>>(w->mx,w->factors,base,slots,w->down,&w->fault);
+        timing.mark("mx_down");
         combine<<<latent/128,128,0,stream>>>(w->down,&w->picked,w->sum);
         normalize<<<1,256,0,stream>>>(w->sum,w->sum,latent,l.latent_norm.bf16(),nullptr,nullptr);
         project(l.latent_out,w->sum,w->arm);
+        timing.mark("latent_out");
     }
 
     void block(const layer & l) {
@@ -526,23 +656,31 @@ struct machine {
         if (l.routed) {
             read_stream(l.shortcut,w->shortcut);
         }
+        timing.mark("attn_read");
         project(l.input,w->x,w->tmp);
+        timing.mark(l.gdp ? "gdp_in" : "sdsa_in");
         if (l.gdp) {
             recurrent_step(l);
         } else {
             attention(l);
         }
+        timing.mark(l.gdp ? "gdp_state" : "sdsa");
         project(l.output,w->mix,w->proj);
+        timing.mark(l.gdp ? "gdp_out" : "sdsa_out");
         write_stream(l.attn_out);
+        timing.mark("attn_write");
         if (l.dense || l.routed) {
             read_stream(l.ffn,w->x);
+            timing.mark("ffn_read");
             project(l.up,w->x,w->tmp);
             activation<<<l.up.n/256,256,0,stream>>>(w->tmp,table,l.up.n);
             project(l.down,w->tmp,w->proj);
+            timing.mark(l.routed ? "shared" : "dense");
             if (l.routed) {
                 routed(l);
             }
             write_stream(l.ffn_out,l.routed ? w->arm : nullptr);
+            timing.mark("ffn_write");
         }
         check(hipGetLastError());
     }
@@ -571,14 +709,19 @@ struct machine {
         exact(t.streams.data(),out,wide,key+"streams");
     }
 
-    std::vector<uint64_t> run(size_t run_id) {
+    std::vector<uint64_t> run(size_t run_id, bool alternate, bool verify) {
         const options & opt = plan.opt;
+        const auto & ids = alternate ? opt.alt : opt.ids;
+        const char label = alternate ? 'B' : 'A';
+        const bool profiled = opt.profile && run_id == 5;
+        seen.reset();
+        route_hash = 14695981039346656037ull;
         const auto start = clock_type::now();
         reset();
         const double reset_s = seconds(start);
         const size_t h2d = rt.h2d, d2h = rt.d2h, bytes = read_bytes, hit = hits, miss = misses;
         std::unique_ptr<rad1_m5::session> cpu;
-        if (opt.verify) {
+        if (verify) {
             cpu = std::make_unique<rad1_m5::session>(plan.file,opt.depth);
         }
         double pp = 0, ttft = 0, tg = 0;
@@ -586,13 +729,16 @@ struct machine {
         uint32_t next = 0;
         std::vector<uint64_t> hashes;
         while (position < opt.length()) {
-            const bool prompt = position < opt.ids.size();
-            const bool emit = opt.depth == full_depth && position+1 >= opt.ids.size();
-            const uint32_t token = prompt ? opt.ids[position] : next;
+            const bool prompt = position < ids.size();
+            const bool emit = opt.depth == full_depth && position+1 >= ids.size();
+            const uint32_t token = prompt ? ids[position] : next;
             rad1_m5::result control;
             if (cpu) {
                 control = cpu->step(token,emit);
                 require(control.trace.size() == opt.depth,"incomplete CPU trace");
+            }
+            if (profiled && position+1 == opt.length()) {
+                timing.prepare(1024,stream);
             }
             const auto begin = clock_type::now();
             const float id = float(token);
@@ -643,14 +789,29 @@ struct machine {
         }
         const size_t generated = emitted ? emitted-1 : 0;
         require(hits-hit+misses-miss == route_count,"expert accounting mismatch");
+        if (profiled) {
+            require(emitted == opt.count,"EOS before profiling step");
+            timing.report(run_id,generated);
+        }
         std::printf("run=%zu prompt=%zu ttft_s=%.6f pp_s=%.6f pp_tps=%.6f tg_steps=%zu tg_s=%.6f tg_tps=%.6f "
                     "blocks=%zu steps=%zu h2d_bytes=%zu d2h_bytes=%zu read_bytes=%zu hits=%zu misses=%zu "
-                    "digest=%016llx reset_s=%.6f kept=%zu\n",run_id,opt.ids.size(),ttft,pp,opt.ids.size()/pp,
+                    "digest=%016llx reset_s=%.6f kept=%zu",run_id,ids.size(),ttft,pp,ids.size()/pp,
                     generated,tg,generated ? generated/tg : 0.0,opt.depth,position,rt.h2d-h2d,rt.d2h-d2h,
                     read_bytes-bytes,hits-hit,misses-miss,(unsigned long long)hashes.back(),reset_s,kept);
+        if (opt.tracked()) {
+            all_seen |= seen;
+            std::printf(" case=%c unique_pairs=%zu union_pairs=%zu route_hash=%016llx",
+                        label,seen.count(),all_seen.count(),(unsigned long long)route_hash);
+            hashes.push_back(route_hash);
+        }
+        std::putchar('\n');
         if (cpu) {
-            std::printf("check=exact layers=%zu logits=%zu routes=%zu gdp=%zu sdsa=%zu\n",
+            std::printf("check=exact layers=%zu logits=%zu routes=%zu gdp=%zu sdsa=%zu",
                         position*opt.depth,emitted*vocabulary_size,route_count,gdp_count,sdsa_count);
+            if (!opt.alt.empty()) {
+                std::printf(" case=%c",label);
+            }
+            std::putchar('\n');
         }
         std::fflush(stdout);
         return hashes;
@@ -675,6 +836,8 @@ void synthetic() {
     std::vector<float> y(16);
     rt.download(y.data(),w->proj,16*4);
     require(y == std::vector<float>(16,128.0f),"FWHT impulse failed");
+
+    tune_selftest(rt,w,d);
 
     std::fill_n(bytes.begin(),mx_codes,0xba);
     std::fill_n(bytes.begin()+mx_codes,mx_scales,128);
@@ -744,13 +907,18 @@ void execute(const options & o) {
     std::printf("setup_s=%.6f device_bytes=%zu h2d_bytes=%zu d2h_bytes=%zu read_bytes=%zu verify=%d\n",
                 seconds(start),rt.allocated,rt.h2d,rt.d2h,model.read_bytes,int(o.verify));
     std::fflush(stdout);
-    std::vector<uint64_t> first;
+    std::array<std::vector<uint64_t>,2> first;
     for (size_t r = 1; r <= o.repeats; ++r) {
-        auto actual = model.run(r);
-        if (r == 1) {
-            first = std::move(actual);
+        // [TAG_RAD1_GPU_TUNE] AAB repeated, one machine. Clear sequence
+        // state per response but preserve the exact same expert cache.
+        const bool alternate = !o.alt.empty() && r%3 == 0;
+        auto & expected = first[alternate];
+        const bool verify = o.verify && (o.alt.empty() || expected.empty());
+        auto actual = model.run(r,alternate,verify);
+        if (expected.empty()) {
+            expected = std::move(actual);
         } else {
-            require(first == actual,"repeat changed activation or logit hashes");
+            require(expected == actual,"repeat changed activation, logit or route hashes");
         }
     }
 }

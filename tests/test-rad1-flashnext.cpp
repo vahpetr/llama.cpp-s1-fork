@@ -38,6 +38,21 @@ int number(const std::string & s) {
 // Exercise all-equal BF16 logits, ties across waves, and reversed ordering.
 void route_fixture() {
     constexpr int choices = 512, top = 10;
+    // [TAG_RAD1_GPU_TUNE] Alternate prompts retain the union of logical
+    // pairs. A rank permutation changes the fingerprint, never the counts.
+    std::string sequence;
+    for (int i = 1; i <= 11; ++i) {
+        sequence.push_back(alternate_run(i) ? 'B' : 'A');
+    }
+    require(sequence == "AABAABAABAA","wrong mixed route schedule");
+    std::vector<uint8_t> seen(2*choices);
+    const route_summary first({0,0,511,0},2,choices,seen);
+    const route_summary second({0,1,511,511},2,choices,seen);
+    const route_summary replay({0,0,511,0},2,choices,seen);
+    const route_summary reordered({0,0,0,511},2,choices,seen);
+    require(first.unique == 3 && first.cumulative == 3 && second.unique == 3 && second.cumulative == 4 &&
+            replay.hash == first.hash && reordered.hash != first.hash && reordered.cumulative == 4,
+            "wrong route summary");
     for (int pattern : {0,1,2}) {
         std::array<float,choices> scores{};
         std::array<int,choices> order;
