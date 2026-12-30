@@ -10,6 +10,7 @@
 #include "rad1-hip-runtime.h"
 #include "rad1-hip-profile.h"
 #include "rad1-flashnext-cache.h"
+#include "rad1-text-hip.h" // [TAG_RAD1_TEXT] DIAG 0618
 
 #include <algorithm>
 #include <array>
@@ -686,6 +687,7 @@ struct options {
     const char * path = nullptr;
     int depth = layers, predict = 1, repeats = 1, pairs = 128;
     std::vector<int> prompt{9419}, alternate;
+    rad1_cli::prompt text;
     bool verify = false, resident = false, plan = false, profile = false;
     int prefill_batch = 1;
     bool paired = false, audit = false, selftest = false;
@@ -1474,12 +1476,18 @@ int number(const string & s) {
 
 options parse(int argc, char ** argv) {
     options o;
-    bool specified = false;
+    bool specified = false, explicit_ids = false;
+    int count_args = 0;
     for (int i = 1; i < argc; ++i) {
         const string arg = argv[i];
         if (arg == "--layers" && i+1 < argc) {
             o.depth = number(argv[++i]);
+        } else if (arg == "--prompt" && i+1 < argc) {
+            o.text.set(argv[++i]);
+        } else if (arg.rfind("--prompt=",0) == 0) {
+            o.text.set(argv[i]+9,true);
         } else if (arg == "--generate" && i+1 < argc) {
+            ++count_args;
             o.predict = number(argv[++i]);
         } else if (arg == "--repeat" && i+1 < argc) {
             o.repeats = number(argv[++i]);
@@ -1503,6 +1511,7 @@ options parse(int argc, char ** argv) {
         } else if (arg == "--check") {
             o.verify = true;
         } else if ((arg == "--ids" || arg == "--alt-ids") && i+1 < argc) {
+            explicit_ids = true;
             string s(argv[++i]);
             require(!s.empty() && s.back() != ',', "empty token");
             std::istringstream input(s);
@@ -1514,12 +1523,14 @@ options parse(int argc, char ** argv) {
         } else if (!o.path && !arg.empty() && arg.front() != '-') {
             o.path = argv[i];
         } else {
-            throw std::invalid_argument("usage: [--layers N] [--ids i,j,...] [--alt-ids i,j,...] "
+            throw std::invalid_argument("usage: [--layers N] [--prompt TEXT | --ids i,j,... [--alt-ids i,j,...]] "
                                         "[--generate N] [--repeat N] [--profile] "
                                         "[--prefill-batch 1|16] [--pair-batches [--audit-states]] [--selftest-prefill] "
                                         "[--plan] [--check] [--cache-pairs N | --resident] MODEL");
         }
     }
+    require(o.text.input.empty() || (!explicit_ids && o.depth == layers && count_args <= 1),
+            "--prompt needs the full model without --ids, --alt-ids or duplicate --generate");
     require(o.path && o.depth > 0 && o.depth <= layers && o.predict >= 1 && (o.depth == layers || o.predict == 1) &&
             o.repeats > 0 && o.repeats <= 32 && !o.prompt.empty() && o.prompt.size() <= 64 &&
             o.capacity() <= q38::max_context, "unsupported model, depth, batch, repeat or context");
@@ -1538,13 +1549,14 @@ options parse(int argc, char ** argv) {
     return o;
 }
 
-void run(const options & o) {
+void run(options o) {
     const auto start = clock_type::now();
     metered_file file;
     require(file.open(o.path,std::ios::in | std::ios::binary) != nullptr, "cannot open RAD1 model");
     std::istream input(&file);
     const rad1_reader reader(input,"qwen4exp");
     q38::check_model(reader);
+    o.text.encode(reader,o.prompt,std::min<size_t>(64,q38::max_context+1-o.predict));
     const auto plan = preflight(o,reader);
     if (o.plan) {
         std::printf("planned_bytes=%zu cap_bytes=%zu resident=%d\n",plan.estimated,plan.limit,int(o.resident));
@@ -1577,6 +1589,7 @@ void run(const options & o) {
             cpu = std::make_unique<q38::session>(reader,o.depth);
         }
         std::vector<prediction> generated;
+        rad1_cli::response answer(o.text);
         auto chunk = alt ? o.alternate : o.prompt;
         size_t read = 0, h2d = 0, d2h = 0;
         double pp = 0, ttft = 0, tg = 0;
@@ -1614,7 +1627,7 @@ void run(const options & o) {
             if (o.audit) {
                 audit.checkpoint(m,rep == 1,chunk.size(),row);
             }
-            if (id == q38::eos_id || id == 248046) {
+            if (answer.decoder ? answer.push(id) : id == q38::eos_id || id == 248046) {
                 break;
             }
             chunk.assign(1,id);
@@ -1666,6 +1679,7 @@ void run(const options & o) {
             require(m.profile.active(), "generation ended before the requested profile step");
             m.profile.report(rep,steps);
         }
+        answer.report(rep);
         std::fflush(stdout);
     }
     if (o.audit) {

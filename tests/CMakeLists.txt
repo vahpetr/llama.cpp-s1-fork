@@ -542,6 +542,14 @@ add_executable(test-rad1 test-rad1.cpp rad1-catalog.cpp)
 target_compile_features(test-rad1 PRIVATE cxx_std_17)
 llama_test(test-rad1)
 
+# [TAG_RAD1_TEXT] Plain-text BPE probes. The CTest uses synthetic vocabularies.
+add_executable(test-rad1-text test-rad1-text.cpp rad1-catalog.cpp rad1-text.cpp
+    rad1-text/tokenizer.cpp rad1-text/tokenizer_bpe.cpp rad1-text/tokenizer_nfc.cpp
+    rad1-text/tokenizer_regex.cpp rad1-text/tokenizer_ucd.cpp
+    rad1-text/unicode_norm.cpp rad1-text/unicode_norm_data.cpp)
+target_compile_features(test-rad1-text PRIVATE cxx_std_17)
+llama_test(test-rad1-text)
+
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # [TAG_RAD1_CPU] Test-only single-node graphs require the built-in CPU backend.
     if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)

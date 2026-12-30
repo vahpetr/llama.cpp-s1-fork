@@ -4,6 +4,7 @@
 #include "rad1-catalog.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <istream>
@@ -21,6 +22,7 @@ struct rad1_reader::index {
     std::unordered_map<std::string, int64_t> integers;
     std::unordered_map<std::string, double> reals;
     std::unordered_map<std::string, std::string> strings;
+    rad1_vocab vocab;
     std::vector<std::string> tokens;
     std::vector<std::pair<uint32_t, uint32_t>> merges;
 };
@@ -351,6 +353,21 @@ std::vector<sample> directory(table dir, table encs, table planes, uint64_t star
     return samples;
 }
 
+// [TAG_RAD1_TEXT] generation_config.json is flattened to a decimal list in
+// RAD1 metadata. A malformed list must not silently truncate the stop set.
+void generation_ids(view s, uint32_t nt, std::vector<int32_t> & ids) {
+    constexpr view space = " \t\r\n\f\v";
+    for (size_t p = s.find_first_not_of(space); p != view::npos; p = s.find_first_not_of(space, p)) {
+        uint32_t id = 0;
+        const auto result = std::from_chars(s.data()+p, s.data()+s.size(), id);
+        require(result.ec == std::errc{} && id < nt && ids.size() < nt, "invalid generation.eos_token_id");
+        ids.push_back(int32_t(id));
+        p = size_t(result.ptr - s.data());
+        require(p == s.size() || space.find(s[p]) != view::npos, "invalid generation.eos_token_id");
+    }
+    require(!ids.empty(), "empty generation.eos_token_id");
+}
+
 void vocabulary(view prefix, uint64_t base, uint64_t length, strings & text, std::ostream * out,
                 rad1_reader::index * index) {
     require(length >= 128, "truncated vocabulary");
@@ -377,6 +394,24 @@ void vocabulary(view prefix, uint64_t base, uint64_t length, strings & text, std
     }
     require(v.u32(80) <= 1 && v.u32(84) <= 1 && (!v.u32(80) || v.i32(56) >= 0) &&
             (!v.u32(84) || v.i32(60) >= 0), "invalid special token flag");
+    if (index) {
+        auto & b = index->vocab;
+        b.bos = v.i32(56);
+        b.eos = v.i32(60);
+        b.eot = v.i32(64);
+        b.pad = v.i32(68);
+        b.unk = v.i32(72);
+        b.sep = v.i32(76);
+        b.add_bos = v.u32(80) != 0;
+        b.add_eos = v.u32(84) != 0;
+        b.ignore_merges = v.u64(96) != 0;
+        b.chat_template = chat;
+        b.types.reserve(nt);
+        const auto extra = index->strings.find("generation.eos_token_id");
+        if (extra != index->strings.end()) {
+            generation_ids(extra->second, nt, b.eos_ids);
+        }
+    }
     if (out) {
         *out << '\t' << v.u32(80) << '\t' << v.u32(84) << '\t' << v.u64(96) << '\t' << hex(chat) << '\n';
     }
@@ -386,6 +421,7 @@ void vocabulary(view prefix, uint64_t base, uint64_t length, strings & text, std
         require((type >= 1 && type <= 4) || type == 6, "invalid token type");
         if (index) {
             index->tokens.emplace_back(token);
+            index->vocab.types.push_back(uint8_t(type));
         }
         if (out) {
             *out << "T\t" << type << '\t' << hex(token) << '\n';
@@ -408,6 +444,9 @@ void vocabulary(view prefix, uint64_t base, uint64_t length, strings & text, std
         const auto kind = s.u32(0);
         require((kind >= 1 && kind <= 9) || (kind >= 32 && kind <= 41) || (kind >= 64 && kind <= 69),
                 "unsupported tokenizer step");
+        if (index) {
+            index->vocab.steps.push_back({kind, s.u32(4), std::string(a), std::string(b), s.i64(24)});
+        }
         if (out) {
             *out << "S\t" << kind << '\t' << s.u32(4) << '\t' << hex(a) << '\t' << hex(b)
                  << '\t' << s.i64(24) << '\n';
@@ -604,5 +643,6 @@ bool rad1_reader::has_metadata(const std::string & key) const {
 int64_t rad1_reader::integer(const std::string & key) const { return db->integers.at(key); }
 double rad1_reader::real(const std::string & key) const { return db->reals.at(key); }
 std::string rad1_reader::str(const std::string & key) const { return db->strings.at(key); }
+const rad1_vocab & rad1_reader::vocab() const { return db->vocab; }
 const std::vector<std::string> & rad1_reader::tokens() const { return db->tokens; }
 const std::vector<std::pair<uint32_t, uint32_t>> & rad1_reader::merges() const { return db->merges; }

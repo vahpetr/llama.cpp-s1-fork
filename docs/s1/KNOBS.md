@@ -20,6 +20,7 @@ against the code for this table.
 | `test-rad1-mistral5 [FILE]` | `[TAG_RAD1_CPU]` DIAG. Mistral 5 Nano IQ8R RTN, block 0 GDP output projection. |
 | `test-rad1-flashnext [OPTIONS] FILE` | `[TAG_RAD1_BLOCKS]` DIAG. [Qwen3.8 Flash-Next IQR V4](#rad1-cpu-block-probes), up to 48 layers. |
 | `test-rad1-mistral5-blocks [OPTIONS] FILE [IDS [COUNT [DEPTH]]]` | `[TAG_RAD1_BLOCKS]` DIAG. [Mistral 5 Nano IQ8R RTN](#rad1-cpu-block-probes), up to 40 blocks. |
+| `test-rad1-text MODEL FILE [OPERATION]` | `[TAG_RAD1_TEXT]` DIAG. [Plain UTF-8](#rad1-plain-text) using the embedded vocabulary. Select `qwen` or `m5`. |
 
 The probe requires ordered, non-overlapping tables, entries and planes. Tables
 must precede the weight pool, with at most 64 MiB of front matter and 128 MiB
@@ -72,7 +73,7 @@ when called without arguments. The real examples use the vocabulary pieces
 for `The capital of Japan is`, including BOS only for Mistral.
 
 ```bash
-cmake --build build --target test-rad1-flashnext test-rad1-mistral5-blocks
+cmake --build build --target test-rad1-flashnext test-rad1-mistral5-blocks test-rad1-text
 ctest --test-dir build -R '^(test-rad1.*|test-gguf)$' --output-on-failure
 build/bin/test-rad1-flashnext --ids 760,6511,314,6124,369 --generate 3 "$QWEN_RAD"
 build/bin/test-rad1-mistral5-blocks "$MISTRAL_RAD" 1,2599,9056,1398,14756,1460 6
@@ -206,7 +207,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
     -DLLAMA_BUILD_TESTS=ON -DLLAMA_USE_SYSTEM_GGML=OFF -DGGML_CPU=ON \
     -DGGML_BACKEND_DL=OFF -DGGML_HIP=OFF -DGGML_VULKAN=OFF -DGGML_CUDA=OFF
 cmake --build build -j2 --target test-rad1 test-rad1-qwen38 test-rad1-mistral5 \
-    test-rad1-flashnext test-rad1-mistral5-blocks test-gguf
+    test-rad1-flashnext test-rad1-mistral5-blocks test-rad1-text test-gguf
 ctest --test-dir build -R '^(test-rad1.*|test-gguf)$' --output-on-failure
 bash tests/rad1-flashnext-hip.sh "$ROCM_PATH" build
 bash tests/rad1-mistral5-blocks-hip.sh "$ROCM_PATH" build
@@ -408,6 +409,60 @@ piagent runner uses `qwen-prefill-` and `m5-prefill-` with `smoke`, `check`,
 `tail` (17 tokens), `audit16`, `audit32`, `audit64` and paired timings
 such as `32-ab` and `32-ba`. See the piagent verification record
 `docs/verification/2026-12-30-rad1-native-gpu-prefill.md`.
+
+## RAD1 plain text
+
+`[TAG_RAD1_TEXT]` DIAG 0618 reads the tokenizer directly from the two
+RAD1 checkpoints. The [CPU test](../../tests/test-rad1-text.cpp) uses
+C++17 and the standard library. It reads no weight planes. Without
+arguments it runs synthetic fixtures. A model and file select checkpoint
+checks. `--encode` prints comma-separated IDs. `--decode` writes raw UTF-8
+without an extra newline. Use public test prompts only.
+
+```bash
+cmake --build build --target test-rad1 test-rad1-text
+ctest --test-dir build -R '^test-rad1(-text)?$' --output-on-failure
+build/bin/test-rad1-text qwen "$QWEN_RAD"
+build/bin/test-rad1-text m5 "$MISTRAL_RAD"
+build/bin/test-rad1-text qwen "$QWEN_RAD" --encode 'Привет'
+build/bin/test-rad1-text m5 "$MISTRAL_RAD" --decode 57907,1046
+```
+
+| Model | Input rules | Generation stops | HIP limit |
+|---|---|---|---|
+| Flash-Next | NFC, Qwen split, no BOS | 248046, 248044 | 64 prompt tokens, 2,050 positions |
+| Mistral 5 Nano | Tekken, digit groups of three from the right, one BOS (1) | 2 | 2,048 positions including BOS |
+
+Both use ByteLevel BPE. Control spellings are plain text. User-defined
+pieces such as Flash-Next `<think>` keep their vocabulary IDs. Unsupported
+chains, malformed UTF-8 and out-of-range IDs fail. The decoder skips
+controls, joins split characters and replaces incomplete trailing bytes
+with U+FFFD. No chat template, tool protocol or server integration.
+
+Rebuild both [HIP probes](#rad1-hip-block-probes) and use the variables
+above. Pass one nonempty `--prompt TEXT` at full depth, without explicit
+IDs or `--alt-ids`. Use `--prompt=TEXT` for text beginning with `--`.
+Positions count encoded prompt tokens plus `--generate N` minus one.
+The default N is one for Flash-Next and two for Mistral. Existing token-ID
+commands are unchanged.
+
+```bash
+text_args=(--prompt 'The capital of Japan is' --prefill-batch 16 --check)
+LD_LIBRARY_PATH="$libs" "$qwen" --plan "${text_args[@]}" --generate 3 --cache-pairs 4096 "$QWEN_RAD"
+LD_LIBRARY_PATH="$libs" "$mistral" --plan "${text_args[@]}" --generate 6 --cache-mib 10240 "$MISTRAL_RAD"
+```
+
+`--plan` encodes before device initialization. Remove it only in an
+**authorized exclusive GPU window** under the same lock, memory and
+time limits, one command at a time. Setup includes table construction
+and `encode_s`. TTFT excludes setup. Each run emits one `response=` JSON
+record with `run`, `text` and `finish_reason` (`eog` or `length`).
+
+The [source notes](../../tests/rad1-text/README.md) identify Radiance
+`9de96b5f` adaptations, Unicode tables and local BPE changes. Retain the
+[Apache-2.0 license](../../deploy/radiance/port/LICENSE),
+[NOTICE](../../deploy/radiance/port/NOTICE) and [MIT license](../../tests/rad1-text/LICENSE.ggml).
+See the piagent record `docs/verification/2026-12-30-rad1-native-text.md`.
 
 ## v83 and v84
 

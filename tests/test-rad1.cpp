@@ -94,8 +94,50 @@ std::string fixture() {
     return b;
 }
 
+// [TAG_RAD1_TEXT] Keep wire fields after the front-table buffer goes away.
+void vocab_test(std::string b) {
+    put(b, 64, meta - 248);
+    b.replace(262, 23, "generation.eos_token_id");
+    put(b, meta, 14);
+    put(b, meta + 16, 10);
+    b.replace(258, 3, "1 0");
+    put(b, vocab + 64, 1, 4);
+    put(b, vocab + 76, UINT32_MAX, 4);
+    put(b, vocab + 80, 1, 4);
+    put(b, vocab + 88, 8);
+    put(b, vocab + 96, 1);
+    put(b, vocab + 164, 3, 4);
+    put(b, vocab + 168, 6);
+    put(b, vocab + 176, 8);
+    put(b, vocab + 184, UINT64_MAX);
+    std::istringstream input(b);
+    rad1_reader r(input, "test");
+    const auto & v = r.vocab();
+    const auto & s = v.steps.at(0);
+    if (v.types != std::vector<uint8_t>{1, 3} || v.eos_ids != std::vector<int32_t>{1, 0} ||
+            v.bos != 0 || v.eos != 1 || v.eot != 1 || v.pad != 0 || v.unk != 0 || v.sep != -1 ||
+            !v.add_bos || v.add_eos || !v.ignore_merges || v.chat_template != "b" ||
+            v.steps.size() != 1 || s.kind != 32 || s.flags != 3 || s.arg0 != "a" || s.arg1 != "b" || s.iarg != -1) {
+        throw std::runtime_error("incorrect RAD1 vocabulary");
+    }
+    for (const char * bad : {"   ", "1 2", "1,0", "-1 ", "1x0"}) {
+        b.replace(258, 3, bad);
+        std::istringstream invalid(b);
+        try {
+            rad1_reader rejected(invalid, "test");
+        } catch (const std::runtime_error & e) {
+            if (std::string(e.what()).find("generation.eos_token_id") != std::string::npos) {
+                continue;
+            }
+            throw;
+        }
+        throw std::runtime_error("accepted invalid RAD1 stop list");
+    }
+}
+
 void self_test() {
     const auto valid = fixture();
+    vocab_test(valid);
     std::istringstream input(valid);
     std::ostringstream dump;
     inspect_rad1(input, &dump);

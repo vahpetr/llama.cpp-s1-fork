@@ -9,6 +9,7 @@
 #include "rad1-hip-runtime.h"
 #include "rad1-hip-profile.h"
 #include "rad1-mistral5-device.h"
+#include "rad1-text-hip.h" // [TAG_RAD1_TEXT] DIAG 0618
 
 #include <algorithm>
 #include <array>
@@ -74,6 +75,7 @@ struct options {
     size_t repeats = 1, cache_mib = 768, count = 2, depth = full_depth;
     string path;
     std::vector<uint32_t> ids{1}, alt;
+    rad1_cli::prompt text;
     size_t length() const { return ids.size()+count-1; }
     bool tracked() const { return profile || !alt.empty() || prefill; }
     size_t rows() const { return prefill == tile_rows || pair_batches ? tile_rows : 1; }
@@ -108,12 +110,20 @@ std::vector<uint32_t> parse_ids(const string & s) {
 
 options parse(int argc, char ** argv) {
     options o;
-    bool cache_set = false;
+    bool cache_set = false, named_count = false;
     int i = 1;
     while (i < argc && !std::strncmp(argv[i],"--",2)) {
         const string arg(argv[i++]);
         if (arg == "--check") {
             o.verify = true;
+        } else if (arg == "--prompt" && i < argc) {
+            o.text.set(argv[i++]);
+        } else if (arg.rfind("--prompt=",0) == 0) {
+            o.text.set(argv[i-1]+9,true);
+        } else if (arg == "--generate" && i < argc) {
+            require(!named_count,"duplicate --generate");
+            named_count = true;
+            o.count = number(argv[i++],1,max_steps);
         } else if (arg == "--plan") {
             o.plan = true;
         } else if (arg == "--profile") {
@@ -141,8 +151,11 @@ options parse(int argc, char ** argv) {
     require(i < argc && i+4 >= argc && !(o.resident && cache_set),
             "usage: [--plan] [--check] [--resident|--cache-mib N] [--repeat N] "
             "[--profile|--alt-ids IDS] [--prefill-batch 1|16 [--pair-batches [--audit-states]]] "
-            "MODEL [IDS [COUNT [DEPTH]]]");
+            "(--prompt TEXT [--generate COUNT] MODEL | MODEL [IDS [COUNT [DEPTH]]])");
     o.path = argv[i++];
+    require(!named_count || !o.text.input.empty(),"--generate requires --prompt");
+    require(o.text.input.empty() || (i == argc && o.alt.empty()),
+            "--prompt conflicts with positional IDs or --alt-ids");
     if (i < argc) {
         o.ids = parse_ids(argv[i++]);
     }
@@ -990,6 +1003,7 @@ struct machine {
         double pp = 0, ttft = 0, tg = 0;
         size_t emitted = 0, gdp_count = 0, sdsa_count = 0, route_count = 0;
         uint32_t next = 0;
+        rad1_cli::response answer(opt.text);
         std::vector<uint64_t> hashes;
         while (position < opt.length()) {
             const bool prompt = position < ids.size();
@@ -1070,7 +1084,7 @@ struct machine {
                             (unsigned long long)hashes.back());
                 std::fflush(stdout);
                 ++emitted;
-                if (next == 2 && plan.file.tokens()[next] == "</s>") {
+                if (answer.decoder ? answer.push(next) : next == 2 && plan.file.tokens()[next] == "</s>") {
                     break;
                 }
             }
@@ -1105,6 +1119,7 @@ struct machine {
             }
             std::putchar('\n');
         }
+        answer.report(run_id);
         std::fflush(stdout);
         return hashes;
     }
@@ -1182,11 +1197,12 @@ void synthetic() {
     std::printf("synthetic=exact device_bytes=%zu\n",rt.allocated);
 }
 
-void execute(const options & o) {
+void execute(options o) {
     const auto start = clock_type::now();
     std::ifstream input(o.path,std::ios::binary);
     require(bool(input),"failed to open Mistral RAD1 file");
     const rad1_reader file(input,"mistrallarge5");
+    o.text.encode(file,o.ids,max_steps+1-o.count);
     layout plan(o,file);
     std::printf("planned_bytes=%zu cap_bytes=%zu fixed_bytes=%zu state_bytes=%zu expert_slots=%zu resident=%d\n",
                 plan.total,plan.cap,plan.fixed,plan.states,plan.slots,int(o.resident));
