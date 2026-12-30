@@ -506,6 +506,101 @@ Flash-Next comparison used 1,487 prompt tokens with a 1,048,576-token
 configuration. Full-window quality and speed remain unverified. See the
 piagent record `docs/verification/2026-12-30-rad1-direct.md`.
 
+## RAD1 model profiles
+
+`[TAG_RAD1_MODELS]` DIAG 0620 adds a [separate gfx1151 build](../../vendor/radiance-models/README.md)
+with the 0605–0608 disk paths. The 0619 targets, GGUF, ordinary
+`llama-server` and deployment defaults stay unchanged. These are local,
+text-only profiles for one device, TP 1 and one sequence. Qwen4 also
+uses one slot here, with `ngram-placement: auto`.
+
+| Profile and API ID | Uncensored Radiance checkpoint | GPU MiB | Context limit | KV | Default proposals | Other `--draft` choices |
+|---|---|---:|---:|---|---:|---|
+| `flashnext` | Qwen3.8 Flash-Next IQR V4 | 90,112 | 1,048,576 (YaRN ×4) | i8 | 5 | 2, 3, 4, adaptive |
+| `qwen4` | Qwen4 35B A3B IQ4R V4 | 77,824 | 1,048,576 | i8 | 2 | 1, 3, adaptive |
+| `muse` | Muse Glimmer 1.5 30B IQ4R | 77,824 | 1,048,576 | i8 | 15 | — |
+| `mistral5` | Mistral 5 Nano IQ8R RTN | 77,824 | 1,048,576 | fp8 | 2 | 1, 3, adaptive |
+| `deepseek41` | DeepSeek V4.1 Flash 1214 | 77,824 | 8,192 | fp8 | 0 | — |
+| `hy41` | Hy4.1 Flash T2 | 77,824 | 8,192 | i8 | 0 | 3 (plan only in 0620) |
+
+These are configured limits and control settings. Full-window quality
+and end-to-end HTTP performance need separate checks. For serial MTP,
+`--draft adaptive` sets `draft-window: adaptive` with a ceiling of five
+on Flash-Next and three on Qwen4 and Mistral. A numeric override sets
+`num-speculative-tokens` for a fresh process. Only DeepSeek and Hy
+accept `--draft 0` for autoregressive decoding. The driver's `--sweep`
+compares multiple windows within one benchmark allocation. See the
+piagent record `docs/verification/2026-12-30-rad1-models.md` for measured
+results. The defaults retain the control depths. The first 0620 run
+matched output IDs and cache counts across builds for Mistral, Flash-Next
+and Muse. The combined times showed no clear speed gain. Qwen4 missed
+the residency threshold, DeepSeek lacked kernels and Hy did not run in
+that window.
+
+With the full `libr3d` fallback, DeepSeek (0606, 22 input tokens) and Hy
+T2 (AR, 42 input tokens) each returned four tokens. See the piagent
+record `docs/verification/2026-12-31-rad1-targets.md`. For Hy T2 inference
+on 0620, keep `--draft 0`. The three-proposal DFly2.1 profile passed CPU
+planning but failed at startup. The engine expected `dfly.logit_correct_*`
+names for seven tensors recorded as `dfly.lc_*` in T2.
+
+The [generator](../../tools/rad1-direct/model-config.py) pins the
+[templates](../../vendor/radiance-models/profiles), checks the local
+file's RAD1 v2 header and exact byte length, then writes a new private
+YAML file. Verify the trusted checkpoint digest separately. It omits
+placement debug logging for both disk profiles. Set `ROCM_PATH` and
+`MODEL` to the SDK root and the selected local weight file. Use a fresh
+build directory and an unused loopback port (1024–65535).
+
+```bash
+set -eu
+out="$PWD/build/rad1-models"
+bash tools/rad1-direct/build-models.sh --verify
+bash tools/rad1-direct/build-models.sh "$ROCM_PATH" "$out"
+(cd "$out" && sha256sum -c runtime.sha256)
+profile=flashnext
+CONFIG="$(mktemp -d)/model.yaml"
+python3 -IB tools/rad1-direct/model-config.py "$profile" --model "$MODEL" --port 18181 --output "$CONFIG"
+export LD_LIBRARY_PATH="$ROCM_PATH/lib"
+export RADIANCE_HOME="$out/radiance_home"
+case "$profile" in
+    deepseek41) export RADIANCE_HOME="$out/optional/deepseek41:$RADIANCE_HOME:$out/optional/gfx1151" ;;
+    hy41)       export RADIANCE_HOME="$out/optional/hyv4flash:$RADIANCE_HOME:$out/optional/gfx1151" ;;
+esac
+driver="$out/bin/llama-rad1-direct"
+cpu=(env HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= GPU_DEVICE_ORDINAL=)
+"${cpu[@]}" "$out/bin/radiance" --check --config "$CONFIG"
+"${cpu[@]}" "$driver" --plan --config "$CONFIG" --prompt "The capital of Japan is" --generate 4
+case "$profile" in
+    flashnext|qwen4|muse|mistral5)
+        "${cpu[@]}" "$driver" --plan --config "$CONFIG" --bench --ids 1,2 --shared-prefix 1 --generate 32 ;;
+esac
+```
+
+The server's `--check` parses the YAML and exits before serving. The
+driver's `--plan` reads model metadata and tokenizes the prompt. For
+tiered models it also scans plugin declarations. For `all_vram`, a plain
+prompt plan succeeds even with an empty plugin directory. Use the extra
+`--plan --bench` check above for the plugin ABI and inspect
+`scanned_plugins`. Confirm actual placement and kernel selection on startup.
+
+Use the base home alone for the four `all_vram` profiles. For DeepSeek
+or Hy, put only that model's plugin (`libgg1151` or `libhy1151`) first,
+then the base home with `libhalo`, then the fallback home with `libr3d`.
+Adding the fallback to Qwen can change its router kernel. Both disk
+profiles require mapped n-grams, a 4,096 MiB host pool and a batch cap
+of 128. Flash-Next keeps its n-gram table on disk too.
+
+Only in an **authorized exclusive GPU window**, with sufficient memory,
+run one foreground process at a time. To send a single greedy
+`/v1/completions` request in process, omit both `"${cpu[@]}"` and `--plan`
+from the driver command. It accepts plain text, prints JSON and exits.
+For a persistent loopback endpoint run
+`"$out/bin/radiance" --config "$CONFIG"`. From another terminal check
+`GET /health` and `GET /v1/models` before using `POST /v1/chat/completions`
+with the profile ID. The server applies the model's chat template to
+messages. Keep this unauthenticated endpoint private.
+
 ## v83 and v84
 
 | Control | Default and scope |

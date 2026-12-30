@@ -1,0 +1,24 @@
+# [TAG_RAD1_MODELS] DIAG 0620. Render with tools/rad1-direct/model-config.py.
+server:
+  host: 127.0.0.1
+  port: @PORT@
+  no-cors: true
+memory:
+  gpu-memory-mib: 77824
+  host-mib: 8192
+  host-headroom-mib: 10240
+models:
+  hy41:
+    model: @MODEL@
+    mm-max-patches: 0
+    tp: 1
+    max-model-len: 8192
+    max-num-seqs: 1
+    max-num-batched-tokens: 128
+    kv-cache-dtype: i8
+    placement: expert_tiered
+    host-pool-mib: 4096
+    weights-disk-tier: true
+    ngram-placement: disk
+    num-speculative-tokens: 0
+    chat-template-kwargs: '{"enable_thinking":false}'

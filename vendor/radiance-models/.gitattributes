@@ -1,0 +1,5 @@
+# Preserve upstream bytes in the audited 9de96b5f import.
+libr3d/r3d_gemm_i8a8.hip whitespace=-blank-at-eof
+libr3d/r3d_rows.cpp whitespace=-blank-at-eol
+libr3d/r3dh_gdn_step.h whitespace=-blank-at-eof
+libr3d/r3dh_gemm_w2a8_nt.hip whitespace=-blank-at-eof

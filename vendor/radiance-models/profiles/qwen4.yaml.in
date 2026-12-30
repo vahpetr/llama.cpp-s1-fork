@@ -1,0 +1,32 @@
+# [TAG_RAD1_MODELS] DIAG 0620. Render with tools/rad1-direct/model-config.py.
+server:
+  host: 127.0.0.1
+  port: @PORT@
+  no-cors: true
+memory:
+  gpu-memory-mib: 77824
+  host-mib: 8192
+  host-headroom-mib: 10240
+scheduler:
+  max-in-flight: 1
+models:
+  qwen4:
+    model: @MODEL@
+    mm-max-patches: 0
+    tp: 1
+    placement: all_vram
+    ngram-placement: auto
+    max-model-len: 1048576
+    kv-cache-dtype: i8
+    max-num-seqs: 1
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 1024
+    checkpoint-slots: 2
+    prefix-cache-mib: 512
+    prefix-resume: nearest
+    num-speculative-tokens: 2
+    draft-hybrid: off
+    draft-depth: fixed
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: token
