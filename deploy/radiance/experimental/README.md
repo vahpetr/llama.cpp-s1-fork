@@ -17,6 +17,20 @@ profile below for the follow-up experiment. Compose only renders the
 configuration and manages the test container. It does not enforce the host
 checks, model hashes or GPU admission policy.
 
+## Acceptance result
+
+On 30 December 2026 the packed AR test on gfx1151 produced the expected
+answer, “Москва”, after 13.063 s to the first token and 13.922 s in total.
+Both the load and disk paths verified the AVX2 output against the original
+layout. Token accounting failed the acceptance criterion. The templated
+input yielded 39 tokens through `/tokenize`, while inference reported 42.
+The test requires a difference of at most one. It stopped before DFly3
+generation and the quality panels. This profile remains experimental.
+
+The isolated test harness used the same image, executable, plug-in and
+configuration. It passed YAML through tmpfs. The Compose example below
+mounts YAML read-only and adds a health check.
+
 ## Inputs
 
 * Download the single **T2** file from the
@@ -43,6 +57,9 @@ Run the commands below from this directory. Set `T2_CORE`, `T2_RAD` and `T2_PLUG
 to absolute file paths. UID 65532 must be able to read each mounted file.
 All four binds are read-only. The executable needs mode 0755. Set the
 configuration and model to 0644 in private directories.
+Keep `RADIANCE_HOME=/opt/radiance/share/radiance` in the packed service.
+Without it the separately compiled executable looks under `/usr/local`
+and misses the image's kernel directory.
 The [AR configuration](hy41-t2-gfx1151-d0-76g.yaml) and
 [DFly3 configuration](hy41-t2-gfx1151-d3-76g.yaml) use one 8,192-token session,
 INT8 KV and batch 128. Test AR before selecting DFly3.

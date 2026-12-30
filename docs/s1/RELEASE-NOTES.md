@@ -1,6 +1,24 @@
 # Release notes
 
-## After v84
+## v84-long-r1
+
+The Linux amd64 image on Docker Hub is
+`docker.io/vahpetr/llama-cpp-s1-fork:v84-long-r1@sha256:9be1a1ef6cb84c95bed3d5dbdd880860aafcbb37fd8689a17f0daf2cb29d7aca`.
+
+The default [1M profile](../../deploy/radiance/README.md) adds one exact
+YAML hash to the gateway allowlist. On an AMD Radeon 8060S host with
+108 GiB of GTT the 88 GiB planner setting leaves 20 GiB reserved by
+the engine. The measured plan used 62.01 GiB for weights and 14.24 GiB
+for KV. A competing memory load may still prevent startup. Keep the
+[previous tag](#v84) and its matching configuration for rollback.
+The 262,144-token selection still uses the original v84 image.
+
+The [fine-tail experiment](../../deploy/radiance/qwen38-tail/README.md)
+cut median time to first content from 223 to 101 ms on 20 warm repeats
+of a 2,432-token input. The output hashes differed in all ten cold
+comparisons. The shipped image keeps the original Radiance executable.
+Neither the tail experiment nor the separate Hy4.1 binaries are part of
+the default launch.
 
 The [Hy4.1 Flash T2 experiment](../../deploy/radiance/experimental/README.md)
 adds sources, probes, checksums and isolated launch instructions for

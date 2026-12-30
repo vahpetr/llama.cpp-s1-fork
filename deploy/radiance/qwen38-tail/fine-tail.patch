@@ -1,0 +1,70 @@
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -2,4 +2,5 @@
+  */
+ #include "scheduler.h"
++#include "fine_tail.h"
+ #include "rad_gdn_anchor.h"
+ #include "rad_gdp_anchor.h"
+@@ -198,4 +199,9 @@
+     if (geo) geo_ = *geo;
+     else RAD_TRY(chunk_geometry_resolve(prog, cfg, &geo_));
++    if (fine_tail::enabled && (!fine_tail::compatible(prog, cfg, geo_) || ranks.size() != 1)) {
++        RAD_ERR("Q38_FINE_TAIL incompatible profile");
++        return RAD_E_INVAL;
++    }
++    RAD_INFO("Q38_FINE_TAIL mode=%d", (int)fine_tail::enabled);
+
+     /* A verify of more rows than an anchor-form state keeps replay records for is not served:
+@@ -1979,5 +1985,6 @@
+                 const int64_t h = inside ? tail_checkpoint(r->history_end, true) : hist;
+                 if (h > n_computed && h < n_computed + want) {
+-                    tail = h;
++                    tail = fine_tail::enabled && inside && keep_at == 0
++                        ? fine_tail::position(*r, h, n_computed, n_target) : h;
+                     hist_cut = 0;
+                 }
+@@ -2475,5 +2482,16 @@
+         HitCap cap;
+         const bool capped = refill_cap(r, &cap);
+-        const CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
++        CacheHit h = pc_->lookup(r, &hit_blocks_, capped ? &cap : nullptr);
++        if (fine_tail::enabled && h.n_linear_tokens % fine_tail::Q != 0) {
++            const int64_t pos = h.n_linear_tokens, end = s.seq_len();
++            const bool last_step = ckpt_inside_ && span_now_ && !capped &&
++                !runners_busy && !reserve && !r.checkpoint_at && fine_tail::chat(r) &&
++                end == (int64_t)r.prompt.size() && chunk_end(r, end) == end &&
++                end > pos && end - pos <= std::min(budget, fine_tail::I) &&
++                plan_chunk(pos, end, budget, nullptr, 0, &r) == end - pos;
++            h = fine_tail::bounded(h, r, last_step, [&](const HitCap& limit) {
++                return pc_->lookup(r, &hit_blocks_, &limit);
++            });
++        }
+         if (h.given_back > 0) {
+             m_.draft_refill_tokens += h.given_back;
+@@ -3958,5 +3976,9 @@
+     HitCap cap;
+     const bool capped = refill_cap(r, &cap);
+-    const CacheHit h = pc_->probe_cached(r, capped ? &cap : nullptr);
++    CacheHit h = pc_->probe_cached(r, capped ? &cap : nullptr);
++    if (fine_tail::enabled && h.n_linear_tokens % fine_tail::Q != 0)
++        h = fine_tail::bounded(h, r, ckpt_inside_ && !capped, [&](const HitCap& limit) {
++            return pc_->probe_cached(r, &limit);
++        });
+     int64_t reuse = h.n_attn_tokens;
+     if (geo_.checkpoints() && h.n_linear_tokens < reuse) reuse = h.n_linear_tokens;
+@@ -4454,8 +4476,14 @@
+             } else {
+                 pc_->commit_checkpoint(r, cpos);
++                if (fine_tail::enabled && cpos % fine_tail::Q != 0)
++                    RAD_INFO("Q38_FINE_TAIL save pos=%lld history=%lld n=%zu",
++                             (long long)cpos, (long long)r.history_end, r.prompt.size());
+             }
+         }
+
+         if (e.is_prefill) {
++            if (fine_tail::enabled && e.ckpt_restore >= 0 && e.ctx_len % fine_tail::Q != 0)
++                RAD_INFO("Q38_FINE_TAIL restore pos=%lld history=%lld n=%zu",
++                         (long long)e.ctx_len, (long long)r.history_end, r.prompt.size());
+             r.n_computed += e.n_tokens;
+             /* The chunk is committed: a window group returns its blocks below the window now,

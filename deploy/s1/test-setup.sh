@@ -14,7 +14,7 @@ plan() {
     if [[ $expected == *radiance* ]]; then
         grep -Fq 'qwen3.8-next-flash-uncensored-iqr-v4.rad' <<<"$output"
         if [[ $expected == *-context-* ]]; then
-            grep -Fq 'llama-cpp-s1-fork:v84-long' <<<"$output"
+            grep -Fq 'llama-cpp-s1-fork:v84-long-r1' <<<"$output"
         else
             grep -Eq 'llama-cpp-s1-fork:v84$' <<<"$output"
         fi

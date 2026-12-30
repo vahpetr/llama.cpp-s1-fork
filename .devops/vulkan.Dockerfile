@@ -246,6 +246,20 @@ FROM s1-v84 AS s1-v84-long
 COPY --from=s1-gw-long --chmod=0555 /serve /opt/radiance/serve
 LABEL org.opencontainers.image.version=ffb9df672-s1-v84-long-source
 
+# [TAG_S1_RAD_1M_R1] Preserve the v84-long target and add one more exact 1M YAML.
+FROM s1-long-source AS s1-long-r1-source
+RUN --network=none git apply --no-index --unidiff-zero deploy/image/gateway-long-r1.patch
+
+FROM s1-go AS s1-gw-long-r1
+COPY --from=s1-long-r1-source /app/tools/radiance-gateway/ ./
+RUN --network=none go test -timeout 15s -count=1 -v ./... && \
+    go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /serve . && \
+    echo '64d644c5d5c41e9fbb14e56c617b5983de27c66ba9b8c0c1dbf5346ae2f03e33  /serve' | sha256sum -c -
+
+FROM s1-v84-long AS s1-v84-long-r1
+COPY --from=s1-gw-long-r1 --chmod=0555 /serve /opt/radiance/serve
+LABEL org.opencontainers.image.version=ffb9df672-s1-v84-long-r1-source
+
 ### Server, Server only
 FROM base AS server
 

@@ -1,0 +1,17 @@
+--- a/tools/radiance-gateway/gateway.go
++++ b/tools/radiance-gateway/gateway.go
+@@ -50 +50,2 @@
+-	case "7c8f8bcf02c87b8a11731f36071ce1de9cbbef7742174bd56fccc464a6e4de9f":
++	case "7c8f8bcf02c87b8a11731f36071ce1de9cbbef7742174bd56fccc464a6e4de9f",
++		"47939795ad6b06ea6ef540df05bfc193a066588bbc715ab93655b6c701347d9a":
+--- a/tools/radiance-gateway/main_test.go
++++ b/tools/radiance-gateway/main_test.go
+@@ -298 +298,2 @@
+-	for _, b := range []string{half, full} {
++	expanded := strings.Replace(full, "gpu-memory-mib: 81920", "gpu-memory-mib: 90112", 1)
++	for _, b := range []string{half, full, expanded} {
+@@ -315,0 +317,4 @@
++		{strings.Replace(half, "81920", "90112", 1), "1", true},
++		{strings.Replace(expanded, "90112", "90113", 1), "1", true},
++		{strings.Replace(expanded, "8192", "4096", 1), "1", true},
++		{expanded, "1", false},

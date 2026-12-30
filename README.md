@@ -15,7 +15,7 @@ deploy/s1/setup-brain.sh
 [Weight and launch instructions](deploy/radiance/README.md) include all
 seven profiles, the smaller native 262,144-token alternative and the
 [DeepSeek 1214 plug-in build](deploy/radiance/port/README.md).
-The default setup uses `v84-long` and explicitly launches the Radiance
+The default setup uses `v84-long-r1` and explicitly launches the Radiance
 gateway. The image's normal entry point stays `/app/llama-server`.
 See [release digests](docs/s1/RELEASE-NOTES.md#v84).
 
@@ -29,7 +29,7 @@ v83 DFly path. The earlier DeepSeek server remains independent.
 The [experimental Hy4.1 T2 profile](deploy/radiance/experimental/README.md)
 uses a separately compiled [HIP plug-in](deploy/radiance/hy41-gfx1151/README.md)
 on gfx1151. It runs offline using the upstream Radiance image, with no
-published ports. The v84 images and the default profile are unchanged.
+published ports. The default profile and v84 images do not load this plug-in.
 
 The GGUF Qwen3.8 profiles and the 780M hands publish port 8000 on `127.0.0.1`.
 For a trusted LAN, set `LLAMA_S1_BIND` to the host's private IP before running setup.

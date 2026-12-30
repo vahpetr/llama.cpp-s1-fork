@@ -579,4 +579,6 @@ COMPOSITION risk. Timing comparisons apply only to the measured configurations.
 | 0606 | `[TAG_S1_DS41_RAD]` [first-pass routing](../../deploy/radiance/port/first-pass.patch) | SCHED. Route guards and full-weight A/B/B/A with FFmpeg. |
 | 0607 | `[TAG_HY41_RAD]` [Hy4.1 T2 gfx1151](../../deploy/radiance/hy41-gfx1151/README.md) | External Radiance plug-in, independent CPU and GPU probes. |
 | 0608 | `[TAG_HY41_RAD]` [Hy4.1 packing](../../deploy/radiance/hy41-gfx1151/pack/README.md) | Experimental AVX2 weight packing, with a separate executable. |
+| 0609 | `[TAG_S1_RAD_1M_R1]` [1M profile](../../deploy/image/gateway-long-r1.patch) | Gateway hash allowlist, unchanged deadlines, one new memory planning setting. |
+| 0610 | [Qwen3.8 tail reuse](../../deploy/radiance/qwen38-tail/README.md) | Laboratory experiment only. Cold output hashes changed, so the image keeps the original engine. |
 | v84 setup | `[TAG_S1_RAD_DEFAULT]` 1M Radiance default and explicit alternatives | Deployment only. Compose profiles and dry-run routing. |

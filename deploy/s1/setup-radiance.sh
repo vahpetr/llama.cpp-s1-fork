@@ -7,10 +7,10 @@ rad_setup() {
     case "$BRAIN_CTX" in
         1m)
             ctx=1048576
-            release=v84-long
+            release=v84-long-r1
             slug=qwen38-context-radiance-uncensored
-            config_sha=7c8f8bcf02c87b8a11731f36071ce1de9cbbef7742174bd56fccc464a6e4de9f
-            image="${LLAMA_S1_LONG_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v84-long}"
+            config_sha=47939795ad6b06ea6ef540df05bfc193a066588bbc715ab93655b6c701347d9a
+            image="${LLAMA_S1_LONG_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v84-long-r1}"
             export LLAMA_S1_LONG_IMAGE="$image"
             ;;
         256k)
@@ -80,7 +80,23 @@ rad_setup() {
             read -r gtt < "$GTT_USED_PATH"
             available=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
             swap=$(awk '/^SwapFree:/ {print int($2/1024)}' /proc/meminfo)
-            (( GTT_TOTAL_MIB >= 106496 && gtt <= 256 * 1048576 && available >= 106496 && swap >= 9216 )) ||
+            [[ $gtt =~ ^[0-9]+$ && $available =~ ^[0-9]+$ && $swap =~ ^[0-9]+$ ]] ||
+                die "incomplete host memory counters"
+            local minimum=106496 freeplus
+            if [[ $release == v84-long-r1 ]]; then
+                minimum=102400
+                freeplus=$(awk '
+                  $1 ~ /^(MemFree|Active\(file\)|Inactive\(file\)|SReclaimable):$/ && $2 ~ /^[0-9]+$/ && $3 == "kB" {
+                      count[$1]++
+                      sum += $2
+                  }
+                  END {if (length(count)!=4) exit 1; for (i in count) if(count[i]!=1) exit 1; print int(sum/1024)}
+                ' /proc/meminfo) || die "missing reclaimable memory counters"
+                (( freeplus >= 114688 )) || die "less than 112 GiB of free and reclaimable memory"
+                awk '$1=="full" && $2 ~ /^avg10=[0-9]+[.][0-9]+$/ {split($2,a,"="); if (a[2]+0 < 10) ok=1} END{exit !ok}' \
+                    /proc/pressure/memory || die "memory pressure too high or unknown"
+            fi
+            (( GTT_TOTAL_MIB >= 106496 && gtt <= 256 * 1048576 && available >= minimum && swap >= 9216 )) ||
                 die "insufficient headroom, check the idle GPU, available RAM and free swap"
         fi
     fi

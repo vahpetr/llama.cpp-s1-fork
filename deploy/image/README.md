@@ -1,7 +1,7 @@
 # Build and verify the v84 images
 
 The [Vulkan Dockerfile](../../.devops/vulkan.Dockerfile) keeps its
-original default target. To build **Radiance 1M**, select `s1-v84-long`.
+original default target. To build **Radiance 1M**, select `s1-v84-long-r1`.
 For the [native alternative](../radiance/README.md), [Hy GGUF](../hy41/README.md)
 and existing profiles select `s1-v84`. Run from a clean checkout with
 Docker BuildKit, Git, network access to the pinned sources and enough
@@ -9,9 +9,9 @@ disk and memory for a full Vulkan compile.
 
 ```bash
 set -eo pipefail
-git archive HEAD | docker build --platform linux/amd64 --target s1-v84-long \
-  -f .devops/vulkan.Dockerfile -t llama-s1:v84-long-local -
-export LLAMA_S1_LONG_IMAGE=llama-s1:v84-long-local
+git archive HEAD | docker build --platform linux/amd64 --target s1-v84-long-r1 \
+  -f .devops/vulkan.Dockerfile -t llama-s1:v84-long-r1-local -
+export LLAMA_S1_LONG_IMAGE=llama-s1:v84-long-r1-local
 deploy/s1/setup-brain.sh --dry-run
 git archive HEAD | docker build --platform linux/amd64 --target s1-v84 \
   -f .devops/vulkan.Dockerfile -t llama-s1:v84-local -
@@ -25,7 +25,9 @@ export LLAMA_S1_IMAGE=llama-s1:v84-local
 * `s1-v84` adds the pinned 2.14.0 Radiance runtime and the
   [MIT gateway](../../tools/radiance-gateway/). `s1-v84-long` replaces
   just that gateway with the [deadline patch](gateway-long.patch).
-  Both builds test the Go code offline and check the executable digest.
+  `s1-v84-long-r1` accepts the [additional 1M configuration](gateway-long-r1.patch)
+  for shared GPU memory. Each target tests the Go code offline and checks
+  the executable digest.
   The optional [DS41 build](../radiance/port/README.md) is external.
 * The [published amd64 manifests](../../docs/s1/RELEASE-NOTES.md#v84)
   identify the measured payloads. These recipes build from source.

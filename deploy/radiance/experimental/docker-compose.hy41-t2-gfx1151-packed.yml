@@ -20,7 +20,7 @@ services:
     memswap_limit: 92160m
     stop_grace_period: 120s
     tmpfs: ["/tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777"]
-    environment: {HOME: /tmp, TMPDIR: /tmp}
+    environment: {HOME: /tmp, TMPDIR: /tmp, RADIANCE_HOME: /opt/radiance/share/radiance}
     devices:
       - /dev/kfd:/dev/kfd:rw
       - /dev/dri/renderD128:/dev/dri/renderD128:rw

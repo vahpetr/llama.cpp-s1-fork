@@ -3,7 +3,7 @@ server:
   port: 18081
   no-cors: true
 memory:
-  gpu-memory-mib: 81920
+  gpu-memory-mib: 90112
   host-mib: 8192
   host-headroom-mib: 10240
 models:

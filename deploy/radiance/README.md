@@ -8,7 +8,12 @@ while using this GPU. No host files are writable in the container.
 
 The test host has a Ryzen AI Max+ 395, 128 GB of unified memory, a 108 GiB
 GTT limit, a working amdgpu/KFD stack and local NVMe storage. The configs
-budget 80 GiB of GPU memory, 8 GiB for host data and 10 GiB of headroom.
+budget 8 GiB for host data and 10 GiB of headroom. The nominal GPU budget
+is 80 GiB except for 1M, which requests 88 GiB. With 108 GiB of GTT,
+Radiance derives a 20 GiB reserve from that setting. The measured plan
+used 62.01 GiB for weights and 14.24 GiB for KV. The setup script requires
+100 GiB available and 112 GiB free plus file pages and reclaimable slab
+for this profile. Wait for the previous service to release its memory.
 They assume access to `/dev/kfd` and `/dev/dri/renderD128` through the same
 supplementary group. Check those permissions first. Other devices, memory
 budgets and all alternative weights require their own validation.
@@ -57,8 +62,9 @@ For the default 1M profile, run `deploy/s1/setup-brain.sh --dry-run`,
 then `deploy/s1/setup-brain.sh`. This downloads and verifies the weights
 unless you point `RAD_MODEL` at a local copy. To select the native
 alternative, run `BRAIN_CTX=256k deploy/s1/setup-brain.sh`. Both commands
-check that the GTT is idle and the host has at least 106,496 MiB of
-available memory and 9 GiB free swap before starting a new service.
+require an idle GPU and at least 9 GiB of free swap. The 1M profile
+requires 102,400 MiB available and 114,688 MiB of free plus reclaimable
+memory. The native profile requires 106,496 MiB available.
 Use a dedicated GPU host. The scripts do not stop another service.
 For manual deployment use the following procedure.
 
@@ -93,7 +99,7 @@ the GGUF profiles if you rely on server-side tools or persistent slots.
 
 The request body limit is 32 MiB. Default timeouts are 10 minutes for
 upstream POST headers and 30 minutes total. For 1M use the long Compose
-file, its unmodified YAML and `v84-long`. It allows up to 40 and 45
+file, its unmodified YAML and `v84-long-r1`. It allows up to 40 and 45
 minutes respectively for chat only. Configure client timeouts accordingly.
 DeepSeek and the largest Flash-Next weights can read heavily from disk.
 A warm prefix hit and a cold request can take very different times.
