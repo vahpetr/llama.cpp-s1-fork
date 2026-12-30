@@ -1,0 +1,29 @@
+# Preserve upstream bytes in the audited 9de96b5f import. Keep other
+# whitespace checks active, including on the locally changed IQR kernel.
+core/server/adapters/LICENSE.lfm whitespace=-blank-at-eol
+core/text/tokenizer_ucd.cpp whitespace=-blank-at-eol
+libgeneric/gen_dequant_w4_bf16.hip whitespace=-blank-at-eof
+libgeneric/gen_dflash_conv_t2_g16_bf16.hip whitespace=-blank-at-eof
+libgeneric/gen_gdn_gated_rmsnorm_h128_bf16.hip whitespace=-blank-at-eof
+libgeneric/gen_model_kv_rope.hip whitespace=-blank-at-eof
+libgeneric/gen_qsa_block_key_bf16.hip whitespace=-blank-at-eof
+libgeneric/gen_qsa_select_bf16.hip whitespace=-blank-at-eof
+libgeneric/gen_qsa_tail_store_bf16.hip whitespace=-blank-at-eof
+libgeneric/gen_qsa_work_bf16.hip whitespace=-blank-at-eof
+libhalo/halo_ar_oneshot_2rank_exact.hip whitespace=-blank-at-eof
+libhalo/halo_fused_quant_fp8.hip whitespace=-blank-at-eof
+libhalo/halo_gdn_chunk_scan.hip whitespace=-blank-at-eof
+libhalo/halo_gdn_kkt_solve.hip whitespace=-blank-at-eof
+libhalo/halo_gemm_bf16_nt_m64.hip whitespace=-blank-at-eof
+libhalo/halo_gemm_fp8a8.hip whitespace=-blank-at-eol
+libhalo/halo_gemm_mxfp4a8_decode.hip whitespace=-blank-at-eol
+libhalo/halo_qsa_score_bf16.hip whitespace=-blank-at-eof
+libhalo/halo_upscaler.hip whitespace=-blank-at-eof
+plugin/spechub/spechub.hip whitespace=-blank-at-eol
+vendor/cpp-httplib/LICENSE whitespace=-blank-at-eof
+vendor/llama/common/chat-auto-parser-helpers.cpp whitespace=-blank-at-eof
+vendor/llama/common/chat-peg-parser.h whitespace=-blank-at-eof
+vendor/llama/common/chat.h whitespace=-blank-at-eof
+vendor/llama/common/unicode.cpp whitespace=-blank-at-eof
+vendor/rapidyaml/LICENSE.txt whitespace=-blank-at-eof
+vendor/rapidyaml/ryml.hpp whitespace=-blank-at-eol,-blank-at-eof

@@ -134,6 +134,20 @@ option(LLAMA_BUILD_COMMON "llama: build common utils library" ${LLAMA_STANDALONE
 # extra artifacts
 option(LLAMA_BUILD_TESTS     "llama: build tests"                                                                ${LLAMA_STANDALONE})
 option(LLAMA_BUILD_TOOLS     "llama: build tools"                                                                ${LLAMA_STANDALONE})
+option(LLAMA_RAD1_DIRECT     "llama: enable the isolated RAD1 gfx1151 driver target"                             OFF)
+if (LLAMA_RAD1_DIRECT)
+    # [TAG_RAD1_DIRECT] A separate process owns the Radiance engine's HIP entry points.
+    set(LLAMA_RAD1_ROCM "$ENV{ROCM_PATH}" CACHE PATH "ROCm SDK root for the RAD1 direct driver")
+    add_custom_target(llama-rad1-direct
+        COMMAND ${CMAKE_COMMAND} -E env "CMAKE_COMMAND=${CMAKE_COMMAND}"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/tools/rad1-direct/build.sh"
+                "${LLAMA_RAD1_ROCM}" "${CMAKE_CURRENT_BINARY_DIR}/rad1-direct"
+        USES_TERMINAL VERBATIM)
+    add_custom_target(llama-rad1-server
+        COMMAND ${CMAKE_COMMAND} --build "${CMAKE_CURRENT_BINARY_DIR}/rad1-direct" --target radiance
+        USES_TERMINAL VERBATIM)
+    add_dependencies(llama-rad1-server llama-rad1-direct)
+endif()
 option(LLAMA_BUILD_EXAMPLES  "llama: build examples"                                                             ${LLAMA_STANDALONE})
 option(LLAMA_BUILD_SERVER    "llama: build server example"                                                       ${LLAMA_STANDALONE})
 option(LLAMA_BUILD_APP       "llama: build the unified binary"                                                   ${LLAMA_STANDALONE})

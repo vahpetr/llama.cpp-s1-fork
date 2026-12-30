@@ -464,6 +464,48 @@ The [source notes](../../tests/rad1-text/README.md) identify Radiance
 [NOTICE](../../deploy/radiance/port/NOTICE) and [MIT license](../../tests/rad1-text/LICENSE.ggml).
 See the piagent record `docs/verification/2026-12-30-rad1-native-text.md`.
 
+## RAD1 direct engine
+
+`[TAG_RAD1_DIRECT]` DIAG 0619 runs the [imported Radiance
+engine](../../vendor/radiance/IMPORT.md) in a separate process on one
+gfx1151 GPU. Both targets are optional. The ordinary `llama-server`,
+GGML backends, GGUF loader and deployment settings stay unchanged.
+
+| Knob or target | Default and scope |
+|---|---|
+| `LLAMA_RAD1_DIRECT` | CMake `OFF`. Set `ON` to expose the two explicit build targets below. |
+| `LLAMA_RAD1_ROCM` | Defaults to `$ROCM_PATH`. The [isolated build](../../tools/rad1-direct/build.sh) uses Ninja and four jobs unless `CMAKE_BUILD_PARALLEL_LEVEL` is set. |
+| `llama-rad1-direct` | Builds the [driver](../../tools/rad1-direct/driver.cpp) and its paired plugins under `build/rad1-direct/`. In-process completions, no network listener. |
+| `llama-rad1-server` | Also builds the upstream [server entry point](../../vendor/radiance/core/main.cpp) as `build/rad1-direct/bin/radiance`. No service is launched or registered. |
+
+Use the [build and run instructions](../../vendor/radiance/IMPORT.md#build-from-the-fork-root)
+for the SDK, `LD_LIBRARY_PATH`, `RADIANCE_HOME`, YAML and ordinary text
+inference. For the text-only benchmark, replace `vision-tower-placement: disk`
+with `mm-max-patches: 0` and leave audio disabled. This build has no FFmpeg
+decoder. Keep Flash-Next's separate `ngram-placement: disk` and `libavx`.
+The `all_vram` policy still allows mapped tables and pinned embeddings.
+
+The following CPU checks use the built driver, a local `CONFIG` and a
+comma-separated `IDS` prompt longer than 1,024 tokens. Use only public
+test data. The benchmark plan reads plugin declarations and checks ABI
+compatibility before starting an engine.
+
+```bash
+driver="$PWD/build/rad1-direct/bin/llama-rad1-direct"
+"$driver" --self-test
+"$driver" --plan --config "$CONFIG" --bench --ids "$IDS" --shared-prefix 1024 --generate 64
+```
+
+Remove `--plan` only in an authorized exclusive GPU window. Each of four
+rounds clears the prefix cache for a fresh completion, clears it again,
+primes the shared prefix, then submits the full prompt. The benchmark
+uses greedy decoding and ignores EOS for a fixed token count. Read
+`cache_n` for actual reuse, `prompt_n` for new tokens and `startup_ms`
+separately from request `ttft_ms`. The Mistral 5 Nano and Qwen3.8
+Flash-Next comparison used 1,487 prompt tokens with a 1,048,576-token
+configuration. Full-window quality and speed remain unverified. See the
+piagent record `docs/verification/2026-12-30-rad1-direct.md`.
+
 ## v83 and v84
 
 | Control | Default and scope |
