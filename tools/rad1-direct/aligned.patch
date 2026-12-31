@@ -1,0 +1,116 @@
+--- a/arch/mistrallarge5/mistrallarge5.cpp
++++ b/arch/mistrallarge5/mistrallarge5.cpp
+@@ -1553,6 +1553,16 @@
+ static void step(RadCtx* c, const RadBatch* batch) {
+     auto& m = *models[rad_slot(c)];
+     const int64_t T = batch->n_tok, E = m.g.n_embd;
++    // [TAG_RAD1_M5_ALIGNED] The core supplies the cut on a lone trunk prefill.
++    // Never save end-of-step state under a key for an earlier position.
++    if (batch->ckpt_cut && (m.g.world != 1 || !m.have_mtp || m.have_df ||
++        batch->enc || batch->draft_pass || batch->phase != RAD_PHASE_PREFILL ||
++        batch->n_seq != 1 || batch->n_seq_decode || batch->n_tok_decode ||
++        !batch->ckpt_cu || !batch->ctx_lens || !batch->positions ||
++        batch->ckpt_cut != 64 || T <= 64 || T > 128)) {
++        rad_step_fail(c, "mistrallarge5: invalid in-step GDP checkpoint");
++        return;
++    }
+     if (batch->enc) {
+         if (!m.vision.on) {
+             rad_step_fail(c, "mistrallarge5: an encoder pass, and no vision tower is declared");
+@@ -1667,6 +1677,12 @@
+         out->draft_depth = (int)std::min<int64_t>(
+             rad_meta_geti(meta, "mtp.depth", Ml5Mtp::kDepth), std::max<int64_t>(1, tmax - 1));
+         out->draft_depth_fixed = 0;
++        // [TAG_RAD1_M5_ALIGNED] Nano's only stateful groups are GDP and its convolution.
++        out->ckpt_snap_ok = meta->n_layers == 72 && meta->n_embd == 3072 && meta->n_vocab == 262144 &&
++                            hk == 128 && hv == 64 && hh == 3 &&
++                            rad_meta_geti(meta, "gdp.n_qk_heads", 0) == 24 &&
++                            rad_meta_geti(meta, "gdp.n_v_heads", 0) == 24 &&
++                            rad_meta_geti(meta, "gdp.conv_kernel_size", 0) == 4;
+     }
+     /* The SDSA core group streams from host RAM when --kv-resident carves a ring, in both its
+      * supported cache formats. The indexer group stays resident, so the streamed rows resolve only
+--- a/arch/mistrallarge5/rad_block_gdp.h
++++ b/arch/mistrallarge5/rad_block_gdp.h
+@@ -402,6 +402,27 @@
+                         RAD_W(w_conv), kv_cache(kv_conv, layer), cidx);
+         } else {
+             const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
++            // [TAG_RAD1_M5_ALIGNED] DIAG 0624. Adapt the in-step PLE split from
++            // Radiance 9de96b5f arch/qwen4exp_fp8/rad_block_ple.h (Apache-2.0).
++            // Both kernels use absolute cu offsets into the full operands.
++            // In particular, GDP indexes its scratch by absolute token times
++            // householder. Keep the full row extent on both issues.
++            if (!verify && batch->ckpt_cut) {
++                for (int p = 0; p < 2; ++p) {
++                    const RadOperand seg = praw(batch->ckpt_cu + p, RAD_I32, 2);
++                    const RadOperand warm = p ? praw(batch->positions + batch->ckpt_cut, RAD_I32, 1) : init;
++                    if (RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
++                                    kv_cache(kv_conv, layer), seg, RAD_NONE, cidx, warm, RAD_NONE,
++                                    brows(w.qkv, rows)) < 0) return;
++                    if (RAD_ISSUE_N(c, op_chunk, rows, bcol(w.qkv, 0, qd, rows),
++                                    bcol(w.qkv, qd, kd, rows), bcol(w.qkv, qd + kd, vd, rows),
++                                    a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias), kv_cache(kv_state, layer),
++                                    idx, seg, warm, brows(w.core, rows)) < 0) return;
++                    if (p == 0 && (rad_ckpt_snap(c, kv_conv, layer) < 0 ||
++                                   rad_ckpt_snap(c, kv_state, layer) < 0)) return;
++                }
++                continue;
++            }
+             RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
+                         kv_cache(kv_conv, layer), cu, RAD_NONE, cidx, init, accepted,
+                         brows(w.qkv, rows));
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -1864,6 +1864,15 @@
+          * none, drafts nothing either (n_spec is 0 there by now), so this never runs under it. */
+         draft_tree_ = cfg_.n_spec > 0 && pb.tree_pays != 0;
+         ckpt_snap_ok_ = pb.ckpt_snap_ok != 0;
++        // [TAG_RAD1_M5_ALIGNED] DIAG 0624. The probe sees metadata only.
++        // Keep the existing chunk boundary outside the opted-in TP1 profile.
++        if (ckpt_snap_ok_ && meta_.arch_id && !std::strcmp(meta_.arch_id, "mistrallarge5")) {
++            ckpt_snap_ok_ = cfg_.tp == 1 && cfg_.max_seqs == 1 && cfg_.placement == "all_vram" &&
++                            cfg_.max_tok == 1024 && cfg_.checkpoint_interval == 1024 &&
++                            cfg_.prefill_span == 2 && cfg_.kv_resident == 0 &&
++                            cfg_.kv_cache_dtype == "fp8" && cfg_.n_spec == 2 && cfg_.checkpoint_slots == 2 &&
++                            !cfg_.draft_suffix && cfg_.spec_ngram == 0;
++        }
+         /* The checkpoint stage (KVManager::ckpt_stage), planned before any KV plan is made, where
+          * a tail snapshot can be taken inside the last chunk: the plugin cuts its step for it and
+          * a hit resumes at the nearest snapshot (the exact grid snapshots where a chunk starts). */
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -1970,8 +1970,22 @@
+              * of their own, which on a routed model reads nearly every expert for a few dozen
+              * rows. Its tail snapshot splits nothing, so it is taken however few rows it lies
+              * past the interval boundary below it (tail_checkpoint's in_step). */
+-            const bool inside = ckpt_inside_ && cfg_.prefill_tail_snapshot && geo_.span > 1 &&
+-                                span_now_ && cfg_.prefill_span > 1 && !geo_.window_ckpt;
++            bool inside = ckpt_inside_ && cfg_.prefill_tail_snapshot && geo_.span > 1 &&
++                          span_now_ && cfg_.prefill_span > 1 && !geo_.window_ckpt;
++            // [TAG_RAD1_M5_ALIGNED] DIAG 0624. Nano has three GDP substeps per
++            // token in 64-step blocks. Measure alignment from this step's start.
++            // Retain the normal external tail on cold, explicit or long requests.
++            const bool nano = inside && prog_ && prog_->meta.arch_id &&
++                              std::strcmp(prog_->meta.arch_id, "mistrallarge5") == 0;
++            if (nano) {
++                const int64_t normal = tail_checkpoint(n_target, false);
++                inside = r && !chat && keep_at <= 0 && !geo_.tail_64 && !r->media &&
++                         !r->score && !r->embed && r->output.empty() &&
++                         n_target == (int64_t)r->prompt.size() && n_computed == r->n_cached &&
++                         n_computed >= I && n_target < next && want > 64 && want <= 128 &&
++                         geo_.quantum > 0 && 64 % geo_.quantum == 0 &&
++                         normal >= n_computed + 64 && normal < n_target;
++            }
+             /* A history's end takes the tail's place, inside the last chunk as the tail would be,
+              * by the in-step rule (then it cuts nothing, below), or as a cut (the loop at the end). */
+             int64_t tail = -1;
+@@ -1982,7 +1996,7 @@
+                     hist_cut = 0;
+                 }
+             } else if (!geo_.window_ckpt && editable < 0) {
+-                tail = tail_checkpoint(n_target, inside);
++                tail = nano && inside ? n_computed + 64 : tail_checkpoint(n_target, inside);
+             }
+             if (inside && tail > n_computed) {
+                 if (checkpoint_pos) *checkpoint_pos = tail;

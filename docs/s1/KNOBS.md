@@ -812,6 +812,83 @@ At 1,047,721 IDs on a single Ryzen AI Max+ 395 core, median `submit_ms`
 fell from 55.60 to 16.14. Across the six pairs the savings ranged from
 38.96 to 39.87 ms. End-to-end performance requires a separate run.
 
+## RAD1 Mistral aligned checkpoint
+
+`[TAG_RAD1_M5_ALIGNED]` DIAG 0625. **Experimental only. Continuations
+can change.** The [builder](../../tools/rad1-direct/build-m5-aligned.py)
+applies the [four-file overlay](../../tools/rad1-direct/aligned.patch)
+to private copies of the [0621 --targets sources](#rad1-targeted-profiles).
+The 0624 comments in the overlay identify the original piagent experiment.
+This keeps the measured source bytes without its capture hooks or the
+unrelated [numeric prompt changes](#rad1-numeric-prompts).
+
+Use Python 3.11+, GNU patch, the original toolchain and a trusted,
+immutable 0621 Ninja build. The helper reuses its compile and link
+commands, objects, precompiled headers and archives. It checks the
+original and patched sources, the core archive, a control relink and
+SHA-256 of every output binary. A different toolchain can fail these checks. Use a fresh
+output directory. The optional `--fixed "$fixed"` selects the exact five
+kernel libraries in piagent's separate 0622-fixed build. Omitting it uses
+the 0621 kernels, whose `libhalo.so` has a different file hash.
+
+```bash
+tool=tools/rad1-direct/build-m5-aligned.py
+export ROCM_PATH
+nice -n 10 python3 -IB "$tool" build "$base" "$out" --fixed "$fixed"
+(cd "$out" && sha256sum --strict -c runtime.sha256)
+python3 -IB "$tool" replay "$out" --self-test
+ids=$(python3 -c 'print(",".join(["1"] + ["1046"]*1568))')
+python3 -IB "$tool" replay "$out" --plan --model "$MODEL" --ids "$ids" --shared-prefix 1472
+```
+
+These commands hide all GPUs. The last line checks geometry, RAD1
+metadata, plugin declarations and the driver plan with synthetic IDs.
+It checks the first 16 MiB of the 59,214,630,912-byte Mistral 5 Nano
+checkpoint, covering the header and catalog.
+Verify the weights separately against SHA-256
+`256aa40b5619f7c31e446a2098ddf9fdf33d060d0ca3de08fec06c8cc8f62bdc`.
+The helper checks the seven-file runtime against its local ledger and
+constructs the only accepted configuration from the pinned text profile.
+It uses TP1, one sequence, all-VRAM placement, FP8 KV, 1,048,576 positions,
+1024 tokens per batch, nearest checkpoints every 1024 tokens, two slots,
+a 512 MiB prefix cache and `prefill-span: 2`. One MTP layer supplies two
+proposals with fixed depth, a fixed window and token verification coupled
+to the drafter. Keep the output private and immutable.
+
+Only in a guarded maintenance window with one idle gfx1151, use real
+raw IDs beginning with BOS 1 and replace `--plan` with `--gpu` to run the
+in-process benchmark. No listener starts. The 0621 driver resets the
+cache, generates once cold, resets again, primes the shared prefix and
+replays the prompt. It repeats this sequence four times. Compare the
+reported cache counts and generated IDs. A qualifying warm request
+can now take a snapshot **64 tokens after its restored position**.
+The launcher limits priming to multiples of 16 from 1280 onwards and
+requires another 65–128 IDs ending off the 16-token grid before 2048.
+For example, 1472 shared IDs and 1569 total permit a snapshot at 1536.
+The scheduler also requires a normal external tail at least that deep.
+Cold, mixed, explicit history and media requests do not use this cut.
+Each of the 64 tokens advances GDP by three substeps, preserving the
+64-substep block boundary. The stage takes 30,572,544 bytes.
+
+Both kernel variants passed the offline driver self-test and plans
+for all six recorded input histories. The three recompiled objects
+matched all 532 executable sections of their instrumented-build
+counterparts. The two core objects normalize paths in diagnostic strings.
+The Mistral plugin and five `--fixed` kernel files matched byte for byte.
+
+The stock driver's next round resets the cache. It cannot verify the
+new snapshot's restoration or reproduce piagent's instrumented three-turn
+experiment. In that experiment, the first warm turn matched the uncut
+control's 64 logit hashes on three prompts. The following turn changed
+logits on all three and tokens on two. The external-cut control used
+the same instrumented engine. These results do not establish production
+equivalence or performance for this standalone build.
+
+Always use the launcher with its matching core and plugin. An older
+scheduler can request cuts the new plugin rejects. To revert, select
+the original 0621 build and its own plugin directory. Existing drivers,
+servers, GGML builds and deployment settings stay unchanged.
+
 ## v83 and v84
 
 | Control | Default and scope |
