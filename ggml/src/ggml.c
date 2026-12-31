@@ -4,6 +4,7 @@
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-threading.h"
+#include "ggml-rad1.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 
@@ -1101,9 +1102,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "OPT_STEP_SGD",
 
     "GLU",
+    "RAD1_MX4_MUL_MAT",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1221,9 +1223,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
+    "rad1_mx4_mul_mat(codes,scales,x)",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3467,6 +3470,24 @@ struct ggml_tensor * ggml_mul_mat_id(
     result->src[1] = b;
     result->src[2] = ids;
 
+    return result;
+}
+
+// [TAG_RAD1_MX4] Separate plane tensors keep their lifetime and transfer visible to the scheduler.
+struct ggml_tensor * ggml_rad1_mx4_mul_mat(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * codes,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * x) {
+    if (!ctx || !ggml_rad1_mx4_inputs(codes, scales, x)) {
+        return NULL;
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, codes->ne[1], x->ne[1]);
+    result->op     = GGML_OP_RAD1_MX4_MUL_MAT;
+    result->src[0] = codes;
+    result->src[1] = scales;
+    result->src[2] = x;
     return result;
 }
 

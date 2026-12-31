@@ -673,6 +673,53 @@ See the piagent record `docs/verification/2026-12-31-rad1-targets.md`.
 These serial checks leave 256k–1M performance, sustained sessions and
 HTTP latency unverified. No service or deployment defaults change.
 
+## RAD1 GGML expert projection
+
+`[TAG_RAD1_MX4]` DIAG 0622. The explicit `ggml_rad1_mx4_mul_mat` builder
+adds one Mistral 5 Nano expert projection to a GGML graph. Existing op
+IDs stay fixed. No loader, model graph or service selects it by default.
+The new op takes ID 106 and raises `GGML_OP_COUNT` to 107. Build the GGML
+libraries and any op tables together. RPC patch marker 6 does not exclude
+older peers. Keep this op local to matching backends.
+
+Use separate contiguous I8 tensors for the original E2M1 bytes
+`[K/2,N]` (low nibble first, 16-byte aligned) and E8M0 scales
+`[K/32,N]`. Reject scale 255 when loading. Pass finite F32 input
+`[K,B]` with 1–16 columns and `(K,N)` of `(768,4096)` or `(4096,768)`.
+The builder returns null for unsupported layouts. The CPU and gfx1151
+HIP implementations quantize activations in groups of 32 to E4M3FN,
+accumulate in order and return BF16-rounded F32. Invalid data propagates
+NaN. HIP uses the current GGML stream and pool. No split expert, routing,
+cache, model-wide equivalence or speed claim is covered here.
+
+```bash
+cmake -S . -B build-cpu -DLLAMA_BUILD_TESTS=ON -DGGML_BACKEND_DL=OFF -DGGML_HIP=OFF
+cmake --build build-cpu --target test-rad1-ggml
+ctest --test-dir build-cpu -R '^test-rad1-ggml$' --output-on-failure
+build-cpu/bin/test-rad1-ggml --cpu "$MODEL"
+
+cmake -S . -B build-hip -DLLAMA_BUILD_TESTS=ON -DGGML_BACKEND_DL=OFF -DGGML_HIP=ON \
+  -DGGML_HIP_GRAPHS=OFF -DGGML_HIP_RCCL=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1151
+cmake --build build-hip --target test-rad1-ggml-hip
+build-hip/bin/test-rad1-ggml-hip --plan "$MODEL"
+```
+
+The [CTest](../../tests/test-rad1-ggml.cpp) uses synthetic planes only.
+`--plan` reads the catalog and 3,342,336 bytes of block 5 expert 0,
+then hashes the 0614 scalar reference without opening a device. In an
+**authorized exclusive GPU window** use `--gpu "$MODEL"` in place of
+`--plan "$MODEL"` with one visible gfx1151 device. This also runs the
+synthetic cases. Both `--cpu` and `--gpu` compare the two real matrices
+at B=1 and 3 through direct execution and automatic scheduler placement,
+check the selected backend and verify a downstream GGML scale. The
+`rad1_ggml=` record counts only real projections. The 8 MiB cap covers
+graph tensors including weights, excluding backend scratch and runtime.
+
+On Mistral 5 Nano IQ8R RTN both CPU and gfx1151 HIP matched the 0614
+scalar result bit for bit on all 38,912 values per backend across four
+direct and four scheduled graphs. The reference hash for the four
+distinct inputs was `82f68d4dffe5abf4`.
+
 ## v83 and v84
 
 | Control | Default and scope |

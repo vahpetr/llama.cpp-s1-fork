@@ -2,6 +2,7 @@
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
+#include "ggml-rad1.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
@@ -9017,6 +9018,50 @@ static inline float kq_vis_value_f16_as_f32(const int32_t * cs, int64_t n_kv, in
         return -INFINITY;
     }
     return vp.alibi ? GGML_CPU_FP16_TO_FP32(ggml_fp32_to_fp16(v)) : 0.0f;
+}
+
+// [TAG_RAD1_MX4] Scalar reference for the two Mistral 5 Nano expert projections.
+void ggml_compute_forward_rad1_mx4_mul_mat(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_rad1_mx4_valid(dst));
+    const auto * codes = static_cast<const uint8_t *>(dst->src[0]->data);
+    const auto * scales = static_cast<const uint8_t *>(dst->src[1]->data);
+    const auto * x = static_cast<const float *>(dst->src[2]->data);
+    auto * y = static_cast<float *>(dst->data);
+    const int groups = int(dst->src[2]->ne[0]/32);
+    const int n = int(dst->ne[0]);
+    const int batch = int(dst->ne[1]);
+    GGML_ASSERT(params->wsize >= sizeof(float)*batch*groups*33);
+    auto * a = static_cast<float *>(params->wdata);
+    auto * factors = a + batch*groups*32;
+
+    for (int g = params->ith; g < batch*groups; g += params->nth) {
+        float peak = 0;
+        for (int i = 0; i < 32; ++i) {
+            peak = std::max(peak, std::abs(x[g*32+i]));
+        }
+        factors[g] = ggml_rad1::activation_scale(peak);
+        for (int i = 0; i < 32; ++i) {
+            a[g*32+i] = ggml_rad1::activation(x[g*32+i], factors[g]);
+        }
+    }
+    ggml_barrier(params->threadpool);
+
+    static const float e2m1[16] = { 0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6 };
+    for (int row = params->ith; row < batch*n; row += params->nth) {
+        float sum = 0;
+        for (int b = 0; b < groups; ++b) {
+            const int w = (row%n)*groups + b;
+            const int g = (row/n)*groups + b;
+            float dot = 0;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t q = codes[w*16+j];
+                dot += a[g*32+2*j]   * e2m1[q & 15];
+                dot += a[g*32+2*j+1] * e2m1[q >> 4];
+            }
+            sum += (dot * factors[g]) * ggml_rad1::weight_scale(scales[w]);
+        }
+        y[row] = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(sum));
+    }
 }
 
 // ggml_compute_forward_qsa_top_k

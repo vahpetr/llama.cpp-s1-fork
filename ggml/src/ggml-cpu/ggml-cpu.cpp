@@ -4,6 +4,7 @@
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
+#include "ggml-rad1.h"
 #include "amx/amx.h"
 
 #include <cctype>
@@ -440,6 +441,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_RAD1_MX4_MUL_MAT:
+            return ggml_rad1_mx4_valid(op);
         case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
             return

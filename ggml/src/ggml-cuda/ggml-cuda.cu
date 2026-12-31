@@ -40,6 +40,9 @@
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
 #include "ggml-cuda/quantize.cuh"
+#if defined(GGML_USE_HIP)
+#include "ggml-cuda/rad1-mx4.cuh"
+#endif
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
@@ -2059,6 +2062,11 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
+#if defined(GGML_USE_HIP)
+        case GGML_OP_RAD1_MX4_MUL_MAT:
+            ggml_hip_rad1_mx4_mul_mat(ctx, dst);
+            break;
+#endif
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
             break;
@@ -4878,6 +4886,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
     }
 
     switch (op->op) {
+#if defined(GGML_USE_HIP)
+        case GGML_OP_RAD1_MX4_MUL_MAT:
+            return ggml_hip_rad1_mx4_supported(dev_ctx->device, op);
+#endif
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_ABS:

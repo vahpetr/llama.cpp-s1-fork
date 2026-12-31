@@ -1045,6 +1045,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             // handle_generic(scalar_only) accepts only the all-mirrored case and asserts otherwise.
             // [TAG_KQ_VIS] the mask reads every cell record against every token record: no split
             case GGML_OP_KQ_MASK:
+            case GGML_OP_RAD1_MX4_MUL_MAT: // [TAG_RAD1_MX4] no split inside a single expert
             case GGML_OP_QSA_TOP_K:
             case GGML_OP_QSA_BIAS:      // [TAG_QSA_COMPACT_BIAS] reads whole tables
             case GGML_OP_MUL_MAT_ROWS:   // [TAG_QSA_POOL_REMAP] gathers rows of a whole store

@@ -973,6 +973,15 @@ void contract(const rad1_reader & f) {
 
 } // namespace
 
+#ifdef RAD1_M5_GGML
+row mx4_reference(const row & x, const rad1_matrix & w) {
+    require(w.cols == x.size() && w.cols % 32 == 0 && w.planes.size() == 2 &&
+            w.planes[0].data.size() == w.rows*w.cols/2 && w.planes[1].data.size() == w.rows*w.cols/32,
+            "MXFP4 reference dimensions");
+    return mx_linear(x,w.planes[0].data,w.planes[1].data,size_t(w.rows));
+}
+#endif
+
 #ifdef RAD1_M5_GPU
 // [TAG_RAD1_GPU] Use exactly the CPU geometry and encoding checks before
 // allocating device memory. Only the optional diagnostic builds this bridge.

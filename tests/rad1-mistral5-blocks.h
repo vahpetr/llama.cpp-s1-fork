@@ -27,6 +27,11 @@ void gpu_validate(const rad1_reader & reader, const std::string & name, encoding
 std::vector<float> gpu_activation_table();
 #endif
 
+#ifdef RAD1_M5_GGML
+// [TAG_RAD1_MX4] Independent 0614 scalar path for the GGML backend tests.
+std::vector<float> mx4_reference(const std::vector<float> & x, const rad1_matrix & w);
+#endif
+
 struct result {
 #ifdef RAD1_M5_GPU
     std::vector<layer_trace> trace;

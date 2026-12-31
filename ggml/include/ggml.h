@@ -594,6 +594,7 @@ extern "C" {
         GGML_OP_OPT_STEP_SGD,
 
         GGML_OP_GLU,
+        GGML_OP_RAD1_MX4_MUL_MAT, // [TAG_RAD1_MX4] append, preserving all earlier op IDs
 
         GGML_OP_COUNT,
     };
@@ -1456,6 +1457,18 @@ extern "C" {
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
+
+    // [TAG_RAD1_MX4] Mistral 5 Nano, one selected expert. Contiguous 2-D tensors:
+    //   codes   I8  [K/2, N]  raw E2M1 bytes, low nibble first
+    //   scales  I8  [K/32,N]  raw E8M0 bytes (255 is invalid)
+    //   x       F32 [K, B]    finite, quantized internally to MXFP8 in groups of 32
+    //   result  F32 [N, B]    BF16 rounded. Invalid data yields NaN in affected outputs.
+    // Returns NULL for unsupported layouts. (K,N) = (768,4096) or (4096,768), B = 1..16.
+    GGML_API struct ggml_tensor * ggml_rad1_mx4_mul_mat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * codes,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * x);
 
     // [TAG_QSA_POOL_REMAP] ggml_mul_mat over rows of `a` picked by `rows`, as ONE node - the get_rows copy is never
     // materialized. Element for element, on the same backend, the result is bit-identical to
