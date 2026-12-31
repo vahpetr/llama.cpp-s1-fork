@@ -1,0 +1,101 @@
+--- a/core/util/json.cpp
++++ b/core/util/json.cpp
+@@ -105,4 +105,5 @@
+         yyjson_val* v;
+         int depth;
++        bool integers = false;
+     };
+     std::vector<Frame> order;
+@@ -131,4 +132,19 @@
+             size_t idx, max;
+             yyjson_val* el;
++            // [TAG_RAD1_ID_PROMPT] DIAG 0624. One frame for a flat integer
++            // array. Only take this path if all its children already fit
++            // both limits. Otherwise keep the original first-error order.
++            const size_t count = yyjson_arr_size(f.v);
++            if (count >= 256 && f.depth < max_depth && seen <= budget &&
++                count <= (uint64_t)(budget - seen)) {
++                yyjson_arr_foreach(f.v, idx, max, el) {
++                    if (!yyjson_is_int(el)) break;
++                }
++                if (idx == count) {
++                    seen += (int64_t)count;
++                    order.back().integers = true;
++                    continue;
++                }
++            }
+             yyjson_arr_foreach(f.v, idx, max, el)
+                 if (!push(el, f.depth + 1)) return Json(Json::value_t::discarded);
+@@ -157,4 +173,16 @@
+         }
+         const size_t k = t == YYJSON_TYPE_ARR ? yyjson_arr_size(v) : yyjson_obj_size(v);
++        if (order[i].integers) {
++            // Discovery charged all k integers and their array. Keep their
++            // signedness, order and the second pass's value count as well.
++            Json::array_t a;
++            a.reserve(k);
++            size_t idx, max;
++            yyjson_val* el;
++            yyjson_arr_foreach(v, idx, max, el) a.push_back(yy_scalar(el));
++            n += (int64_t)k + 1;
++            st.emplace_back(std::move(a));
++            continue;
++        }
+         /* Children sit on the stack in document order. */
+         const size_t base = st.size() - k;
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -2869,6 +2869,6 @@
+ }
+
+-int parse_completion_request_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
+-                                  OaiRequest* out, ApiError* err, bool native) {
++static int completion_from_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
++                                OaiRequest* out, ApiError* err, bool native, bool serving) {
+     RAD_TRY(vet_keys(b, Endpoint::Completion, err, native));
+     if (!read_return_tokens(b, native, out, err)) return RAD_E_INVAL;
+@@ -2934,5 +2934,7 @@
+         PromptInput p;
+         RAD_TRY(token_ids(arr, "prompt", &p.tokens, err));
+-        p.text = d.tok->decode(p.tokens);
++        // [TAG_RAD1_ID_PROMPT] Both OpenAI reply paths use text only for
++        // echo. Keep the public parser, native results and errors intact.
++        if (!serving || native || out->echo) p.text = d.tok->decode(p.tokens);
+         out->prompts.push_back(std::move(p));
+         return RAD_OK;
+@@ -3008,4 +3010,16 @@
+     RAD_TRY(clamp_max_tokens(longest, lim, "prompt", out, err));
+     return RAD_OK;
++}
++
++int parse_completion_request_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
++                                  OaiRequest* out, ApiError* err, bool native) {
++    return completion_from_json(b, d, lim, out, err, native, /*serving=*/false);
++}
++
++int parse_served_completion(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
++                            OaiRequest* out, ApiError* err) {
++    json b;
++    RAD_TRY(parse_request_object(body, lim, &b, err));
++    return completion_from_json(b, d, lim, out, err, /*native=*/false, /*serving=*/true);
+ }
+
+--- a/core/server/oai_priv.h
++++ b/core/server/oai_priv.h
+@@ -88,4 +88,7 @@
+ int parse_completion_request_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
+                                   OaiRequest* out, ApiError* err, bool native = false);
++// [TAG_RAD1_ID_PROMPT] Only Server::handle_completion can omit unused ID prompt text.
++int parse_served_completion(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
++                            OaiRequest* out, ApiError* err);
+ int anthropic_to_chat_json(const json& b, const OaiLimits& lim, json* chat,
+                            std::string* label, ApiError* err,
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -2160,5 +2160,5 @@
+     OaiRequest r;
+     ApiError err;
+-    if (parse_completion_request(req.body, odeps_, lim_, &r, &err) < 0)
++    if (parse_served_completion(req.body, odeps_, lim_, &r, &err) < 0)
+         return error_response(err, req.peer);
+     return serve(req, r);

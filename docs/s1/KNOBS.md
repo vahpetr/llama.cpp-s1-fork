@@ -759,6 +759,59 @@ The reference hash was `144f11397b6bd003`. These results cover the expert
 stage only. A separate checkpoint test in the same window failed its
 log validation. Full-model parity and speed remain unverified here.
 
+## RAD1 numeric prompts
+
+`[TAG_RAD1_ID_PROMPT]` DIAG 0624. The [optional CPU rebuild](../../tools/rad1-direct/build-id-prompt.py)
+takes a completed [0621 --targets build](#rad1-targeted-profiles) and a fresh output directory.
+Its [overlay](../../tools/rad1-direct/id-prompt.patch) changes three host
+objects in private copies of two archives. It relinks only the direct
+driver. Use the original build to revert. The imported source, server
+executables, plugin binaries and normal GGUF build remain unchanged.
+
+Use trusted, immutable local builds as inputs. The helper verifies the
+overlay and selected sources, then uses the existing compile and link
+commands, objects and archives. Verify the input builds independently.
+Each invocation needs a new directory outside the input trees.
+
+```bash
+export LD_LIBRARY_PATH="$ROCM_PATH/lib"
+python3 -IB tools/rad1-direct/build-id-prompt.py "$base" "$out"
+```
+
+The [paired CPU tests](../../tools/rad1-direct/test-id-prompt.cpp) require
+the external piagent 0623 Flash-Next session fixture. Set `session` to
+the output of `scripts/bench/s1-rad-native/session/build.py` in piagent.
+`--session` links its `driver.o` and uses `src/{driver.cpp,session.h,session-replay.h}`.
+`--bench` runs the tests with the fixture's `confidence.yaml` pointing to
+the local RAD1 checkpoint. Use a separate fresh `bench_out` directory.
+
+```bash
+taskset -c 3 nice -n 10 python3 -IB tools/rad1-direct/build-id-prompt.py \
+    "$base" "$bench_out" --session "$session" --bench "$session/confidence.yaml"
+```
+
+The JSON reader constructs flat integer arrays of at least 256 values
+directly after checking the value and depth limits. Other shapes and
+tight limits use the original traversal. The OpenAI `/v1/completions`
+handler skips detokenizing numeric prompts when `echo` is off. Public
+parser results, `echo`, native `/completion`, validation and token IDs
+are checked separately. Neither sampling nor model computation changes.
+
+The probes link the same test object against each version. The real
+router passes the request to a synchronous test scheduler. No listener
+or GPU starts. `samples.jsonl` records six paired samples in alternating
+order. Each process warms up once on a 4096-ID repository sample and
+four simulated edit turns from the 0623 fixture, then repeats the series.
+`body_ms` covers constructing and dumping JSON. `json_ms` measures a
+separate bounded parse and destruction. `submit_ms` runs from dispatch of
+a completed body to entry into the scheduler, including parsing and any
+`decode_ms`. Peak RSS includes the tokenizer and all fixtures. The test
+excludes front-end routing, queuing, prefix lookup, inference and TTFT.
+
+At 1,047,721 IDs on a single Ryzen AI Max+ 395 core, median `submit_ms`
+fell from 55.60 to 16.14. Across the six pairs the savings ranged from
+38.96 to 39.87 ms. End-to-end performance requires a separate run.
+
 ## v83 and v84
 
 | Control | Default and scope |
