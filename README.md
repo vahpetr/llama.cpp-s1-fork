@@ -1,5 +1,7 @@
 # llama.cpp for Strix Halo
 
+[RAD1 performance](#rad1-performance-on-gfx1151) · [RAD1 profiles](deploy/rad1/README.md#choose-a-profile) · [Vulkan and GGUF](#vulkan-and-gguf-alternatives) · [Benchmark details](docs/s1/RAD1-BENCHMARKS.md)
+
 Run **Qwen3.8 Flash-Next Uncensored Radiance at 1M** with
 `deploy/s1/setup-brain.sh`. The default profile uses IQR V4,
 1,048,576 positions with YaRN ×4, INT8 KV, MTP5 and API ID `flashnext`.
@@ -29,6 +31,54 @@ and listens on loopback port 18081. The [build recipe](deploy/image/README.md)
 also packages CPU and HIP tests for a real [Mistral GGML expert](docs/s1/KNOBS.md#rad1-ggml-selected-expert).
 Full RAD1 inference still uses the separate engine. The ordinary
 `llama-server` accepts GGUF.
+
+## RAD1 performance on gfx1151
+
+These [December 2026 measurements](docs/s1/RAD1-BENCHMARKS.md) used the fork's
+Radiance engine on the Radeon 8060S host, outside Docker. Time to first token (TTFT)
+runs from receipt of a token-ID request to the first prediction, including
+`[THINK]` on Mistral. Startup, tokenization, HTTP and display time are excluded.
+
+### Short coding requests
+
+Each range spans the medians for [two coding prompts](docs/s1/RAD1-BENCHMARKS.md#short-coding-requests),
+with three timed runs per prompt, 1,487 input tokens and 64 predictions.
+Cold TTFT, prefill and decode use an empty prefix cache on a loaded model.
+Return TTFT uses 1,024 cached tokens, or 1,008 on Muse. Typical timing
+noise on this host is about ±1.5%.
+
+| Model and measured settings | Cold TTFT (ms) | Return TTFT (ms) | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|---:|
+| Qwen3.8 Flash-Next · adaptive MTP up to 5 | 1,081.9–1,082.9 | 449.2–449.5 | 1,374.2–1,375.4 | 73.86–90.86 |
+| Mistral 5 Nano · MTP2 control | 1,019.9–1,030.6 | 423.7–424.3 | 1,443.1–1,458.2 | 55.68–55.83 |
+| Qwen4 35B A3B · MTP2, disk n-grams | 523.6–523.9 | 212.4–213.6 | 2,842.2–2,843.5 | 101.03–105.53 |
+| Muse Glimmer 1.5 · DFlash2, 15 proposals | 2,424.8–2,427.0 | 878.3–879.2 | 616.6–617.2 | 45.20–63.13 |
+
+On the second prompt, Qwen4 produced different tokens from the original
+engine, and Muse's cached output differed from its cold output. Mistral
+used all 64 tokens for reasoning. See the separate [Mistral tool-call test](docs/s1/RAD1-BENCHMARKS.md#mistral-tool-calls).
+
+### Flash-Next follow-ups from 256k to 1M
+
+At 1M, the fork reached its first token in **350 ms after a simulated
+tool result** and **385 ms after an edit**, down from 390 and 423 ms
+with the original library. All 12 replies matched token for token.
+The test showed no clear prefill or decode throughput gain.
+
+![Mean TTFT for two cached Flash-Next follow-ups fell from 406.5 to 367.5 ms at 1M.](docs/s1/rad1-long-context.svg)
+
+Each bar averages those two types of follow-up in [one growing session per profile](docs/s1/RAD1-BENCHMARKS.md#a-growing-flash-next-session).
+
+### Short probes with SSD-backed experts
+
+| Model and measured settings | Input → output tokens | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|---:|
+| DeepSeek V4.1 Flash 1214 · no draft | 22 → 4 | 4,863.1 | 4.52 | 5.86 |
+| Hy4.1 Flash T2 · DFly2.1, 3 proposals | 42 → 12 | 10,880.9 | 3.86 | 6.35 |
+
+Each [disk probe](docs/s1/RAD1-BENCHMARKS.md#disk-backed-experts) used a single
+uncached request with an 8,192-token limit. Decode covered just 3 and 11
+intervals respectively. Sustained throughput remains unmeasured.
 
 ## Vulkan and GGUF alternatives
 
@@ -72,6 +122,10 @@ attention rings with a manual slot save. The 780M hands use `:v85k`.
 
 ## Qwen3.8 Flash-Next performance on v73, by context depth
 
+These historical results use the **Vulkan GGUF server** with a pruned
+MTP head. The 1M test submitted 256 new tokens after restoring a saved slot.
+The [cached RAD1 requests above](#rad1-performance-on-gfx1151) reused prefixes in memory.
+
 | depth | prefill or step, t/s | decode with MTP, t/s (ms/token) | draft acceptance | TTFT after slot restore |
 |---|---:|---:|---:|---:|
 | 8k | 818.7 (cold prompt) | — | — | — |
@@ -105,7 +159,9 @@ Measurement setup:
 
 ## Against upstream and other Strix Halo engines
 
-Their numbers are their published ones (date, quant, context as they state); nothing below was re-measured on v73.
+These historical comparisons cover the Vulkan GGUF path. The stock row
+uses the measured v60 baseline. The other rows use published results
+with the dates, quantizations and contexts shown.
 
 | engine | backend | max context on a 128 GB box | prefill vs ours | decode vs ours | source / date |
 |---|---|---|---|---|---|
@@ -116,14 +172,13 @@ Their numbers are their published ones (date, quant, context as they state); not
 
 ## What this fork is for
 
-- 1M-token context in one slot on a 128 GB Strix Halo; the engines above stop at 128k–262k.
-- QSA sparse attention with a bit-exact top-k: the model's own indexer, verified against the dense path by an oracle gate.
-- Decode that does not slow down with depth: 1M decodes at least as fast as 32k (table above).
-- A disk prompt cache that resumes a 1M conversation in the TTFT above instead of a full re-prefill (fill time above).
-- MTP speculative decoding on Vulkan.
-- Vulkan/RADV only: stock Mesa, no ROCm.
+The Vulkan GGUF path targets long Flash-Next sessions on stock Mesa RADV.
 
-Short-context prefill is below Strata and halogen (×0.5–0.7 of theirs); the fork optimises depth, not the 8k–32k range.
+- 1M-token context in one slot on a 128 GB Strix Halo.
+- QSA sparse attention with a bit-exact top-k: the model's own indexer, verified against the dense path by an oracle gate.
+- In the v73 test, decode reached 57.2 tok/s at 1M and 41.7 tok/s at 32k.
+- A disk prompt cache for resuming a saved 1M conversation.
+- MTP speculative decoding on Vulkan.
 
 ## What is in it
 
@@ -144,10 +199,10 @@ Short-context prefill is below Strata and halogen (×0.5–0.7 of theirs); the f
 - Hands profile for the Radeon 780M (gfx1103): five slots, IQ3_S experts with Q8_0 hyper-connection and head weights.
 - webui for long agent sessions: auto-compaction, continuation from the stop point, per-chat reasoning levels, timing per reply.
 
-Numbered changes, including upstream back-ports: [docs/s1/PATCHES.md](docs/s1/PATCHES.md). Flags and environment knobs:
-[docs/s1/KNOBS.md](docs/s1/KNOBS.md). The optimizations described above were measured on Flash-Next (`qwen4exp`); the graph cache, disk cache, GTT
-admission and webui are backend-generic; the Vulkan kernels were measured on gfx1151 and gfx1103 only. ROCm/HIP and NVIDIA are
-not tested.
+See the [numbered changes](docs/s1/PATCHES.md) and [runtime settings](docs/s1/KNOBS.md).
+The Flash-Next (`qwen4exp`) Vulkan measurements cover gfx1151 and gfx1103.
+The graph cache, disk cache, GTT admission and WebUI are backend-generic.
+The separate [RAD1 engine and GGML tests](#rad1-text-and-ggml-on-gfx1151) use HIP on gfx1151.
 
 ## Running it
 

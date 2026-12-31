@@ -900,6 +900,13 @@ to relink the 0621 server and driver with 0624 in a fresh directory.
 `--aligned` additionally rebuilds the two core objects and the matching
 Mistral plugin. GGML graphs run only via the separate diagnostic targets.
 
+### RAD1 performance measurements
+
+`[TAG_RAD1_BENCHMARKS]` · DOC 0627. The [benchmark guide](RAD1-BENCHMARKS.md)
+records the draft settings, prefix reuse and timing boundaries for the
+[README results](../../README.md#rad1-performance-on-gfx1151). All measurements
+use existing settings. No runtime options or defaults changed.
+
 ## v83 and v84
 
 | Control | Default and scope |

@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="424" viewBox="0 0 820 424" role="img" aria-labelledby="title description">
+  <title id="title">Qwen3.8 Flash-Next follow-up latency by context length</title>
+  <desc id="description">Mean engine time to first token, in milliseconds, for a simulated tool result and an edit in one growing session per profile. Original Radiance and fork 0624 respectively measured 285.6 and 274.7 at 256K, 328.7 and 305.4 at 512K, 369.3 and 338.7 at 768K, and 406.5 and 367.5 at 1M.</desc>
+  <!-- [TAG_RAD1_BENCHMARKS] Short follow-ups only. The scale is 1.5 pixels per millisecond. -->
+  <rect x="0.5" y="0.5" width="819" height="423" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#132841">
+    <text x="26" y="35" font-size="24" font-weight="700">Qwen3.8 Flash-Next follow-up latency</text>
+    <g font-size="16" fill="#40536a">
+      <text x="26" y="61">Mean time to first token (ms) · Two short turns per context length</text>
+      <text x="792" y="61" text-anchor="end">Lower is better</text>
+    </g>
+    <g font-size="16" font-weight="700">
+      <rect x="26" y="80" width="24" height="14" rx="2" fill="#314765"/>
+      <text x="60" y="93">Radiance · fixed MTP5</text>
+      <rect x="300" y="80" width="24" height="14" rx="2" fill="#007369"/>
+      <text x="334" y="93">Fork 0624 · adaptive MTP up to 5</text>
+    </g>
+    <path d="M177 111V385 M252 111V385 M327 111V385 M402 111V385 M477 111V385 M552 111V385 M627 111V385 M702 111V385 M777 111V385" fill="none" stroke="#dce4ec"/>
+    <path d="M102 111V385H777" fill="none" stroke="#8799ae"/>
+    <g font-size="15" text-anchor="middle" fill="#40536a">
+      <text x="102" y="407">0</text>
+      <text x="177" y="407">50</text>
+      <text x="252" y="407">100</text>
+      <text x="327" y="407">150</text>
+      <text x="402" y="407">200</text>
+      <text x="477" y="407">250</text>
+      <text x="552" y="407">300</text>
+      <text x="627" y="407">350</text>
+      <text x="702" y="407">400</text>
+      <text x="777" y="407">450</text>
+    </g>
+    <g text-anchor="end" font-weight="700" font-size="16">
+      <g id="context-256K">
+        <text x="84" y="148" font-size="18">256K</text>
+        <rect x="102" y="116" width="428.3464" height="24" fill="#314765"/>
+        <text x="520.3" y="134" fill="#ffffff">285.6</text>
+        <rect x="102" y="144" width="411.9929" height="24" fill="#007369"/>
+        <text x="504.0" y="162" fill="#ffffff">274.7</text>
+      </g>
+      <g id="context-512K">
+        <text x="84" y="217" font-size="18">512K</text>
+        <rect x="102" y="185" width="493.0447" height="24" fill="#314765"/>
+        <text x="585.0" y="203" fill="#ffffff">328.7</text>
+        <rect x="102" y="213" width="458.0696" height="24" fill="#007369"/>
+        <text x="550.1" y="231" fill="#ffffff">305.4</text>
+      </g>
+      <g id="context-768K">
+        <text x="84" y="286" font-size="18">768K</text>
+        <rect x="102" y="254" width="553.9287" height="24" fill="#314765"/>
+        <text x="645.9" y="272" fill="#ffffff">369.3</text>
+        <rect x="102" y="282" width="508.0040" height="24" fill="#007369"/>
+        <text x="600.0" y="300" fill="#ffffff">338.7</text>
+      </g>
+      <g id="context-1M">
+        <text x="84" y="355" font-size="18">1M</text>
+        <rect x="102" y="323" width="609.8137" height="24" fill="#314765"/>
+        <text x="701.8" y="341" fill="#ffffff">406.5</text>
+        <rect x="102" y="351" width="551.1869" height="24" fill="#007369"/>
+        <text x="643.2" y="369" fill="#ffffff">367.5</text>
+      </g>
+    </g>
+  </g>
+</svg>
