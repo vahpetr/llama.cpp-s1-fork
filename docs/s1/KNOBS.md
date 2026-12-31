@@ -720,6 +720,45 @@ scalar result bit for bit on all 38,912 values per backend across four
 direct and four scheduled graphs. The reference hash for the four
 distinct inputs was `82f68d4dffe5abf4`.
 
+## RAD1 GGML selected expert
+
+`[TAG_RAD1_EXPERT]` DIAG 0623. The [model helper](../../src/models/rad1-mistral5-expert.h)
+builds the 11 nodes of one Mistral 5 Nano routed expert. The two
+[MXFP4 projections](#rad1-ggml-expert-projection) share a graph.
+Between them it computes `16*tanh(up/16)`, rounds to BF16, applies
+ReLU, squares and rounds to BF16 again. Both round trips return F32
+storage. The input is a contiguous finite F32 latent matrix `[768,B]` for
+1–16 columns. The caller supplies four validated canonical plane tensors.
+Routing, reduction across experts, latent normalization and the server
+are outside this helper. It adds no GGML operation or public ABI.
+
+Use the CPU and HIP configurations from [0622](#rad1-ggml-expert-projection).
+
+```bash
+cmake --build build-cpu --target test-rad1-ggml-expert
+ctest --test-dir build-cpu -R '^test-rad1-ggml-expert$' --output-on-failure
+build-cpu/bin/test-rad1-ggml-expert --cpu "$MODEL"
+cmake --build build-hip --target test-rad1-ggml-expert-hip
+build-hip/bin/test-rad1-ggml-expert-hip --plan "$MODEL"
+```
+
+The [synthetic CTest](../../tests/test-rad1-ggml-expert.cpp) needs no model.
+`--plan` hashes the scalar reference for block 5 expert 0 without opening
+a device. In an **authorized exclusive GPU window**, use `--gpu "$MODEL"`
+in place of `--plan "$MODEL"`. Both `--cpu` and `--gpu` compare all 65,280
+finite BF16 activation inputs twice, first preserving every intermediate
+to prevent fusion, then allowing default fusion. The three expert tests
+use real weights and deterministic latent inputs at B=1, 3 and 16.
+They compare the projection and activation tensors bitwise against
+the 0614 scalar result and verify placement of every scheduled node.
+
+On Mistral 5 Nano IQ8R RTN both CPU and gfx1151 HIP passed the activation
+sweep in both modes. Each backend matched all 327,680 intermediate and
+30,720 final values across three direct and three scheduled graphs.
+The reference hash was `144f11397b6bd003`. These results cover the expert
+stage only. A separate checkpoint test in the same window failed its
+log validation. Full-model parity and speed remain unverified here.
+
 ## v83 and v84
 
 | Control | Default and scope |

@@ -570,16 +570,18 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
         # [TAG_RAD1_MX4] The CTest uses synthetic planes and the CPU only.
         # The HIP binary is an explicit build target and requires --gpu to open a device.
-        foreach(probe IN ITEMS test-rad1-ggml test-rad1-ggml-hip)
-            if (probe STREQUAL "test-rad1-ggml-hip")
+        # [TAG_RAD1_EXPERT] Run the complete selected expert with the same backends.
+        foreach(probe IN ITEMS test-rad1-ggml test-rad1-ggml-hip test-rad1-ggml-expert test-rad1-ggml-expert-hip)
+            string(REGEX REPLACE "-hip$" "" probe_source "${probe}")
+            if (probe MATCHES "-hip$")
                 if (NOT TARGET ggml-hip)
                     continue()
                 endif()
-                add_executable(${probe} EXCLUDE_FROM_ALL test-rad1-ggml.cpp)
+                add_executable(${probe} EXCLUDE_FROM_ALL ${probe_source}.cpp)
                 target_compile_definitions(${probe} PRIVATE RAD1_M5_HIP)
                 target_link_libraries(${probe} PRIVATE ggml-hip)
             else()
-                add_executable(${probe} test-rad1-ggml.cpp)
+                add_executable(${probe} ${probe_source}.cpp)
                 llama_test(${probe})
             endif()
             target_sources(${probe} PRIVATE rad1-mistral5-blocks.cpp rad1-catalog.cpp)
