@@ -1,4 +1,112 @@
-# Build and verify the v84 images
+# Build and verify v85
+
+The [v85 Dockerfile](flash-next-v85.Dockerfile) starts from the published
+[Linux amd64 v84-long-r1 image](../../docs/s1/RELEASE-NOTES.md#v84-long-r1)
+by digest. It keeps the GGUF and media runtimes together with their
+matching libraries. The [new text and GGML programs](../rad1/README.md)
+build from this checkout in separate directories. The image adds one
+tree under `/opt/rad1`. Its default entry point remains `/app/llama-server`.
+
+## Full local build
+
+Use a clean checkout and a private build directory on a Zen 5 Linux
+amd64 machine. The GGML build uses `GGML_NATIVE=ON`. The release build
+used GCC 13.3.0, GNU binutils 2.42, Python 3.12.3, CMake 4.4.4,
+Ninja 1.13.2, ROCm 7.13.0 (SDK packages `7.13.0a20260501`, gfx1151)
+and [AMD clang 23.0.0git](../radiance/hy41-gfx1151/README.md#build-and-test-on-cpu).
+Install Python 3.11 or newer, Git, GNU patch, GNU coreutils, Docker
+BuildKit and the complete
+SDK with headers, HIP compiler and gfx1151 math libraries. See the
+[engine requirements](../../vendor/radiance/IMPORT.md#build-from-the-fork-root)
+and [plugin build](../../vendor/radiance-models/README.md#build-and-verify).
+No model, active GPU or external Radiance checkout is needed to compile.
+Docker needs access to the pinned base image.
+
+Run the following Bash commands at the checkout root. Use a fresh
+directory and paths without spaces. Keep models, slots and credentials
+outside the Docker build context.
+
+```bash
+set -euo pipefail
+export ROCM_PATH=/absolute/path/to/rocm
+export CMAKE_BUILD_PARALLEL_LEVEL=4
+work=$(mktemp -d)
+recipe=deploy/image
+bash tools/rad1-direct/build-models.sh --verify
+for stage in base relink ggml; do
+  bash "$recipe/build-s1-v85.sh" "$stage" "$PWD" "$ROCM_PATH" "$work"
+done
+for dir in base fast aligned; do
+  (cd "$work/$dir" && sha256sum --strict -c runtime.sha256)
+done
+python3 -IB "$recipe/package-s1-v85.py" stage --fork "$PWD" \
+  --work "$work" --sdk "$ROCM_PATH" --context "$work/context"
+(cd "$work/context/rad1" && sha256sum --strict --quiet -c runtime.sha256)
+docker build --platform linux/amd64 --network=none -f "$recipe/flash-next-v85.Dockerfile" \
+  -t llama-s1:v85-local "$work/context"
+export LLAMA_S1_IMAGE=llama-s1:v85-local
+export LLAMA_S1_LONG_IMAGE="$LLAMA_S1_IMAGE"
+deploy/s1/test-setup.sh
+deploy/s1/setup-brain.sh --dry-run
+```
+
+[Packaging](package-s1-v85.py) reads trusted local build products only.
+For an exact comparison with the [release file hashes](runtime-v85.json),
+append `--check-release` to the staging command in a fresh directory.
+This additional check compares seven source files and the entire
+314-file payload, including the runtime checksum file. A local rebuild
+can differ even when the code is unchanged.
+
+The [build script](build-s1-v85.sh) prepares the `--targets` driver
+and architecture plugins. [Relinking](../../tools/rad1-direct/build-id-prompt-server.py)
+applies 0624 to private copies of the archives. The second relink adds
+`--aligned` for the experimental 0625 core and Mistral plugin. Keep the
+two pairs separate. The GGML build compiles both CPU and HIP targets and
+runs the two CPU tests. All release binaries and installed libraries use
+their own search paths. The GGML operation table now has 107 entries.
+Keep that whole library set separate from `/app` and older RPC peers.
+
+## Local checks
+
+With `LLAMA_S1_IMAGE` set as above, verify the binaries without exposing
+KFD, the render node or any network. These checks use synthetic data.
+For real checkpoints see the [profile and GGML guide](../rad1/README.md).
+
+```bash
+offline=(docker run --rm --network none --read-only --user 65532:65532
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777)
+"${offline[@]}" --entrypoint /opt/rad1/direct "$LLAMA_S1_IMAGE" --self-test
+"${offline[@]}" --entrypoint /opt/rad1/ggml "$LLAMA_S1_IMAGE" projection --self-test
+"${offline[@]}" --entrypoint /opt/rad1/ggml "$LLAMA_S1_IMAGE" expert --self-test
+```
+
+The [published digests](../../docs/s1/RELEASE-NOTES.md#v85) identify the
+distribution. A local build can differ because of the toolchain, CPU,
+revision metadata and image history. Keep the licenses, notices and
+import records from `/opt/rad1/licenses` with redistributed copies.
+See [Radiance provenance](../../vendor/radiance/IMPORT.md) and the
+[additional license terms](../../README.md#upstream-and-license).
+
+## Smaller builds
+
+The [Vulkan Dockerfile](../../.devops/vulkan.Dockerfile) still defaults to
+its generic `server` target. `s1-server` builds the current standalone
+[GGUF server](../README.md#the-image). For the legacy Radiance gateway
+alone use `s1-v85-gateway`. This compiles the original gateway from the
+checkout and preserves its tested base, image libraries and YAML allowlist.
+These smaller builds omit the new `/opt/rad1` programs.
+
+```bash
+git archive HEAD | docker build --platform linux/amd64 --target s1-v85-gateway \
+  -f .devops/vulkan.Dockerfile -t llama-s1:gateway-local -
+LLAMA_S1_LONG_IMAGE=llama-s1:gateway-local deploy/s1/setup-brain.sh --dry-run
+```
+
+## Historical v84 builds
+
+Use the [matching checkout](https://github.com/vahpetr/llama.cpp-s1-fork/tree/s1-public-b11483-01948d4)
+for the older partial library refresh.
+
 
 The [Vulkan Dockerfile](../../.devops/vulkan.Dockerfile) keeps its
 original default target. To build **Radiance 1M**, select `s1-v84-long-r1`.

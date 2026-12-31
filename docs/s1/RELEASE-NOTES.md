@@ -1,5 +1,37 @@
 # Release notes
 
+## v85
+
+Both Linux amd64 tags `v85` and `v85k` on Docker Hub resolve to
+`docker.io/vahpetr/llama-cpp-s1-fork:v85@sha256:3c927b08392cd36e59a958338e08c63b7f4b13acbadbe2a3bfb8b37397d73cc0`.
+
+The image extends [v84-long-r1](#v84-long-r1) with
+[`/opt/rad1`](../../deploy/rad1/README.md). The default setup launches
+Qwen3.8 Flash-Next via the existing 1M gateway. The Vulkan servers, media
+routes and legacy plugin mounts retain their original paths. Start GGUF
+profiles with fresh `v85/` slot directories. Keep the old image, checkout
+and slot files for [rollback](DEPLOY.md#5-rollback).
+
+* The new text driver and server use the 0613 IQR correction, the 0619–0621
+  engine and plugins, and the 0624 numeric prompt changes. The independent
+  0611–0618 catalog, CPU, HIP and tokenizer diagnostics remain in source.
+* The 0622 and 0623 CPU and HIP tests build a GGML projection and a selected
+  Mistral 5 Nano expert from real RAD1 weights. Full generation still runs
+  through the isolated Radiance engine.
+* Only `mistral5-aligned` includes the 0625 checkpoint experiment.
+  Its output can diverge. See [profile limits](../../deploy/rad1/README.md)
+  before comparing the two Mistral builds.
+
+The ordinary GGUF server passed a CPU smoke test of `/health` and
+`/completion`. In Docker on gfx1151, the GGML checks matched the scalar
+reference on 38,912 projection outputs, 327,680 expert intermediates and
+30,720 final expert outputs. These checks used real Mistral weights and
+the bundled HIP libraries. Full Mistral serving in Docker remains untested.
+
+The [source recipe](../../deploy/image/README.md) includes the
+[license and attribution information](../../vendor/radiance/IMPORT.md).
+No model weights are distributed.
+
 ## v84-long-r1
 
 The Linux amd64 image on Docker Hub is

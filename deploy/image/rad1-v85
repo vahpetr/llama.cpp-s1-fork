@@ -1,0 +1,78 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Keep the text server, the aligned experiment and the legacy gateway separate.
+set -eu
+root=/opt/rad1
+ld=/opt/radiance/runtime/ld-linux-x86-64.so.2
+libs=/opt/radiance/runtime/lib:/opt/radiance/lib
+export HOME=/tmp TMPDIR=/tmp XDG_CACHE_HOME=/tmp/.cache
+unset LD_LIBRARY_PATH RADIANCE_HOME
+cd /tmp
+usage() {
+    echo 'Usage: /opt/rad1/serve PROFILE [--check]' >&2
+    echo '       /opt/rad1/direct PROFILE [--plan] --prompt TEXT [--generate N]' >&2
+    echo '       /opt/rad1/ggml projection|expert [--self-test|--cpu|--plan|--hip-plan|--gpu]' >&2
+    echo 'Profiles: flashnext flashnext-fixed mistral5 mistral5-aligned qwen4 qwen4-auto muse deepseek41 hy41 hy41-dfly' >&2
+    exit 2
+}
+mode=${0##*/}
+if [ "$mode" = ggml ]; then
+    [ "$#" = 1 ] || [ "$#" = 2 ] || usage
+    case "$1" in
+        expert) bin=test-rad1-ggml-expert ;;
+        projection) bin=test-rad1-ggml ;;
+        *) usage ;;
+    esac
+    case "${2:---self-test}" in
+        --self-test) set -- ;;
+        --cpu|--plan) set -- "$2" /model.rad ;;
+        --gpu|--hip-plan)
+            # Use the image's HIP loader and the bundled gfx1151 math libraries.
+            libs="$root/math:$libs"
+            bin=$bin-hip
+            if [ "$2" = --hip-plan ]; then set -- --plan /model.rad; else set -- --gpu /model.rad; fi
+            ;;
+        *) usage ;;
+    esac
+    exec "$ld" --inhibit-cache --library-path "$root/ggml-bin:$libs" "$root/ggml-bin/$bin" "$@"
+fi
+[ "$#" -gt 0 ] || usage
+profile=$1
+shift
+if [ "$mode" = direct ] && [ "$profile" = --self-test ]; then
+    [ "$#" = 0 ] || usage
+    profile=mistral5
+    set -- --self-test
+fi
+runtime=$root/standard
+extra=
+case "$profile" in
+    mistral5|flashnext|flashnext-fixed|qwen4|qwen4-auto|muse) ;;
+    deepseek41) extra=deepseek41 ;;
+    hy41|hy41-dfly) extra=hyv4flash ;;
+    mistral5-aligned)
+        runtime=$root/aligned
+        echo 'Experimental aligned M5 checkpoints can change continuations.' >&2 ;;
+    *) usage ;;
+esac
+export RADIANCE_HOME="$runtime:$root/common"
+if [ -n "$extra" ]; then
+    RADIANCE_HOME="$root/optional/$extra:$RADIANCE_HOME:$root/optional/gfx1151"
+fi
+config=$root/profiles/$profile.yaml
+case "$mode" in
+    serve)
+        [ "$#" = 0 ] || { [ "$#" = 1 ] && [ "$1" = --check ]; } || usage
+        bin=radiance
+        set -- --config "$config" "$@"
+        ;;
+    direct)
+        bin=llama-rad1-direct
+        if [ "$#" != 1 ] || [ "$1" != --self-test ]; then
+            for arg in "$@"; do case "$arg" in --config|--config=*|--self-test) usage ;; esac; done
+            set -- --config "$config" "$@"
+        fi
+        ;;
+    *) usage ;;
+esac
+exec "$ld" --inhibit-cache --library-path "$libs" "$runtime/bin/$bin" "$@"

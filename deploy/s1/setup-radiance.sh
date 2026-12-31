@@ -1,24 +1,22 @@
 #!/usr/bin/env bash
 # [TAG_S1_RAD_DEFAULT] Sourced by setup-brain.sh after argument parsing.
 rad_setup() {
-    local ctx release image name repo revision digest size root config_sha slug port=8000
+    local ctx release=v85 image name repo revision digest size root config_sha slug port=8000
     local existing spec actual available swap gtt
     local -a compose
     case "$BRAIN_CTX" in
         1m)
             ctx=1048576
-            release=v84-long-r1
             slug=qwen38-context-radiance-uncensored
             config_sha=47939795ad6b06ea6ef540df05bfc193a066588bbc715ab93655b6c701347d9a
-            image="${LLAMA_S1_LONG_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v84-long-r1}"
+            image="${LLAMA_S1_LONG_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v85}"
             export LLAMA_S1_LONG_IMAGE="$image"
             ;;
         256k)
             ctx=262144
-            release=v84
             slug=qwen38-radiance-uncensored
             config_sha=772280e1e6127ce04031e37a5be8a79abafd95af1bcae62285da82ed9aa2138d
-            image="${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v84}"
+            image="${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v85}"
             export LLAMA_S1_IMAGE="$image"
             ;;
         *) die "Radiance BRAIN_CTX must be 1m or 256k" ;;
@@ -60,7 +58,7 @@ rad_setup() {
     run "${compose[@]}" config --quiet
     if [[ ${BUILD:-0} == 1 ]]; then
         [[ $image == llama-s1:* ]] || die "use a local llama-s1: tag for a source build"
-        run docker build --platform linux/amd64 --target "s1-$release" -t "$image" \
+        run docker build --platform linux/amd64 --target s1-v85-gateway -t "$image" \
             -f "$HERE/../../.devops/vulkan.Dockerfile" "$HERE/../.."
     elif [[ $image != llama-s1:* ]]; then
         run docker pull --platform linux/amd64 "$image"
@@ -83,7 +81,7 @@ rad_setup() {
             [[ $gtt =~ ^[0-9]+$ && $available =~ ^[0-9]+$ && $swap =~ ^[0-9]+$ ]] ||
                 die "incomplete host memory counters"
             local minimum=106496 freeplus
-            if [[ $release == v84-long-r1 ]]; then
+            if [[ $ctx == 1048576 ]]; then
                 minimum=102400
                 freeplus=$(awk '
                   $1 ~ /^(MemFree|Active\(file\)|Inactive\(file\)|SReclaimable):$/ && $2 ~ /^[0-9]+$/ && $3 == "kB" {

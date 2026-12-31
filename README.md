@@ -15,26 +15,37 @@ deploy/s1/setup-brain.sh
 [Weight and launch instructions](deploy/radiance/README.md) include all
 seven profiles, the smaller native 262,144-token alternative and the
 [DeepSeek 1214 plug-in build](deploy/radiance/port/README.md).
-The default setup uses `v84-long-r1` and explicitly launches the Radiance
+The default setup uses `v85` and explicitly launches the Radiance
 gateway. The image's normal entry point stays `/app/llama-server`.
-See [release digests](docs/s1/RELEASE-NOTES.md#v84).
+See [release digests](docs/s1/RELEASE-NOTES.md#v85).
+
+## RAD1 text and GGML on gfx1151
+
+The [optional v85 text server](deploy/rad1/README.md) runs Mistral 5 Nano,
+Qwen3.8 Flash-Next, Qwen4 35B A3B, Muse Glimmer 1.5, DeepSeek V4.1 Flash
+and Hy4.1 Flash from one local RAD1 checkpoint at a time. Select a profile
+explicitly. It uses a separate build of Radiance with corrected IQR arithmetic
+and listens on loopback port 18081. The [build recipe](deploy/image/README.md)
+also packages CPU and HIP tests for a real [Mistral GGML expert](docs/s1/KNOBS.md#rad1-ggml-selected-expert).
+Full RAD1 inference still uses the separate engine. The ordinary
+`llama-server` accepts GGUF.
 
 ## Vulkan and GGUF alternatives
 
 For persistent slots, use `BRAIN_MODEL=qwen38 deploy/s1/setup-brain.sh`.
-The main server in `v84` includes sparse KV recovery from v82.
+The main server in `v85` includes sparse KV recovery from v82.
 The separate [Hy4.1 Flash server](deploy/hy41/README.md) includes the
 v83 DFly path. The earlier DeepSeek server remains independent.
 
 The [experimental Hy4.1 T2 profile](deploy/radiance/experimental/README.md)
 uses a separately compiled [HIP plug-in](deploy/radiance/hy41-gfx1151/README.md)
 on gfx1151. It runs offline using the upstream Radiance image, with no
-published ports. The default profile and v84 images do not load this plug-in.
+published ports. The default gateway leaves that experiment disabled.
 
 The GGUF Qwen3.8 profiles and the 780M hands publish port 8000 on `127.0.0.1`.
 For a trusted LAN, set `LLAMA_S1_BIND` to the host's private IP before running setup.
 The previous `0.0.0.0` binding exposes all interfaces, including privileged slot operations.
-Keep those endpoints behind access controls. Use a fresh `slots/v84/` directory for this release
+Keep those endpoints behind access controls. Use a fresh `slots/v85/` directory for this release
 and keep your earlier checkout and slot files for [rollback](docs/s1/DEPLOY.md#5-rollback).
 The 1M GGUF Flash-Next profile requires [sparse KV headroom](deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
 including at least 8 GiB of available host memory after growth and 8 GiB of free swap.
@@ -55,7 +66,7 @@ and supports atomic restore into an empty slot, structured chat with literal med
 sparse KV allocation. The 1M GGUF Flash-Next profile allocates target KV in 8,192-token steps.
 Both GGUF Flash-Next profiles use the Flash-Next template and MTP head. Qwen4 uses its embedded
 template and defaults to vision on and MTP off. Muse uses host DFlash2 and stores the local
-attention rings with a manual slot save. The 780M hands use `:v84k`.
+attention rings with a manual slot save. The 780M hands use `:v85k`.
 
 [Deployment and rollback](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
 
@@ -164,7 +175,7 @@ Choose one brain profile per GPU. Qwen4 can also be started directly with its
 5. Hardware for the 1M brain: Strix Halo with 128 GB and GTT 108 GiB (`ttm.pages_limit=28311552`). For the hands: a Radeon
    780M-class box with 96 GB and GTT 78 GiB.
 6. GGUF weights and sha256: [docs/s1/WEIGHTS.md](docs/s1/WEIGHTS.md). About 160 GB free disk for Flash-Next brain downloads and 150 GB for the hands. Qwen4 sizes and the separate Muse files are listed with the weights.
-7. For GGUF builds choose the v84 image with `LLAMA_S1_IMAGE`. For an s1 source build, use the [tracked-source build recipe](deploy/README.md#the-image).
+7. For GGUF builds choose the v85 image with `LLAMA_S1_IMAGE`. For an s1 source build, use the [tracked-source build recipe](deploy/README.md#the-image).
 8. Verify: `curl -sf http://127.0.0.1:8000/health`, `/props` shows `n_ctx` 1048576, then one chat request
    ([docs/s1/DEPLOY.md](docs/s1/DEPLOY.md), "Smoke checks").
 9. Flags and environment knobs with defaults and classes: [docs/s1/KNOBS.md](docs/s1/KNOBS.md).
@@ -177,7 +188,7 @@ Choose one brain profile per GPU. Qwen4 can also be started directly with its
 - Two slots give no extra total throughput on these boxes; a second slot is for concurrency only.
 - After a checkpoint rewind the continuation can differ from a fresh prefill at near-tie tokens (same math, different batch
   shape). The restored state is verified; the text is not guaranteed byte-identical.
-- Disk-cache entries are tied to a cache key. Keep v84 storage separate from earlier releases. [docs/s1/DEPLOY.md](docs/s1/DEPLOY.md) has the details.
+- Disk-cache entries are tied to a cache key. Keep v85 storage separate from earlier releases. [docs/s1/DEPLOY.md](docs/s1/DEPLOY.md) has the details.
 - One model load per GPU at a time: a build or a second load next to a loaded 1M model has run the 128 GB box out of memory.
 - Single-user setups; no multi-tenant hardening beyond upstream's.
 - The 524k profile has no v73 measurements; the 780M chat number comes from v77k. See the [v81 validation scope](docs/s1/RELEASE-NOTES.md#v81) for earlier single-slot results.
@@ -188,5 +199,12 @@ Based on [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) via drluoto
 upstream PR #27742 (Qwen3.8-Flash-Next), plus selected upstream back-ports. Upstream's documentation is in `docs/`. One change is
 open upstream as PR #28118.
 
-MIT License, Copyright (c) 2023-2026 The ggml authors, see [LICENSE](LICENSE); the fork's changes use the same license.
-Third-party components keep their licenses (`licenses/` and upstream's acknowledgements).
+llama.cpp uses the [MIT License](LICENSE). Copyright (c) 2023-2026
+The ggml authors. The fork follows that license except where file headers
+or component licenses specify other terms. For example, the
+[RAD1 model builder](tools/rad1-direct/build-models.sh) uses Apache-2.0.
+Third-party components retain their licenses.
+See [Radiance provenance](vendor/radiance/IMPORT.md),
+[Apache-2.0](vendor/radiance/LICENSE), [NOTICE](vendor/radiance/NOTICE)
+and the [LFM terms](vendor/radiance/core/server/adapters/LICENSE.lfm)
+for the included Liquid AI prompt text. Check the separate model terms.

@@ -334,15 +334,13 @@ The one-block Mistral `--check` also compares both packed shapes against
 the raw kernel and exercises routing ties. The [Flash-Next CPU fixture](../../tests/test-rad1-flashnext.cpp)
 checks the AAB schedule, pair counts and route order.
 
-The companion piagent runner labels these builds `qwen-norm-` (v3)
-and `m5-tuned-` (v2). Append `profile-smoke`, `profile`, `mix-check`
-or `mix-mid` to select the one-block check, event profile, CPU replay
-or 11-run timing. Compare with the corresponding `qwen-` or `m5-` control.
+The external benchmark compared Flash-Next v3 and Mistral v2 with
+their original builds. It ran the one-block check, event profile,
+CPU replay and 11-run timing separately.
 For the mixed prompts above, expect 1,955 distinct expert pairs across
 both inputs on Flash-Next and 1,383 on Mistral. Require matching greedy
 IDs, logit and route hashes, counts and misses. These short token-ID runs
-showed no reliable first-run gain for Mistral. See the piagent report
-`docs/verification/2026-12-30-rad1-native-gpu-tuning.md` and adjacent CSV.
+showed no reliable first-run gain for Mistral.
 
 Additional adaptations from the same Radiance revision and licenses above
 use `kernelcommon/rad_gpu_fp8_wmma_gfx11.h` and
@@ -398,17 +396,14 @@ On gfx1151 both models matched the CPU graphs at 16 prompt tokens.
 Batch sizes 1 and 16 matched byte for byte at both checkpoints for
 16, 17, 32 and 64 tokens. At 64 tokens Flash-Next touched 4,549 distinct
 logical expert pairs. Even with the protected BF16 pairs held separately,
-the packed pairs exceeded the 4,096-slot cache. The separate piagent
-experiment in `scripts/bench/s1-rad-native/0617-roomy.patch` raises that
-limit to 4,608 for this one case. This fork keeps the 4,096-slot limit.
+the packed pairs exceeded the 4,096-slot cache. An external experiment
+raised that limit to 4,608 for this one case. This fork keeps the
+4,096-slot limit.
 
 The kernels adapt the [0612 tests](#optional-gfx1151-tests) and Radiance
 `libhalo/halo_gemm_iqr.hip` and `libhalo/halo_gemm_fp8a8.hip` at the
-[revision and licenses above](#rad1-hip-block-probes). The companion
-piagent runner uses `qwen-prefill-` and `m5-prefill-` with `smoke`, `check`,
-`tail` (17 tokens), `audit16`, `audit32`, `audit64` and paired timings
-such as `32-ab` and `32-ba`. See the piagent verification record
-`docs/verification/2026-12-30-rad1-native-gpu-prefill.md`.
+[revision and licenses above](#rad1-hip-block-probes). External paired
+timings ran both orderings for each batch comparison.
 
 ## RAD1 plain text
 
@@ -462,7 +457,6 @@ The [source notes](../../tests/rad1-text/README.md) identify Radiance
 `9de96b5f` adaptations, Unicode tables and local BPE changes. Retain the
 [Apache-2.0 license](../../deploy/radiance/port/LICENSE),
 [NOTICE](../../deploy/radiance/port/NOTICE) and [MIT license](../../tests/rad1-text/LICENSE.ggml).
-See the piagent record `docs/verification/2026-12-30-rad1-native-text.md`.
 
 ## RAD1 direct engine
 
@@ -503,8 +497,7 @@ uses greedy decoding and ignores EOS for a fixed token count. Read
 `cache_n` for actual reuse, `prompt_n` for new tokens and `startup_ms`
 separately from request `ttft_ms`. The Mistral 5 Nano and Qwen3.8
 Flash-Next comparison used 1,487 prompt tokens with a 1,048,576-token
-configuration. Full-window quality and speed remain unverified. See the
-piagent record `docs/verification/2026-12-30-rad1-direct.md`.
+configuration. Full-window quality and speed remain unverified here.
 
 ## RAD1 model profiles
 
@@ -529,17 +522,15 @@ and end-to-end HTTP performance need separate checks. For serial MTP,
 on Flash-Next and three on Qwen4 and Mistral. A numeric override sets
 `num-speculative-tokens` for a fresh process. Only DeepSeek and Hy
 accept `--draft 0` for autoregressive decoding. The driver's `--sweep`
-compares multiple windows within one benchmark allocation. See the
-piagent record `docs/verification/2026-12-30-rad1-models.md` for measured
-results. The defaults retain the control depths. The first 0620 run
+compares multiple windows within one benchmark allocation.
+The defaults retain the control depths. The first 0620 run
 matched output IDs and cache counts across builds for Mistral, Flash-Next
 and Muse. The combined times showed no clear speed gain. Qwen4 missed
 the residency threshold, DeepSeek lacked kernels and Hy did not run in
 that window.
 
 With the full `libr3d` fallback, DeepSeek (0606, 22 input tokens) and Hy
-T2 (AR, 42 input tokens) each returned four tokens. See the piagent
-record `docs/verification/2026-12-31-rad1-targets.md`. For Hy T2 inference
+T2 (AR, 42 input tokens) each returned four tokens. For Hy T2 inference
 on 0620, keep `--draft 0`. The three-proposal DFly2.1 profile passed CPU
 planning but failed at startup. The engine expected `dfly.logit_correct_*`
 names for seven tensors recorded as `dfly.lc_*` in T2.
@@ -669,7 +660,6 @@ The driver also accepts `--audit-tail 1472` with `--bench --ids "$IDS"
 Mistral 5 Nano profile. It compares a restored continuation against
 recomputation. Both the original and the experimental checkpoint run
 diverged at that cut. The experimental Mistral plugin is excluded.
-See the piagent record `docs/verification/2026-12-31-rad1-targets.md`.
 These serial checks leave 256k–1M performance, sustained sessions and
 HTTP latency unverified. No service or deployment defaults change.
 
@@ -779,8 +769,10 @@ python3 -IB tools/rad1-direct/build-id-prompt.py "$base" "$out"
 ```
 
 The [paired CPU tests](../../tools/rad1-direct/test-id-prompt.cpp) require
-the external piagent 0623 Flash-Next session fixture. Set `session` to
-the output of `scripts/bench/s1-rad-native/session/build.py` in piagent.
+an external 0623 Flash-Next session fixture. This checkout and the image
+omit that fixture. If available, set `session` to its build directory.
+The [helper](../../tools/rad1-direct/build-id-prompt.py) lists the required
+source hashes. The ordinary driver build above runs without the fixture.
 `--session` links its `driver.o` and uses `src/{driver.cpp,session.h,session-replay.h}`.
 `--bench` runs the tests with the fixture's `confidence.yaml` pointing to
 the local RAD1 checkpoint. Use a separate fresh `bench_out` directory.
@@ -818,7 +810,7 @@ fell from 55.60 to 16.14. Across the six pairs the savings ranged from
 can change.** The [builder](../../tools/rad1-direct/build-m5-aligned.py)
 applies the [four-file overlay](../../tools/rad1-direct/aligned.patch)
 to private copies of the [0621 --targets sources](#rad1-targeted-profiles).
-The 0624 comments in the overlay identify the original piagent experiment.
+The 0624 comments in the overlay identify the original experiment.
 This keeps the measured source bytes without its capture hooks or the
 unrelated [numeric prompt changes](#rad1-numeric-prompts).
 
@@ -828,13 +820,15 @@ commands, objects, precompiled headers and archives. It checks the
 original and patched sources, the core archive, a control relink and
 SHA-256 of every output binary. A different toolchain can fail these checks. Use a fresh
 output directory. The optional `--fixed "$fixed"` selects the exact five
-kernel libraries in piagent's separate 0622-fixed build. Omitting it uses
+kernel libraries in the external 0622-fixed build. The example uses
 the 0621 kernels, whose `libhalo.so` has a different file hash.
+The [v85 image recipe](../../deploy/image/README.md) rebuilds the same
+overlay on new 0624 archives using a separate helper.
 
 ```bash
 tool=tools/rad1-direct/build-m5-aligned.py
 export ROCM_PATH
-nice -n 10 python3 -IB "$tool" build "$base" "$out" --fixed "$fixed"
+nice -n 10 python3 -IB "$tool" build "$base" "$out"
 (cd "$out" && sha256sum --strict -c runtime.sha256)
 python3 -IB "$tool" replay "$out" --self-test
 ids=$(python3 -c 'print(",".join(["1"] + ["1046"]*1568))')
@@ -877,7 +871,7 @@ counterparts. The two core objects normalize paths in diagnostic strings.
 The Mistral plugin and five `--fixed` kernel files matched byte for byte.
 
 The stock driver's next round resets the cache. It cannot verify the
-new snapshot's restoration or reproduce piagent's instrumented three-turn
+new snapshot's restoration or reproduce the instrumented three-turn
 experiment. In that experiment, the first warm turn matched the uncut
 control's 64 logit hashes on three prompts. The following turn changed
 logits on all three and tokens on two. The external-cut control used
@@ -888,6 +882,23 @@ Always use the launcher with its matching core and plugin. An older
 scheduler can request cuts the new plugin rejects. To revert, select
 the original 0621 build and its own plugin directory. Existing drivers,
 servers, GGML builds and deployment settings stay unchanged.
+
+## v85
+
+`[TAG_S1_RAD_V85]` · 0626. The default 1M gateway still uses
+`LLAMA_S1_LONG_IMAGE`, now `:v85`. Other profiles use `LLAMA_S1_IMAGE`,
+now `:v85` or `:v85k` for the 780M. Keep GGUF slots in fresh `v85/`
+directories. With a local `llama-s1:` tag, `BUILD=1` builds
+`s1-v85-gateway` for the gateway or `s1-server` for GGUF.
+
+For an isolated text run, [select](../../deploy/rad1/README.md)
+`RAD1_PROFILE`, `RAD1_MODEL` and `RENDER_GID` in the dedicated Compose file.
+Only `mistral5-aligned` selects the optional 0625 pair. Its continuations
+can change. The [full image build](../../deploy/image/README.md) uses
+[build-id-prompt-server.py](../../tools/rad1-direct/build-id-prompt-server.py)
+to relink the 0621 server and driver with 0624 in a fresh directory.
+`--aligned` additionally rebuilds the two core objects and the matching
+Mistral plugin. GGML graphs run only via the separate diagnostic targets.
 
 ## v83 and v84
 

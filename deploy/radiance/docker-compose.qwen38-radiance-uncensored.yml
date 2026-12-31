@@ -2,7 +2,7 @@
 name: s1-qwen38-radiance-uncensored
 services:
   server:
-    image: "${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v84}"
+    image: "${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v85}"
     entrypoint: ["/opt/radiance/serve"]
     command: ["--config", "/config/radiance.yaml"]
     init: true

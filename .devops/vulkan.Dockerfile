@@ -260,6 +260,12 @@ FROM s1-v84-long AS s1-v84-long-r1
 COPY --from=s1-gw-long-r1 --chmod=0555 /serve /opt/radiance/serve
 LABEL org.opencontainers.image.version=ffb9df672-s1-v84-long-r1-source
 
+# [TAG_S1_RAD_V85] BUILD=1 for the gateway alone. Use deploy/image for the HIP toolchain.
+# Preserve the complete GGML library set from the published long-context image.
+FROM docker.io/vahpetr/llama-cpp-s1-fork@sha256:9be1a1ef6cb84c95bed3d5dbdd880860aafcbb37fd8689a17f0daf2cb29d7aca AS s1-v85-gateway
+COPY --from=s1-gw-long-r1 --chmod=0555 /serve /opt/radiance/serve
+LABEL org.opencontainers.image.version=ffb9df672-s1-v85-gateway-source
+
 ### Server, Server only
 FROM base AS server
 
