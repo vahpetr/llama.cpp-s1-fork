@@ -2,9 +2,10 @@
 
 // [TAG_RAD1_EXPERT] One selected Mistral 5 Nano expert. The caller owns
 // the four validated plane tensors, finite F32 latent rows and the graph.
-// Routing, the weighted reduction across experts and latent RMSNorm are
-// outside this subgraph. No CPU callbacks or device-specific storage.
+// Routing and latent RMSNorm are outside these subgraphs.
+// No CPU callbacks or device-specific storage.
 #include "ggml.h"
+#include <array>
 
 namespace llm_rad1_mistral5 {
 
@@ -44,6 +45,46 @@ inline expert_graph build_expert(ggml_context * ctx, mx4_planes gate_up, mx4_pla
     auto * activated = routed_activation(ctx, up);
     auto * result = ggml_rad1_mx4_mul_mat(ctx, down.codes, down.scales, activated);
     return result ? expert_graph{up, activated, result} : expert_graph{};
+}
+
+// [TAG_RAD1_M5_GATHER] The caller selects the same ten experts in the
+// same router slot order for this batch. The weights can vary by row.
+struct selected_expert {
+    int id;
+    mx4_planes gate_up;
+    mx4_planes down;
+};
+
+struct selected_graph {
+    std::array<expert_graph, 10> slots;
+    ggml_tensor * sum;
+};
+
+inline selected_graph build_selected(ggml_context * ctx, const std::array<selected_expert, 10> & selected,
+                                     ggml_tensor * latent, ggml_tensor * weights) {
+    if (!ctx || !latent || !weights || weights->type != GGML_TYPE_F32 || !ggml_is_matrix(weights) ||
+        !ggml_is_contiguous(weights) || weights->ne[0] != 10 || weights->ne[1] != latent->ne[1]) {
+        return {};
+    }
+    bool seen[512] = {};
+    for (const auto & e : selected) {
+        if (e.id < 0 || e.id >= 512 || seen[e.id]) {
+            return {};
+        }
+        seen[e.id] = true;
+    }
+    selected_graph graph{};
+    ggml_tensor * rows[10];
+    for (int j = 0; j < 10; ++j) {
+        const auto & e = selected[j];
+        graph.slots[j] = build_expert(ctx, e.gate_up, e.down, latent);
+        rows[j] = graph.slots[j].down;
+        if (!rows[j]) {
+            return {};
+        }
+    }
+    graph.sum = ggml_rad1_m5_gather(ctx, weights, rows, 10);
+    return graph.sum ? graph : selected_graph{};
 }
 
 } // namespace llm_rad1_mistral5

@@ -5,12 +5,13 @@ after a simulated tool result and **385 ms** after an edit. Growing the same
 conversation from 768 Ki to 1 Mi took **288 seconds**. The difference is
 how much of the prompt the engine could reuse.
 
-These measurements cover the optional [direct Radiance engine](../../vendor/radiance/IMPORT.md)
+The inference measurements cover the optional [direct Radiance engine](../../vendor/radiance/IMPORT.md)
 on one AMD Ryzen AI Max+ 395 with Radeon 8060S (gfx1151), 128 GB LPDDR5x,
 108 GiB GTT and NVMe storage, 30–31 December 2026. They used local builds
 outside Docker, one device and one request at a time. They exclude HTTP,
 queueing between users, model startup and time spent in external tools.
-The normal GGUF build and GGML kernels have separate performance profiles.
+The [CPU parser timings](#chat-parsing-on-the-cpu) and
+[GGML correctness test](#ten-mistral-experts-on-gfx1151) below use separate protocols.
 
 * **TTFT** runs from receipt of the complete serialized request to the first
   predicted ID. A reasoning marker counts even when a client hides it.
@@ -269,6 +270,34 @@ They saved over 1 ms in both execution orders by median paired difference.
 
 Recorded parser summary SHA-256 prefixes are `e79176c02eb5337f`
 and `cf16de105e66de16`, respectively.
+
+## Ten Mistral experts on gfx1151
+
+The [0631 graph](KNOBS.md#rad1-ggml-selected-mistral-experts) used
+33,423,360 bytes from block 5 of Mistral 5 Nano IQ8R RTN. The forced
+expert IDs were 0, 1, 7, 31, 63, 127, 255, 256, 383 and 511.
+A local HIP build ran in an isolated v85 container with its own GGML
+libraries and graph capture disabled. The original v85 service stayed up.
+This result applies to that host build (runtime ledger SHA-256 prefix
+`87b53c5cd5f12dbc`). The graph had 112 nodes. All scheduled nodes
+ran on the selected backend.
+
+For batch sizes 1 and 3 we ran both forward and reversed slot orders,
+directly and through the scheduler. On each backend, CPU and HIP, all
+122,880 projected values, 12,288 partial sums and 12,288 results
+matched the scalar checks bit for bit. The reference hash for partial
+and final sums was `8c666be67b17f073`. The inputs and route weights
+were synthetic. The projected rows gave the same final BF16 values
+under F32 FMA and an independent FP64 sum. Separate cancellation
+fixtures distinguished fused from unfused arithmetic and caught early
+rounding at the eight-slot boundary.
+
+Peak graph storage including weights was 37,966,976 bytes, excluding
+runtime and device scratch. Five samples of system GTT observed a rise
+of 180 MiB from 45,518 MiB. The 0.909 seconds from container start
+through monitoring include setup and reference checks. They do not
+measure kernel latency or throughput. The router, shared branch,
+normalization and full model remain outside this test.
 
 ## Weights and reproduction
 

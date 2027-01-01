@@ -44,6 +44,13 @@ __device__ __forceinline__ float mx_dot8(float sum, const float * x, uint32_t wo
     return sum;
 }
 
+__device__ __forceinline__ float rounded_bf16(float sum) {
+    const uint32_t bits = __float_as_uint(sum);
+    const uint32_t rounded = (bits & 0x7fffffffu) > 0x7f800000u ?
+                             bits | 0x00400000u : bits + 0x7fffu + ((bits >> 16) & 1u);
+    return __uint_as_float(rounded & 0xffff0000u);
+}
+
 // A lane decodes one consecutive group of 32 values. Keep the final FP32
 // fold in logical group order instead of changing it to a tree reduction.
 template<int groups>
@@ -70,11 +77,29 @@ __global__ void project(const uint4 * codes, const uint8_t * scales, const float
         for (int b = 0; b < groups; ++b) {
             sum += terms[tid][b];
         }
-        const uint32_t bits = __float_as_uint(sum);
-        const uint32_t rounded = (bits & 0x7fffffffu) > 0x7f800000u ?
-                                 bits | 0x00400000u : bits + 0x7fffu + ((bits >> 16) & 1u);
-        out[blockIdx.y*gridDim.x*16+first+tid] = __uint_as_float(rounded & 0xffff0000u);
+        out[blockIdx.y*gridDim.x*16+first+tid] = rounded_bf16(sum);
     }
+}
+
+// [TAG_RAD1_M5_GATHER] Adapted from Radiance 9de96b5f libhalo/halo_moe_gather.h.
+// The selected expert tensors already follow slot order. Pass the pointers
+// directly as kernel arguments. No sort, staging allocation or stream sync.
+template<int slots> struct selected_rows {
+    const float * down[slots];
+};
+
+template<int slots>
+__global__ void gather_m5(selected_rows<slots> rows, const float * weights,
+                          const float * partial, float * result) {
+    const int b = blockIdx.y;
+    const int i = b*768 + blockIdx.x*128 + threadIdx.x;
+    constexpr int first = slots == 8 ? 0 : 8;
+    float acc = first ? partial[i] : 0.0f;
+#pragma unroll
+    for (int j = 0; j < slots; ++j) {
+        acc = __fmaf_rn(weights[b*10 + first + j], rows.down[j][i], acc);
+    }
+    result[i] = first ? rounded_bf16(acc) : acc;
 }
 
 } // namespace
@@ -82,6 +107,30 @@ __global__ void project(const uint4 * codes, const uint8_t * scales, const float
 bool ggml_hip_rad1_mx4_supported(int device, const ggml_tensor * op) {
     const auto & dev = ggml_cuda_info().devices[device];
     return dev.cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && dev.warp_size == 32 && ggml_rad1_mx4_valid(op);
+}
+
+bool ggml_hip_rad1_m5_gather_supported(int device, const ggml_tensor * op) {
+    const auto & dev = ggml_cuda_info().devices[device];
+    return dev.cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && dev.warp_size == 32 && ggml_rad1_m5_gather_valid(op);
+}
+
+void ggml_hip_rad1_m5_gather(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_hip_rad1_m5_gather_supported(ctx.device, dst));
+    const auto * weights = static_cast<const float *>(dst->src[0]->data);
+    auto * y = static_cast<float *>(dst->data);
+    const dim3 grid(768/128, dst->ne[1]);
+    if (dst->op_params[0] == 0) {
+        selected_rows<8> rows;
+        for (int j = 0; j < 8; ++j) {
+            rows.down[j] = static_cast<const float *>(dst->src[j+1]->data);
+        }
+        gather_m5<8><<<grid, 128, 0, ctx.stream()>>>(rows, weights, nullptr, y);
+    } else {
+        selected_rows<2> rows = {{static_cast<const float *>(dst->src[1]->data),
+                                  static_cast<const float *>(dst->src[2]->data)}};
+        const auto * partial = static_cast<const float *>(dst->src[3]->data);
+        gather_m5<2><<<grid, 128, 0, ctx.stream()>>>(rows, weights, partial, y);
+    }
 }
 
 void ggml_hip_rad1_mx4_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

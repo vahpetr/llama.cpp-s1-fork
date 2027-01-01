@@ -41,14 +41,14 @@ uint32_t bits(float x) {
     return v;
 }
 
-ggml_context_ptr context() {
-    ggml_context_ptr ctx(ggml_init({16*ggml_tensor_overhead()+ggml_graph_overhead_custom(32,false), nullptr, true}));
+ggml_context_ptr context(size_t tensors = 16, size_t nodes = 32) {
+    ggml_context_ptr ctx(ggml_init({tensors*ggml_tensor_overhead()+ggml_graph_overhead_custom(nodes,false), nullptr, true}));
     require(ctx != nullptr, "graph context");
     return ctx;
 }
 
-ggml_cgraph * graph_for(ggml_context * ctx, ggml_backend_t be, ggml_tensor * result, int nodes) {
-    auto * graph = ggml_new_graph_custom(ctx, 32, false);
+ggml_cgraph * graph_for(ggml_context * ctx, ggml_backend_t be, ggml_tensor * result, int nodes, size_t cap = 32) {
+    auto * graph = ggml_new_graph_custom(ctx, cap, false);
     ggml_set_output(result);
     ggml_build_forward_expand(graph, result);
     require(ggml_graph_n_nodes(graph) == nodes, "unexpected graph topology");
@@ -101,7 +101,7 @@ void check_activation(ggml_backend_t be, const row & table, bool split) {
     }
 }
 
-matrices load_expert(const char * path) {
+matrices load_expert(const char * path, int id = 0) {
     matrices w{};
     if (path) {
         std::ifstream input(path, std::ios::binary);
@@ -109,7 +109,8 @@ matrices load_expert(const char * path) {
         const rad1_reader reader(input, "mistrallarge5");
         rad1_m5::gpu_pattern(reader);
         for (size_t i = 0; i < w.size(); ++i) {
-            const string name = i ? "blk.5.ffn_down_exps.0.weight" : "blk.5.ffn_gate_up_exps.0.weight";
+            const string name = (i ? "blk.5.ffn_down_exps." : "blk.5.ffn_gate_up_exps.") +
+                                std::to_string(id) + ".weight";
             rad1_m5::gpu_validate(reader, name, rad1_m5::encoding::mx4, i ? 768 : 4096, i ? 4096 : 768);
             w[i] = reader.load(name);
             const auto & scales = w[i].planes[1].data;
@@ -126,10 +127,10 @@ matrices load_expert(const char * path) {
             codes.resize(768*4096/2);
             scales.resize(768*4096/32);
             for (size_t j = 0; j < codes.size(); ++j) {
-                codes[j] = uint8_t(137*j + j/79 + i*11);
+                codes[j] = uint8_t(137*j + j/79 + i*11 + id*19);
             }
             for (size_t j = 0; j < scales.size(); ++j) {
-                scales[j] = uint8_t(114 + j%10);
+                scales[j] = uint8_t(114 + (j+id)%10);
             }
         }
     }
@@ -293,11 +294,257 @@ void run(const string & mode, const char * path) {
     }
 }
 
+// [TAG_RAD1_M5_GATHER] Exercise the complete selected graph and both gather
+// boundaries. These are forced slots, not the result of a router evaluation.
+constexpr std::array<int, 10> selected_ids = {0, 1, 7, 31, 63, 127, 255, 256, 383, 511};
+using selected = std::array<m5::selected_expert, 10>;
+using projections = std::array<row, 10>;
+constexpr size_t selected_cap = 64u << 20;
+
+// Independent nearest-even rounding directly from FP64, without converting
+// to F32 first (which may double-round at the BF16 halfway point).
+float round_bf(double x) {
+    int exponent = 0;
+    std::frexp(x, &exponent);
+    const int shift = 8 - std::max(exponent, -125);
+    return float(std::ldexp(std::nearbyint(std::ldexp(x, shift)), -shift));
+}
+
+struct reduction {
+    row partial, sum;
+    size_t separate_diff = 0, fp64_diff = 0;
+
+    reduction(const projections & down, const row & weights) {
+        for (size_t i = 0; i < down[0].size(); ++i) {
+            double exact = 0;
+            float fused = 0, separate = 0;
+            for (size_t j = 0; j < 10; ++j) {
+                const float v = down[j][i], w = weights[i/768*10 + j];
+                require(std::isfinite(v) && !(bits(v) & 0xffffu), "down must be rounded BF16");
+                exact += double(w)*double(v);
+                const volatile float product = w*v;
+                separate += product;
+                fused = std::fma(w,v,fused); // libhalo/halo_moe_gather.h, F32 weights
+                if (j == 7) {
+                    partial.push_back(fused);
+                }
+            }
+            const float expected = round_bf(fused);
+            require(std::isfinite(expected), "invalid reference reduction");
+            sum.push_back(expected);
+            separate_diff += bits(round_bf(separate)) != bits(expected);
+            fp64_diff += bits(round_bf(exact)) != bits(expected);
+        }
+    }
+};
+
+void compare_tensor(ggml_tensor * t, const row & ref, const char * name) {
+    row actual(ref.size());
+    require(ggml_nbytes(t) == actual.size()*sizeof(float), "selected output shape");
+    ggml_backend_tensor_get(t, actual.data(), 0, ggml_nbytes(t));
+    for (size_t i = 0; i < actual.size(); ++i) {
+        if (bits(actual[i]) != bits(ref[i])) {
+            std::ostringstream error;
+            error << name << " at " << i << " got 0x" << std::hex << bits(actual[i])
+                  << " expected 0x" << bits(ref[i]);
+            throw std::runtime_error(error.str());
+        }
+    }
+}
+
+void cancellation(ggml_backend_t be) {
+    const auto ctx = context();
+    auto * weights = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 10, 3);
+    auto * wrong = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 10, 2);
+    row ew(30);
+    projections down;
+    ggml_tensor * rows[10];
+    for (int j = 0; j < 10; ++j) {
+        rows[j] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 768, 3);
+        down[j].resize(768*3);
+    }
+    // Row 0 distinguishes FMA from separate mul/add. Row 1 catches early
+    // BF16 rounding of the first eight slots. Row 2 exposes a change of order.
+    ew[0] = 0.3f; ew[1] = 0.1f;
+    ew[10] = 1; ew[11] = 0.1f; ew[18] = 1;
+    ew[20] = 1; ew[21] = 1; ew[28] = 1;
+    for (int i = 0; i < 768; ++i) {
+        down[0][i] = -1; down[1][i] = 3;
+        down[0][768+i] = 1; down[1][768+i] = 1; down[8][768+i] = -1;
+        down[0][1536+i] = 0x1p30f; down[1][1536+i] = 1; down[8][1536+i] = -0x1p30f;
+    }
+    require(!ggml_rad1_m5_gather(ctx.get(), weights, rows, 9) &&
+            !ggml_rad1_m5_gather(ctx.get(), wrong, rows, 10) &&
+            !ggml_rad1_m5_gather(ctx.get(), weights, nullptr, 10), "unsafe gather accepted");
+    auto * out = ggml_rad1_m5_gather(ctx.get(), weights, rows, 10);
+    require(out && out->src[3], "two-stage gather");
+    auto * graph = graph_for(ctx.get(), be, out, 2);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
+    require(buffer && ggml_backend_buffer_get_size(buffer.get()) <= graph_cap, "gather allocation");
+    for (int j = 0; j < 10; ++j) {
+        ggml_backend_tensor_set(rows[j], down[j].data(), 0, ggml_nbytes(rows[j]));
+    }
+    ggml_backend_tensor_set(weights, ew.data(), 0, ggml_nbytes(weights));
+    require(ggml_backend_graph_compute(be, graph) == GGML_STATUS_SUCCESS, "gather compute");
+    const reduction ref(down, ew);
+    require(ref.separate_diff == 768 && ref.fp64_diff == 768 &&
+            ref.sum[0] == -0x1p-27f && ref.sum[768] == round_bf(0.1) && ref.sum[1536] == 0,
+            "cancellation oracle");
+    compare_tensor(out->src[3], ref.partial, "cancellation partial");
+    compare_tensor(out, ref.sum, "cancellation output");
+}
+
+size_t check_selected(ggml_backend_t be, ggml_backend_t cpu, const selected & slots, const row & latent,
+                      const row & ew, const projections & down, const reduction & ref,
+                      size_t bytes, bool scheduled) {
+    const auto ctx = context(160, 256);
+    const int64_t batch = latent.size()/768;
+    auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 768, batch);
+    auto * weights = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 10, batch);
+    ggml_set_input(x);
+    ggml_set_input(weights);
+    auto bad = slots;
+    bad[0].id = bad[1].id;
+    require(!m5::build_selected(ctx.get(), bad, x, weights).sum, "duplicate ID");
+    bad[0].id = 512;
+    require(!m5::build_selected(ctx.get(), bad, x, weights).sum, "out-of-range ID");
+    const auto y = m5::build_selected(ctx.get(), slots, x, weights);
+    require(y.sum && y.sum->src[3] && y.sum->src[3]->op == GGML_OP_RAD1_M5_GATHER, "selected graph");
+    ggml_set_output(y.sum->src[3]);
+    for (const auto & slot : y.slots) {
+        ggml_set_output(slot.down);
+    }
+    auto * graph = graph_for(ctx.get(), be, y.sum, 112, 256);
+    ggml_backend_sched_ptr sched;
+    ggml_backend_buffer_ptr buffer;
+    if (scheduled) {
+        ggml_backend_t backends[] = {be,cpu};
+        sched.reset(ggml_backend_sched_new(backends, nullptr, be == cpu ? 1 : 2, 512, false, false));
+        require(sched && ggml_backend_sched_alloc_graph(sched.get(), graph), "selected scheduler allocation");
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            require(ggml_backend_sched_get_tensor_backend(sched.get(), ggml_graph_node(graph,i)) == be,
+                    "selected graph backend fallback at "+std::to_string(i));
+        }
+        bytes += ggml_backend_sched_get_buffer_size(sched.get(), be);
+        if (be != cpu) {
+            bytes += ggml_backend_sched_get_buffer_size(sched.get(), cpu);
+        }
+    } else {
+        buffer.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
+        require(buffer != nullptr, "selected direct allocation");
+        bytes += ggml_backend_buffer_get_size(buffer.get());
+    }
+    require(bytes <= selected_cap, "selected graph storage cap");
+    ggml_backend_tensor_set(x, latent.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(weights, ew.data(), 0, ggml_nbytes(weights));
+    const auto rc = scheduled ? ggml_backend_sched_graph_compute(sched.get(), graph) : ggml_backend_graph_compute(be, graph);
+    require(rc == GGML_STATUS_SUCCESS, "selected graph compute");
+    for (size_t j = 0; j < 10; ++j) {
+        compare_tensor(y.slots[j].down, down[j], "selected down");
+    }
+    compare_tensor(y.sum->src[3], ref.partial, "selected partial");
+    compare_tensor(y.sum, ref.sum, "selected sum");
+    return bytes;
+}
+
+void run_selected(const string & mode, const char * path, bool report) {
+    ggml_backend_ptr cpu(ggml_backend_cpu_init()), gpu;
+    require(cpu != nullptr, "CPU initialization");
+    ggml_backend_cpu_set_n_threads(cpu.get(), 2);
+#ifdef RAD1_M5_HIP
+    if (mode == "gpu") {
+        require(ggml_backend_cuda_get_device_count() == 1, "expected exactly one visible device");
+        gpu.reset(ggml_backend_cuda_init(0));
+        require(gpu && ggml_backend_is_cuda(gpu.get()), "HIP initialization");
+    }
+#endif
+    auto be = gpu ? gpu.get() : cpu.get();
+    cancellation(be);
+    const auto table = rad1_m5::gpu_activation_table();
+    selected slots{};
+    std::vector<resident> storage;
+    std::array<matrices, 10> planes;
+    size_t bytes = 0;
+    for (int j = 0; j < 10; ++j) {
+        planes[j] = load_expert(path, selected_ids[j]);
+        storage.emplace_back(be, planes[j]);
+        const auto & e = storage.back();
+        slots[j] = {selected_ids[j], e.planes[0], e.planes[1]};
+        bytes += ggml_backend_buffer_get_size(e.buffer.get());
+    }
+    size_t peak = 0, separate_diff = 0, fp64_diff = 0, outputs = 0, cases = 0;
+    uint64_t hash = 14695981039346656037ull;
+    for (int batch : {1, 3}) {
+        projections down;
+        row x, ew(10*batch);
+        for (int j = 0; j < 10; ++j) {
+            fixture f(planes[j], table, batch);
+            if (!j) { x = f.x; }
+            require(x == f.x, "shared latent");
+            down[j] = std::move(f.down);
+        }
+        for (int b = 0; b < batch; ++b) {
+            float total = 0;
+            for (int j = 0; j < 10; ++j) {
+                const float score = float(1+(j*5+b*7)%23)/32;
+                ew[b*10+j] = score;
+                total += score;
+            }
+            for (int j = 0; j < 10; ++j) {
+                ew[b*10+j] *= 3.16f/(total + 1e-20f);
+            }
+        }
+        auto ordered = slots;
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) {
+                std::reverse(ordered.begin(),ordered.end());
+                std::reverse(down.begin(),down.end());
+                for (int b = 0; b < batch; ++b) {
+                    std::reverse(ew.begin()+10*b, ew.begin()+10*(b+1));
+                }
+            }
+            const reduction ref(down, ew);
+            separate_diff += ref.separate_diff;
+            fp64_diff += ref.fp64_diff;
+            for (const auto & values : {&ref.partial, &ref.sum}) {
+                for (float v : *values) {
+                    for (int shift = 0; shift < 32; shift += 8) {
+                        hash = (hash ^ uint8_t(bits(v) >> shift))*1099511628211ull;
+                    }
+                }
+            }
+            for (bool scheduled : {false,true}) {
+                peak = std::max(peak, check_selected(be,cpu.get(),ordered,x,ew,down,ref,bytes,scheduled));
+                outputs += ref.sum.size();
+            }
+            ++cases;
+        }
+    }
+    if (report) {
+        std::cout << "rad1_ggml={\"status\":\"ok\",\"mode\":\"" << mode << "\",\"backend\":\""
+                  << (gpu ? "gfx1151" : "cpu") << "\",\"model\":\"mistral5\",\"op\":\"M5_MX4_SELECTED\""
+                  << ",\"layer\":5,\"real\":" << (path ? "true" : "false") << ",\"experts\":[";
+        for (size_t j = 0; j < 10; ++j) { std::cout << (j ? "," : "") << selected_ids[j]; }
+        std::cout << "],\"weights_bytes\":" << 10*weight_bytes << ",\"graph_cap_bytes\":" << selected_cap
+                  << ",\"graph_peak_bytes\":" << peak << ",\"direct\":" << cases << ",\"scheduled\":" << cases
+                  << ",\"outputs\":" << outputs << ",\"partial\":" << outputs << ",\"down\":" << 10*outputs
+                  << ",\"fma_vs_separate\":" << separate_diff << ",\"fma_vs_fp64\":" << fp64_diff
+                  << ",\"hash\":\"" << std::hex << std::setw(16) << std::setfill('0') << hash << "\"}\n";
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) try {
     if (argc == 1) {
         run("cpu", nullptr);
+        run_selected("cpu", nullptr, false);
+    } else if ((argc == 2 || argc == 3) && (string(argv[1]) == "--moe-cpu"
+#ifdef RAD1_M5_HIP
+               || string(argv[1]) == "--moe-gpu"
+#endif
+               )) {
+        run_selected(argv[1]+6, argc == 3 ? argv[2] : nullptr, true);
     } else if (argc == 3 && (string(argv[1]) == "--plan" || string(argv[1]) == "--cpu"
 #ifdef RAD1_M5_HIP
                              || string(argv[1]) == "--gpu"
@@ -305,7 +552,7 @@ int main(int argc, char ** argv) try {
                              )) {
         run(argv[1]+2, argv[2]);
     } else {
-        throw std::invalid_argument("expected no arguments or --plan/--cpu MODEL (HIP build also accepts --gpu MODEL)");
+        throw std::invalid_argument("expected --plan/--cpu MODEL or --moe-cpu [MODEL] (HIP also accepts --gpu/--moe-gpu)");
     }
     return 0;
 } catch (const std::exception & e) {

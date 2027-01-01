@@ -90,6 +90,7 @@ void ggml_compute_forward_timestep_embedding(const struct ggml_compute_params * 
 void ggml_compute_forward_argsort(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_top_k(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rad1_mx4_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_rad1_m5_gather(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_qsa_top_k(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_kq_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_qsa_bias(const struct ggml_compute_params * params, struct ggml_tensor * dst);

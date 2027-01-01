@@ -595,6 +595,7 @@ extern "C" {
 
         GGML_OP_GLU,
         GGML_OP_RAD1_MX4_MUL_MAT, // [TAG_RAD1_MX4] append, preserving all earlier op IDs
+        GGML_OP_RAD1_M5_GATHER,   // [TAG_RAD1_M5_GATHER] ordered top-10 latent reduction
 
         GGML_OP_COUNT,
     };
@@ -1469,6 +1470,16 @@ extern "C" {
             struct ggml_tensor  * codes,
             struct ggml_tensor  * scales,
             struct ggml_tensor  * x);
+
+    // [TAG_RAD1_M5_GATHER] Ten Mistral 5 Nano down projections in router slot
+    // order. F32 weights [10,B] and BF16-rounded F32 rows [768,B], B = 1..16.
+    // Two nodes preserve the running F32 FMA sum. Round once to BF16 at the end,
+    // stored in F32. Returns NULL on unsupported shapes or slot count.
+    GGML_API struct ggml_tensor * ggml_rad1_m5_gather(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * const * down,
+            int                    n_down);
 
     // [TAG_QSA_POOL_REMAP] ggml_mul_mat over rows of `a` picked by `rows`, as ONE node - the get_rows copy is never
     // materialized. Element for element, on the same backend, the result is bit-identical to

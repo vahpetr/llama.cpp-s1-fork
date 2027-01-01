@@ -48,6 +48,10 @@ With [`vocab_only`](docs/s1/KNOBS.md#rad1-vocabulary-only), the model API
 also exposes each tokenizer and its stored chat template. The six-file
 comparison matched Radiance on 34,300 encodes and 137,200 decodes.
 
+On the Radeon 8060S, the [ten-expert Mistral graph](docs/s1/RAD1-BENCHMARKS.md#ten-mistral-experts-on-gfx1151)
+matched all 12,288 reference outputs with fixed expert IDs and synthetic
+inputs. Full RAD1 decoding in `llama_decode` is still under development.
+
 ## RAD1 performance on gfx1151
 
 These [December 2026 measurements](docs/s1/RAD1-BENCHMARKS.md) used the fork's

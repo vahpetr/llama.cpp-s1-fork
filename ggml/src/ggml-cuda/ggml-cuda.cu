@@ -2066,6 +2066,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_RAD1_MX4_MUL_MAT:
             ggml_hip_rad1_mx4_mul_mat(ctx, dst);
             break;
+        case GGML_OP_RAD1_M5_GATHER:
+            ggml_hip_rad1_m5_gather(ctx, dst);
+            break;
 #endif
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -4889,6 +4892,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 #if defined(GGML_USE_HIP)
         case GGML_OP_RAD1_MX4_MUL_MAT:
             return ggml_hip_rad1_mx4_supported(dev_ctx->device, op);
+        case GGML_OP_RAD1_M5_GATHER:
+            return ggml_hip_rad1_m5_gather_supported(dev_ctx->device, op);
 #endif
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {

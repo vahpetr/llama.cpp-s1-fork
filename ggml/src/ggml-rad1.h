@@ -30,6 +30,36 @@ static inline bool ggml_rad1_mx4_valid(const struct ggml_tensor * op) {
            ggml_rad1_matrix(op, GGML_TYPE_F32, op->src[0]->ne[1], op->src[2]->ne[1], 4);
 }
 
+// [TAG_RAD1_M5_GATHER] Both nodes read the route weights as src[0].
+// The first folds slots 0..7, the second continues from src[3] with slots 8,9.
+static inline bool ggml_rad1_m5_weights(const struct ggml_tensor * w) {
+    return w && w->ne[1] >= 1 && w->ne[1] <= 16 &&
+           ggml_rad1_matrix(w, GGML_TYPE_F32, 10, w->ne[1], 4);
+}
+
+static inline bool ggml_rad1_m5_gather_valid(const struct ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_RAD1_M5_GATHER || op->view_src || !ggml_rad1_m5_weights(op->src[0])) {
+        return false;
+    }
+    const int first = op->op_params[0];
+    const int64_t batch = op->src[0]->ne[1];
+    if ((first != 0 && first != 8) || !ggml_rad1_matrix(op, GGML_TYPE_F32, 768, batch, 4)) {
+        return false;
+    }
+    const int last = first == 0 ? 8 : 3;
+    for (int j = 1; j <= last; ++j) {
+        if (!ggml_rad1_matrix(op->src[j], GGML_TYPE_F32, 768, batch, 4)) {
+            return false;
+        }
+    }
+    for (int j = last + 1; j < GGML_MAX_SRC; ++j) {
+        if (op->src[j]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 #ifdef __cplusplus
 // [TAG_RAD1_MX4] Adapted from tests/rad1-mistral5-{blocks.cpp,device.h} and
 // Radiance 9de96b5f libhalo/halo_moe_mxfp4.hip (Apache-2.0).

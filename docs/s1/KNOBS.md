@@ -668,7 +668,8 @@ HTTP latency unverified. No service or deployment defaults change.
 `[TAG_RAD1_MX4]` DIAG 0622. The explicit `ggml_rad1_mx4_mul_mat` builder
 adds one Mistral 5 Nano expert projection to a GGML graph. Existing op
 IDs stay fixed. No loader, model graph or service selects it by default.
-The new op takes ID 106 and raises `GGML_OP_COUNT` to 107. Build the GGML
+In 0622 this op took ID 106 and raised `GGML_OP_COUNT` to 107.
+[0631](#rad1-ggml-selected-mistral-experts) adds one more op. Build the GGML
 libraries and any op tables together. RPC patch marker 6 does not exclude
 older peers. Keep this op local to matching backends.
 
@@ -999,6 +1000,44 @@ repeated options. They give no evidence of model output quality.
 | Hy | 120,832 | 17,234 | 1,390 | 5,560 | 22,240 |
 | Mistral | 262,144 | 8,625 | 1,558 | 6,232 | 24,928 |
 | Total | 1,210,458 | 80,987 | 8,575 | 34,300 | 137,200 |
+
+## RAD1 GGML selected Mistral experts
+
+`[TAG_RAD1_M5_GATHER]` DIAG 0631. The [model helper](../../src/models/rad1-mistral5-expert.h)
+builds ten [0623 experts](#rad1-ggml-selected-expert) on one input and
+reduces their outputs in slot order. All rows use the same ten distinct
+expert IDs in 0–511. Provide contiguous F32 latent rows `[768,B]`, B=1–16,
+and F32 route weights `[10,B]`. Each row can have different weights.
+The [new GGML operation](../../ggml/include/ggml.h) takes ID 107,
+bringing `GGML_OP_COUNT` to 108. Existing IDs and `GGML_MAX_SRC` stay
+fixed. Rebuild consumers and backends together. RPC patch marker 7 does
+not enforce peer compatibility.
+
+`ggml_rad1_m5_gather` builds two nodes. The first accumulates slots 0–7
+using ordered F32 FMA and keeps the partial sum in F32 (3,072 bytes per
+row). The second continues with slots 8 and 9 and rounds once to BF16,
+stored as F32. The [gfx1151 kernel](../../ggml/src/ggml-cuda/rad1-mx4.cu)
+uses GGML's stream. Both kernels pass pointers directly without packing
+the ten projections or adding a host synchronization.
+
+Build the [test](../../tests/test-rad1-ggml-expert.cpp) with the CPU or HIP
+configurations from [0622](#rad1-ggml-expert-projection). For the measured
+host build set `GGML_HIP_GRAPHS=ON` at configure time and disable graph
+capture at runtime. Use the Mistral 5 Nano IQ8R RTN file as `MODEL`.
+
+```bash
+cmake --build build-cpu --target test-rad1-ggml-expert
+build-cpu/bin/test-rad1-ggml-expert --moe-cpu
+build-cpu/bin/test-rad1-ggml-expert --moe-cpu "$MODEL"
+cmake --build build-hip --target test-rad1-ggml-expert-hip
+build-hip/bin/test-rad1-ggml-expert-hip --moe-cpu "$MODEL"
+```
+
+With a single idle gfx1151 in a guarded GPU window, use
+`GGML_CUDA_DISABLE_GRAPHS=1 build-hip/bin/test-rad1-ggml-expert-hip --moe-gpu "$MODEL"`.
+Both `--moe-gpu` and the older `--gpu` open the GPU.
+See the [hardware result](RAD1-BENCHMARKS.md#ten-mistral-experts-on-gfx1151)
+for the scope of this check.
 
 ## v85
 

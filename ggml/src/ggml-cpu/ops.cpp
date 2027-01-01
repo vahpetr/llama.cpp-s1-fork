@@ -9064,6 +9064,25 @@ void ggml_compute_forward_rad1_mx4_mul_mat(const ggml_compute_params * params, g
     }
 }
 
+// [TAG_RAD1_M5_GATHER] Radiance libhalo/halo_moe_gather.h uses ordered F32
+// FMA for F32 route weights. Only the completed ten-slot sum is rounded.
+void ggml_compute_forward_rad1_m5_gather(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_rad1_m5_gather_valid(dst));
+    const int first = dst->op_params[0];
+    const auto * weights = static_cast<const float *>(dst->src[0]->data);
+    const auto * partial = first ? static_cast<const float *>(dst->src[3]->data) : nullptr;
+    auto * y = static_cast<float *>(dst->data);
+    const int n = int(ggml_nelements(dst));
+    for (int i = params->ith*n/params->nth; i < (params->ith+1)*n/params->nth; ++i) {
+        float acc = partial ? partial[i] : 0.0f;
+        for (int j = 0; j < (first ? 2 : 8); ++j) {
+            const auto * x = static_cast<const float *>(dst->src[j+1]->data);
+            acc = std::fma(weights[i/768*10 + first + j], x[i], acc);
+        }
+        y[i] = first ? GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(acc)) : acc;
+    }
+}
+
 // ggml_compute_forward_qsa_top_k
 //
 // [TAG_QSA_FUSED_SELECT] the reference for GGML_OP_QSA_TOP_K: the qwen4exp indexer selection as one

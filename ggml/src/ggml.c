@@ -1103,9 +1103,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "GLU",
     "RAD1_MX4_MUL_MAT",
+    "RAD1_M5_GATHER",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1224,9 +1225,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "glu(x)",
     "rad1_mx4_mul_mat(codes,scales,x)",
+    "rad1_m5_gather(weights,down)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3488,6 +3490,40 @@ struct ggml_tensor * ggml_rad1_mx4_mul_mat(
     result->src[0] = codes;
     result->src[1] = scales;
     result->src[2] = x;
+    return result;
+}
+
+// [TAG_RAD1_M5_GATHER] All ten inputs remain visible to the scheduler.
+// A single F32 partial avoids concatenating the projections or increasing GGML_MAX_SRC.
+struct ggml_tensor * ggml_rad1_m5_gather(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * const * down,
+        int                    n_down) {
+    static_assert(GGML_MAX_SRC >= 9, "Mistral gather needs at least nine sources");
+    if (!ctx || !ggml_rad1_m5_weights(weights) || n_down != 10 || !down) {
+        return NULL;
+    }
+    for (int j = 0; j < 10; ++j) {
+        if (!ggml_rad1_matrix(down[j], GGML_TYPE_F32, 768, weights->ne[1], 4)) {
+            return NULL;
+        }
+    }
+    struct ggml_tensor * partial = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 768, weights->ne[1]);
+    partial->op = GGML_OP_RAD1_M5_GATHER;
+    partial->src[0] = weights;
+    for (int j = 0; j < 8; ++j) {
+        partial->src[j + 1] = down[j];
+    }
+    ggml_set_op_params_i32(partial, 0, 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 768, weights->ne[1]);
+    result->op = GGML_OP_RAD1_M5_GATHER;
+    result->src[0] = weights;
+    result->src[1] = down[8];
+    result->src[2] = down[9];
+    result->src[3] = partial;
+    ggml_set_op_params_i32(result, 0, 8);
     return result;
 }
 
