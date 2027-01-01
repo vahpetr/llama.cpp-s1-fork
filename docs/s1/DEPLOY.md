@@ -6,7 +6,7 @@ Stop the old profile using its original Compose file before starting
 another. Keep the old image, weights, checkout and slot files available.
 The [Hy4.1 server](../../deploy/hy41/README.md) is a separate Vulkan option.
 
-For the second, text-only RAD1 engine use [explicit profile selection](../../deploy/rad1/README.md).
+For the fork's text-only RAD1 engine use [explicit profile selection](../../deploy/rad1/README.md).
 Keep the GPU idle before switching. The ordinary setup starts the original gateway.
 
 The remainder covers GGUF with `BRAIN_MODEL=qwen38`, `BRAIN_MODEL=qwen4`
@@ -14,20 +14,20 @@ or the 780M hands. [Quick setup](../../deploy/README.md).
 
 | box | profile | compose file | image | context | GTT after load |
 |---|---|---|---|---|---|
-| s1: Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB | Qwen3.8 brain, 1M | `deploy/s1/docker-compose.brain-1m.yml` | `:v85` | 1 048 576, 1 slot | 104 538 MiB on v73 (needs the 108 GiB GTT setting) |
-| s1 | Qwen3.8 brain, 524k | `deploy/s1/docker-compose.brain-524k.yml` | `:v85` | 525 312, 1 slot | not measured on v73 |
-| s1 | native Qwen4 | `deploy/s1/docker-compose.brain-qwen4-1m.yml` | `:v85` | 1 048 576, 1 slot | — |
-| s1 | Muse Glimmer 1.5 30B | `deploy/s1/docker-compose.brain-muse-1m.yml` | `:v85` | 1 048 576, 1 slot | — |
-| balkon: Ryzen 9 7940HS + Radeon 780M (gfx1103), 96 GB | hands | `deploy/balkon/docker-compose.hands.yml` | `:v85k` | 917 504 pool, 5 slots | not measured on v73 |
+| s1: Ryzen AI Max+ 395 (Radeon 8060S, gfx1151), 128 GB | Qwen3.8 brain, 1M | `deploy/s1/docker-compose.brain-1m.yml` | `:v86` | 1 048 576, 1 slot | 104 538 MiB on v73 (needs the 108 GiB GTT setting) |
+| s1 | Qwen3.8 brain, 524k | `deploy/s1/docker-compose.brain-524k.yml` | `:v86` | 525 312, 1 slot | not measured on v73 |
+| s1 | native Qwen4 | `deploy/s1/docker-compose.brain-qwen4-1m.yml` | `:v86` | 1 048 576, 1 slot | — |
+| s1 | Muse Glimmer 1.5 30B | `deploy/s1/docker-compose.brain-muse-1m.yml` | `:v86` | 1 048 576, 1 slot | — |
+| balkon: Ryzen 9 7940HS + Radeon 780M (gfx1103), 96 GB | hands | `deploy/balkon/docker-compose.hands.yml` | `:v86k` | 917 504 pool, 5 slots | not measured on v73 |
 
 ## 1. Images
 
 The GGUF defaults refer to `vahpetr/llama-cpp-s1-fork` on Docker Hub.
-See [local builds](../../deploy/image/README.md) and [digests](RELEASE-NOTES.md#v85).
+See [local builds](../../deploy/image/README.md) and [digests](RELEASE-NOTES.md#v86).
 
 | tag | use | revision |
 |---|---|---|
-| `:v85` / `:v85k` | GGUF brain and hands, Hy4.1 and Radiance | `ffb9df672-s1-v82` and the v81 DeepSeek server |
+| `:v86` / `:v86k` | GGUF brain and hands, Hy4.1 and Radiance | `ffb9df672-s1-v82` and the v81 DeepSeek server |
 | `:v81` / `:v81k` | brain / hands, plus the separate [DeepSeek server](../../deploy/image/README.md) | `9ee558671` and [`e73911744`](https://github.com/vahpetr/llama.cpp-s1-fork/commit/e73911744248162d8e3eb85e1a0ec695f29cc34e) |
 | `:v80` / `:v80k` | previous public brain / hands | `9ee558671` |
 | `:v79` / `:v79k` | historical brain / hands | `a9384e453` |
@@ -36,7 +36,7 @@ See [local builds](../../deploy/image/README.md) and [digests](RELEASE-NOTES.md#
 | `:v77k` | historical hands (780M) (the same image as `:v77`) | `ba604efa9` |
 | `:v75` / `:v75k` | rollback (same disk-cache key, same compose files; v76 has no tag) | `4a55d9173` |
 
-**Before switching to v85.** Keep the earlier profiles and data for [rollback](#5-rollback).
+**Before switching to v86.** Keep the earlier profiles and data for [rollback](#5-rollback).
 All profiles default to loopback. Set `LLAMA_S1_BIND` for Flash-Next or the 780M hands,
 `QWEN4_BIND` for Qwen4 and `MUSE_BIND` for Muse to a trusted interface IP when required.
 The old wildcard binding exposes the entire HTTP API. Restrict network access to trusted clients.
@@ -64,7 +64,7 @@ distributed runtime. [Build instructions](../../deploy/README.md#the-image)
    sha256-checks the weights ([WEIGHTS.md](WEIGHTS.md)), selects the image, starts the compose file, waits for `/health` (the first
    start pre-reads the 33 GiB PLE range) and runs the smoke checks below. For the 524k profile:
    `BRAIN_CTX=524k deploy/s1/setup-brain.sh`.
-5. **By hand** instead: put the files into `deploy/s1/models/`, export [`LLAMA_GTT_USED_PATH`](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile), create `deploy/s1/slots/v85/brain-1m` with mode 0700, then
+5. **By hand** instead: put the files into `deploy/s1/models/`, export [`LLAMA_GTT_USED_PATH`](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile), create `deploy/s1/slots/v86/brain-1m` with mode 0700, then
    `docker compose -f deploy/s1/docker-compose.brain-1m.yml up -d`. `MODELS_DIR`, `SLOTS_DIR` and `LLAMA_S1_IMAGE` override
    the defaults.
 6. **Admission bar.** Compose defaults to `LLAMA_GTT_ADMISSION_MIB=109216`.
@@ -93,7 +93,7 @@ For a manual start, place the [weights](WEIGHTS.md#qwen4-35b-a3b) under
 `deploy/s1/models/qwen4-35b-a3b/` and run:
 
 ```sh
-(umask 077 && mkdir -p deploy/s1/slots/v85/qwen4-1048576-v1-mtp0)
+(umask 077 && mkdir -p deploy/s1/slots/v86/qwen4-1048576-v1-mtp0)
 docker compose -f deploy/s1/docker-compose.brain-qwen4-1m.yml up -d --wait
 curl -fsS http://127.0.0.1:8000/health
 ```
@@ -124,11 +124,11 @@ There is no automatic download or model conversion in this profile.
 
 ## 4. Upgrading
 
-**To v85.** Drain requests and stop the old server using its old Compose file.
+**To v86.** Drain requests and stop the old server using its old Compose file.
 Keep that checkout and the existing GGUFs, caches and manual saves. Use `SLOTS_DIR` as the
-parent of the [versioned directories](../../deploy/README.md#storage). The v85 directories
+parent of the [versioned directories](../../deploy/README.md#storage). The v86 directories
 start cold. Do not copy older slot files there or use `--cache-disk-adopt` across this upgrade.
-Select the desired v85 image, start only one profile, then check `/health`, `/props` and a
+Select the desired v86 image, start only one profile, then check `/health`, `/props` and a
 short chat. Confirm `/disk-cache` only on profiles using the disk cache.
 
 ### Historical procedures for older releases
@@ -158,19 +158,20 @@ If your compose has adopt lines for an older namespace, keep them.
 
 ## 5. Rollback
 
-**From v85.** Drain new traffic. For Flash-Next 1M export the [GTT counter](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
+**From v86.** Drain new traffic. For Flash-Next 1M export the [GTT counter](../../deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
 in the calling shell even when running `docker compose down`. Setup only exports variables to
 its child processes. Stop the current container with its matching Compose file.
 Return to your previous checkout and pinned image with the original storage and template mounts.
-For the previous release use the [v84 files](https://github.com/vahpetr/llama.cpp-s1-fork/tree/s1-public-b11483-01948d4)
-with [v84-long-r1](RELEASE-NOTES.md#v84-long-r1) for the default 1M gateway
-or [v84 and v84k](RELEASE-NOTES.md#v84) for the other profiles.
-Restore both image overrides and use the original `v84/` GGUF directories.
-Leave the new `v85/` data untouched.
+For the previous release use the [v85 files](https://github.com/vahpetr/llama.cpp-s1-fork/tree/7d9588f0ff18db3b942e73a6158f57f7339aefa8)
+and the pinned [v85 and v85k images](RELEASE-NOTES.md#v85). Restore
+`LLAMA_S1_IMAGE` and `LLAMA_S1_LONG_IMAGE` with the original `v85/` GGUF
+directories. The direct profiles use the matching `/opt/rad1/serve` entry
+point. Drop any `serve-history` override before returning to v85.
+Leave the new `v86/` data untouched.
 
 To return to v81 use the [v81 deployment files](https://github.com/vahpetr/llama.cpp-s1-fork/tree/9801101cb428df50ffd771d73ded45ca7ec00be4)
 with the [pinned v81 runtime](RELEASE-NOTES.md#v81) and the original `v81/` storage.
-Reset any `LLAMA_S1_IMAGE` override to the previous image. Keep `v85/` and any separate
+Reset any `LLAMA_S1_IMAGE` override to the previous image. Keep `v86/` and any separate
 DeepSeek data untouched.
 
 To return to v80, use the [v80 deployment files](https://github.com/vahpetr/llama.cpp-s1-fork/tree/e08283365da6637994fef53eda919dbaf6072661)

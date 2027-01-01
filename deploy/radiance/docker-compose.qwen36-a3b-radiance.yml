@@ -2,7 +2,7 @@
 name: s1-qwen36-a3b-radiance
 services:
   server:
-    image: "${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v85}"
+    image: "${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v86}"
     entrypoint: ["/opt/radiance/serve"]
     command: ["--config", "/config/radiance.yaml"]
     init: true

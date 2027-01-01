@@ -1,5 +1,44 @@
 # Release notes
 
+## v86
+
+The Linux amd64 profiles use `v86` on gfx1151 and `v86k` for the
+Radeon 780M hands. Both Docker Hub tags resolve to
+`docker.io/vahpetr/llama-cpp-s1-fork:v86@sha256:bdd1492aa7fe1747fec592a3719ce64e9e979ea92d46af25f27c3ec1a5d36c60`.
+
+The [image recipe](../../deploy/image/README.md#build-and-verify-v86)
+retains the pinned [v84-long-r1](#v84-long-r1) base and places the
+fork's text engine and matching GGML binaries under `/opt/rad1`.
+The [build receipt](../../deploy/image/runtime-v86.json) records the
+local OCI archive before registry compression. Its manifest digest
+differs from the public one. The image configuration and all 28
+uncompressed layer IDs match.
+
+* [Direct text chat](../../deploy/rad1/README.md) runs one of six
+  model families through `/opt/rad1/serve`. The usual launcher keeps
+  v85 behavior. Choose `/opt/rad1/serve-history` explicitly to try
+  [0628](KNOBS.md#rad1-chat-history) on nine profiles. The
+  [paired timings](RAD1-BENCHMARKS.md#chat-parsing-on-the-cpu) cover
+  host parsing only. The `mistral5-aligned` experiment remains separate.
+* From source, libllama offers a [catalog API](KNOBS.md#rad1-catalog-api)
+  and [vocabulary-only loading](KNOBS.md#rad1-vocabulary-only) for
+  original RAD1 files. Full RAD1 generation still uses the separate
+  engine. The packaged GGUF server retains its original libraries.
+* [Mistral GGML checks](../../deploy/rad1/README.md#mistral-ggml-checks)
+  cover ten fixed experts (`moe`) and per-token routing (`route`).
+  On gfx1151 the v86 test executable and three GGML libraries in the
+  v85 runtime matched all 12,288 [fixed-route](RAD1-BENCHMARKS.md#ten-mistral-experts-on-gfx1151)
+  and 6,144 [per-token](RAD1-BENCHMARKS.md#per-token-mistral-routing)
+  reference outputs. Both checks used real weights at batch sizes
+  1 and 3. Keep the v86 GGML libraries together. The appended operation
+  IDs require matching backends.
+
+[Upgrade](DEPLOY.md#4-upgrading) only after requests finish. Preserve
+the [v85 image](#v85), checkout, profile settings and slots for
+[rollback](DEPLOY.md#5-rollback). Create fresh `v86/` GGUF directories.
+`setup-brain.sh` still starts the multimedia gateway by default.
+The direct text profiles run independently on port 18081.
+
 ## v85
 
 Both Linux amd64 tags `v85` and `v85k` on Docker Hub resolve to

@@ -1,6 +1,6 @@
 # Hy4.1 Flash GGUF with DFly on Vulkan
 
-The `v85` image includes the v83 Hy server and WebUI. It installs its own
+The `v86` image includes the v83 Hy server and WebUI. It installs its own
 Vulkan libraries under `/opt/hy41` and uses the [s1-hy41 source](https://github.com/vahpetr/llama.cpp-s1-fork/tree/dca54bdf2cb897160df61357ebc66e8c5559d03b).
 That branch applies the combined changes from [llama.cpp PR 35929](https://github.com/ggml-org/llama.cpp/pull/35929)
 by am17an and ServeurpersoCom to the separate DeepSeek branch. The two

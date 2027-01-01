@@ -1,8 +1,8 @@
-# [TAG_S1_RAD_V85] Explicit text-only alternative on an otherwise idle gfx1151.
+# [TAG_RAD1_V86] Explicit text-only alternative on an otherwise idle gfx1151.
 name: s1-rad1
 services:
   server:
-    image: "${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v85}"
+    image: "${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v86}"
     entrypoint: ["/opt/rad1/serve"]
     command: ["${RAD1_PROFILE:?select a profile from deploy/rad1/README.md}"]
     init: true

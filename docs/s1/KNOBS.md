@@ -1092,6 +1092,21 @@ Only in a guarded window on one idle gfx1151, run
 See the [scope of the comparison](RAD1-BENCHMARKS.md#per-token-mistral-routing).
 Without a model both route modes exercise synthetic weights and inputs.
 
+## v86
+
+`[TAG_RAD1_V86]` · 0634. [Packaged entry points](../../deploy/rad1/README.md).
+The text profiles keep `/opt/rad1/serve` as their default. Choose
+`/opt/rad1/serve-history` explicitly for 0628 on the nine standard
+profiles. Use `/opt/rad1/ggml moe` or `/opt/rad1/ggml route` for the
+two new diagnostics. The image retains its GGUF entry point. Build
+libllama separately from this checkout for 0629 and 0630.
+
+The separate 1M media gateway uses `LLAMA_S1_LONG_IMAGE` at `:v86`.
+Other profiles use `LLAMA_S1_IMAGE` at `:v86` or `:v86k` for the 780M.
+Start fresh GGUF slots under `v86/`. Local `BUILD=1` still builds
+`s1-v85-gateway` or `s1-server`. The [complete v86 build](../../deploy/image/README.md#build-and-verify-v86)
+also packages the direct text engine and GGML diagnostics.
+
 ## v85
 
 `[TAG_S1_RAD_V85]` · 0626. The default 1M gateway still uses

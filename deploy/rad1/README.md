@@ -1,6 +1,6 @@
 # RAD1 text and GGML on gfx1151
 
-The v85 image keeps three separate entry points. Running the image starts
+The v86 image keeps three separate serving paths. Running the image starts
 the Vulkan GGUF server. [Ordinary setup](../radiance/README.md) runs
 the original Radiance gateway on port 8000, including its media routes.
 The [optional Compose file](compose.yml) here runs the fork's text-only
@@ -46,7 +46,7 @@ The model must be readable by the container's UID 65532.
 set -euo pipefail
 export RAD1_MODEL=/absolute/path/mistral-5-nano-uncensored-iq8r-rtn.rad
 export RAD1_PROFILE=mistral5
-export LLAMA_S1_IMAGE=docker.io/vahpetr/llama-cpp-s1-fork:v85
+export LLAMA_S1_IMAGE=docker.io/vahpetr/llama-cpp-s1-fork:v86
 manifest="$PWD/deploy/rad1/MODELS.sha256"
 (cd "$(dirname "$RAD1_MODEL")" && awk -v file="$(basename "$RAD1_MODEL")" '$2 == file' "$manifest" | sha256sum --strict -c -)
 offline=(docker run --rm --network none --read-only --user 65532:65532
@@ -59,8 +59,11 @@ offline=(docker run --rm --network none --read-only --user 65532:65532
 
 `--check` validates the server configuration. `--plan` also inspects the
 RAD1 catalog and tokenizes the prompt. Neither proves device admission.
-The [launcher](../image/rad1-v85) selects the matching binaries and
-plugins for each profile. The profile files live in `/opt/rad1/profiles`.
+The [standard launcher](../image/rad1-v85) still selects the matching
+binaries and plugins for each profile. The profile files live in
+`/opt/rad1/profiles`. The [v86 launcher](../image/rad1-v86) adds the
+optional history parser and GGML tests. All direct profiles use
+`/opt/rad1` for inference.
 
 ## Start and stop one text server
 
@@ -91,17 +94,47 @@ environment before switching checkpoints or returning to the
 [original gateway](../radiance/README.md). Wait for GPU memory to clear.
 For an image rollback use the [matching checkout and profiles](../../docs/s1/DEPLOY.md#5-rollback).
 
-## Mistral GGML checks
+## Optional chat parser
 
-Use the Mistral model and the `offline` array from above. Run either
-`projection` or `expert`. The latter computes both MXFP4 projections and
-the clipped squared-ReLU activation of layer 5, expert 0. Both exercise
-direct GGML backend execution and the scheduler. `--self-test` uses
-synthetic inputs. `--plan` checks the real model geometry. `--cpu` reads
-the selected weights and compares the graph with a scalar reference.
+The [history parser](../../docs/s1/KNOBS.md#rad1-chat-history) skips a
+redundant tokenization when a chat history ends at a verified boundary.
+Keep `/opt/rad1/serve` for the standard path and for `mistral5-aligned`.
+The other nine profiles support `/opt/rad1/serve-history`. With the
+`offline` array above, check your chosen profile first.
 
 ```bash
-for test in projection expert; do
+"${offline[@]}" --entrypoint /opt/rad1/serve-history "$LLAMA_S1_IMAGE" "$RAD1_PROFILE" --check
+```
+
+With the regular service drained and stopped, run the alternative on
+the same idle device. It uses the same model, port and profile. Run it
+in the foreground and stop it once clients have disconnected.
+
+```bash
+docker compose -f "$file" run --rm --no-deps --entrypoint /opt/rad1/serve-history \
+  server "$RAD1_PROFILE"
+```
+
+[Measured gains](../../docs/s1/RAD1-BENCHMARKS.md#chat-parsing-on-the-cpu)
+cover host parsing only.
+
+## Mistral GGML checks
+
+Use the Mistral model and the `offline` array from above. The four tests
+exercise direct GGML execution and automatic scheduling. Each accepts
+`--self-test` for synthetic inputs, `--cpu` for a check against the scalar
+reference on real weights and `--gpu` for an explicit hardware run.
+Only `projection` and `expert` accept `--plan` and `--hip-plan`.
+
+| Test | Scope in Mistral 5 Nano layer 5 |
+|---|---|
+| `projection` | MXFP4 matrices |
+| `expert` | Two projections and clipped squared ReLU for expert 0 |
+| `moe` | [Ten fixed expert IDs](../../docs/s1/KNOBS.md#rad1-ggml-selected-mistral-experts) and an ordered weighted sum |
+| `route` | [Per-token top ten](../../docs/s1/KNOBS.md#rad1-ggml-mistral-router), indexed projections and weighted sum |
+
+```bash
+for test in projection expert moe route; do
   "${offline[@]}" --entrypoint /opt/rad1/ggml "$LLAMA_S1_IMAGE" "$test" --cpu
 done
 ```
@@ -114,12 +147,10 @@ explicitly uses one idle GPU and requires the device permissions and
 ```bash
 "${offline[@]}" --entrypoint /opt/rad1/ggml "$LLAMA_S1_IMAGE" expert --hip-plan
 "${offline[@]}" --device /dev/kfd --device /dev/dri/renderD128 --group-add "$RENDER_GID" \
-  --entrypoint /opt/rad1/ggml "$LLAMA_S1_IMAGE" expert --gpu
+  --entrypoint /opt/rad1/ggml "$LLAMA_S1_IMAGE" route --gpu
 ```
 
-The [projection](../../docs/s1/KNOBS.md#rad1-ggml-expert-projection) and
-[selected expert](../../docs/s1/KNOBS.md#rad1-ggml-selected-expert) tests
-cover specific GGML operators. The text engine handles whole-model
+These diagnostics cover selected GGML subgraphs. The text engine handles whole-model
 generation. Loading a RAD1 file directly into `llama-server` remains
 unsupported. Keep the matching GGML libraries together.
 

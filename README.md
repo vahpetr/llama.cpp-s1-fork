@@ -2,45 +2,46 @@
 
 [RAD1 performance](#rad1-performance-on-gfx1151) · [RAD1 profiles](deploy/rad1/README.md#choose-a-profile) · [Vulkan and GGUF](#vulkan-and-gguf-alternatives) · [Benchmark details](docs/s1/RAD1-BENCHMARKS.md)
 
-Run **Qwen3.8 Flash-Next Uncensored Radiance at 1M** with
-`deploy/s1/setup-brain.sh`. The default profile uses IQR V4,
-1,048,576 positions with YaRN ×4, INT8 KV, MTP5 and API ID `flashnext`.
-The WebUI and API listen on `http://127.0.0.1:8000/`. The tested host
-has a Ryzen AI Max+ 395 (gfx1151), 128 GB RAM, 108 GiB GTT, KFD and
-local NVMe storage. The weights alone take 121.7 GB.
-
-```bash
-deploy/s1/setup-brain.sh --dry-run
-deploy/s1/setup-brain.sh
-```
-
-[Weight and launch instructions](deploy/radiance/README.md) include all
-seven profiles, the smaller native 262,144-token alternative and the
-[DeepSeek 1214 plug-in build](deploy/radiance/port/README.md).
-The default setup uses `v85` and explicitly launches the Radiance
-gateway. The image's normal entry point stays `/app/llama-server`.
-See [release digests](docs/s1/RELEASE-NOTES.md#v85).
-
 ## RAD1 text and GGML on gfx1151
 
-The [optional v85 text server](deploy/rad1/README.md) runs Mistral 5 Nano,
-Qwen3.8 Flash-Next, Qwen4 35B A3B, Muse Glimmer 1.5, DeepSeek V4.1 Flash
-and Hy4.1 Flash from one local RAD1 checkpoint at a time. Select a profile
-explicitly. It uses a separate build of Radiance with corrected IQR arithmetic
-and listens on loopback port 18081. The [build recipe](deploy/image/README.md)
-also packages CPU and HIP tests for a real [Mistral GGML expert](docs/s1/KNOBS.md#rad1-ggml-selected-expert).
-Full RAD1 inference still uses the separate engine. The ordinary
-`llama-server` accepts GGUF.
+For text chat and tool calls, [choose a profile and a matching `.rad` file](deploy/rad1/README.md#choose-a-profile).
+The fork's `/opt/rad1/serve` runs Qwen3.8 Flash-Next, Qwen4 35B A3B,
+Muse Glimmer 1.5, Mistral 5 Nano, DeepSeek V4.1 Flash or Hy4.1 Flash.
+It serves one checkpoint on `127.0.0.1:18081` using the fork's Radiance
+engine with corrected IQR arithmetic. Applications authorize tool calls
+and execute the tools themselves. The direct profiles have no gateway
+fallback. The [v86 image](docs/s1/RELEASE-NOTES.md#v86) also includes
+a command-line driver and separate GGML diagnostics. The Linux amd64
+Docker Hub tags `v86` and `v86k` share this manifest digest
+`sha256:bdd1492aa7fe1747fec592a3719ce64e9e979ea92d46af25f27c3ec1a5d36c60`.
 
-## v86 candidate
+The tested host has a Ryzen AI Max+ 395, Radeon 8060S (gfx1151), 128 GB
+RAM, 108 GiB GTT, KFD and local NVMe storage. First [verify the file,
+profile and memory budget](deploy/rad1/README.md#check-without-a-gpu).
+With that environment, the render group and an idle GPU, start one text
+server from the checkout root.
+
+```bash
+file=deploy/rad1/compose.yml
+docker compose -f "$file" config --quiet
+docker compose -f "$file" up -d --no-recreate --wait --wait-timeout 420
+curl -q --noproxy '*' -fsS http://127.0.0.1:18081/v1/models
+```
+
+[Stop or change profiles](deploy/rad1/README.md#start-and-stop-one-text-server)
+only after requests finish. The image's normal entry point stays
+`/app/llama-server` for GGUF.
+
+## What's new in v86
 
 The [optional chat parser](docs/s1/KNOBS.md#rad1-chat-history) avoids a second
 tokenization of the history when it can prove the split. At about 1.048 million
 input tokens, median CPU time to parse a tool reply fell from 10.75 to 9.65 ms
 on Flash-Next and from 12.51 to 11.32 ms on Qwen4. The [100 paired trials](docs/s1/RAD1-BENCHMARKS.md#chat-parsing-on-the-cpu)
-measured parsing alone. The published v85 images and launch defaults are unchanged.
+measured parsing alone. To enable it use [`/opt/rad1/serve-history`](deploy/rad1/README.md#optional-chat-parser).
+The standard text launcher retains the v85 parsing path.
 
-The [libllama catalog API](docs/s1/KNOBS.md#rad1-catalog-api) reads metadata,
+Build libllama from source for the new APIs. The [catalog API](docs/s1/KNOBS.md#rad1-catalog-api) reads metadata,
 vocabulary entries and bounded slices of the original RAD1 weight planes
 for all six checkpoints without allocating a model on the GPU.
 
@@ -103,10 +104,27 @@ Each [disk probe](docs/s1/RAD1-BENCHMARKS.md#disk-backed-experts) used a single
 uncached request with an 8,192-token limit. Decode covered just 3 and 11
 intervals respectively. Sustained throughput remains unmeasured.
 
+### Separate multimedia gateway
+
+For the existing WebUI and media API on `http://127.0.0.1:8000/`,
+`deploy/s1/setup-brain.sh` explicitly starts the legacy Radiance
+gateway. It defaults to Qwen3.8 Flash-Next Uncensored IQR V4 with
+1,048,576 positions, YaRN ×4, INT8 KV, MTP5 and API ID `flashnext`.
+The weights take 121.7 GB. Run this separately with the GPU free.
+
+```bash
+deploy/s1/setup-brain.sh --dry-run
+deploy/s1/setup-brain.sh
+```
+
+[Weight and launch instructions](deploy/radiance/README.md) include all
+seven gateway profiles, the smaller native 262,144-token alternative
+and the [DeepSeek 1214 plug-in build](deploy/radiance/port/README.md).
+
 ## Vulkan and GGUF alternatives
 
 For persistent slots, use `BRAIN_MODEL=qwen38 deploy/s1/setup-brain.sh`.
-The main server in `v85` includes sparse KV recovery from v82.
+The main server in `v86` includes sparse KV recovery from v82.
 The separate [Hy4.1 Flash server](deploy/hy41/README.md) includes the
 v83 DFly path. The earlier DeepSeek server remains independent.
 
@@ -118,7 +136,7 @@ published ports. The default gateway leaves that experiment disabled.
 The GGUF Qwen3.8 profiles and the 780M hands publish port 8000 on `127.0.0.1`.
 For a trusted LAN, set `LLAMA_S1_BIND` to the host's private IP before running setup.
 The previous `0.0.0.0` binding exposes all interfaces, including privileged slot operations.
-Keep those endpoints behind access controls. Use a fresh `slots/v85/` directory for this release
+Keep those endpoints behind access controls. Use a fresh `slots/v86/` directory for this release
 and keep your earlier checkout and slot files for [rollback](docs/s1/DEPLOY.md#5-rollback).
 The 1M GGUF Flash-Next profile requires [sparse KV headroom](deploy/README.md#sparse-kv-on-the-1m-flash-next-profile)
 including at least 8 GiB of available host memory after growth and 8 GiB of free swap.
@@ -139,7 +157,7 @@ and supports atomic restore into an empty slot, structured chat with literal med
 sparse KV allocation. The 1M GGUF Flash-Next profile allocates target KV in 8,192-token steps.
 Both GGUF Flash-Next profiles use the Flash-Next template and MTP head. Qwen4 uses its embedded
 template and defaults to vision on and MTP off. Muse uses host DFlash2 and stores the local
-attention rings with a manual slot save. The 780M hands use `:v85k`.
+attention rings with a manual slot save. The 780M hands use `:v86k`.
 
 [Deployment and rollback](docs/s1/DEPLOY.md) · [Release notes](docs/s1/RELEASE-NOTES.md)
 
@@ -253,7 +271,7 @@ Choose one brain profile per GPU. Qwen4 can also be started directly with its
 5. Hardware for the 1M brain: Strix Halo with 128 GB and GTT 108 GiB (`ttm.pages_limit=28311552`). For the hands: a Radeon
    780M-class box with 96 GB and GTT 78 GiB.
 6. GGUF weights and sha256: [docs/s1/WEIGHTS.md](docs/s1/WEIGHTS.md). About 160 GB free disk for Flash-Next brain downloads and 150 GB for the hands. Qwen4 sizes and the separate Muse files are listed with the weights.
-7. For GGUF builds choose the v85 image with `LLAMA_S1_IMAGE`. For an s1 source build, use the [tracked-source build recipe](deploy/README.md#the-image).
+7. For GGUF builds choose the v86 image with `LLAMA_S1_IMAGE`. For an s1 source build, use the [tracked-source build recipe](deploy/README.md#the-image).
 8. Verify: `curl -sf http://127.0.0.1:8000/health`, `/props` shows `n_ctx` 1048576, then one chat request
    ([docs/s1/DEPLOY.md](docs/s1/DEPLOY.md), "Smoke checks").
 9. Flags and environment knobs with defaults and classes: [docs/s1/KNOBS.md](docs/s1/KNOBS.md).
@@ -266,7 +284,7 @@ Choose one brain profile per GPU. Qwen4 can also be started directly with its
 - Two slots give no extra total throughput on these boxes; a second slot is for concurrency only.
 - After a checkpoint rewind the continuation can differ from a fresh prefill at near-tie tokens (same math, different batch
   shape). The restored state is verified; the text is not guaranteed byte-identical.
-- Disk-cache entries are tied to a cache key. Keep v85 storage separate from earlier releases. [docs/s1/DEPLOY.md](docs/s1/DEPLOY.md) has the details.
+- Disk-cache entries are tied to a cache key. Keep v86 storage separate from earlier releases. [docs/s1/DEPLOY.md](docs/s1/DEPLOY.md) has the details.
 - One model load per GPU at a time: a build or a second load next to a loaded 1M model has run the 128 GB box out of memory.
 - Single-user setups; no multi-tenant hardening beyond upstream's.
 - The 524k profile has no v73 measurements; the 780M chat number comes from v77k. See the [v81 validation scope](docs/s1/RELEASE-NOTES.md#v81) for earlier single-slot results.

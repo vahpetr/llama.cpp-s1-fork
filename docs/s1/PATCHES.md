@@ -583,7 +583,7 @@ COMPOSITION risk. Timing comparisons apply only to the measured configurations.
 | 0610 | [Qwen3.8 tail reuse](../../deploy/radiance/qwen38-tail/README.md) | Laboratory experiment only. Cold output hashes changed, so the image keeps the original engine. |
 | v84 setup | `[TAG_S1_RAD_DEFAULT]` 1M Radiance default and explicit alternatives | Deployment only. Compose profiles and dry-run routing. |
 
-## Unreleased RAD1 tests
+## RAD1 text and GGML
 
 | No. | Change | Class and checks |
 |---|---|---|
@@ -608,3 +608,4 @@ COMPOSITION risk. Timing comparisons apply only to the measured configurations.
 | 0630 | `[TAG_RAD1_VOCAB]` [RAD1 vocabulary only](KNOBS.md#rad1-vocabulary-only) | DIAG. Opt-in vocabulary loading through the model API. Matched the Radiance scalar tokenizer on all six vocabularies, 34,300 encodes, 137,200 decodes and the stored template bytes. No inference context. |
 | 0631 | `[TAG_RAD1_M5_GATHER]` [Ten selected Mistral experts](KNOBS.md#rad1-ggml-selected-mistral-experts) | DIAG. CPU and gfx1151 HIP matched the scalar reference on all 12,288 results and intermediate projections and sums per backend at B=1 and 3, including reversed slot order. Fixed routes. [Hardware check](RAD1-BENCHMARKS.md#ten-mistral-experts-on-gfx1151). |
 | 0632 | `[TAG_RAD1_M5_ROUTE]` [Mistral router and indexed MXFP4](KNOBS.md#rad1-ggml-mistral-router) | DIAG. Three token states from the original layer-5 shortcut, ten distinct experts per row and all intermediate projections. [CPU and gfx1151 HIP checks](RAD1-BENCHMARKS.md#per-token-mistral-routing) matched the scalar reference at B=1 and 3. |
+| 0634 | `[TAG_RAD1_V86]` [Image and launchers](KNOBS.md#v86) | Package the explicit chat parser and GGML diagnostics. Standard text profiles retain the direct v85 launch path. [Build and verify](../../deploy/image/README.md#build-and-verify-v86). |

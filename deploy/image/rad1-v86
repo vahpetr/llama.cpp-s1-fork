@@ -1,0 +1,54 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# The regular serve/direct entrypoints are unchanged v85 files.
+set -eu
+root=/opt/rad1
+ld=/opt/radiance/runtime/ld-linux-x86-64.so.2
+libs=/opt/radiance/runtime/lib:/opt/radiance/lib
+export HOME=/tmp TMPDIR=/tmp XDG_CACHE_HOME=/tmp/.cache
+unset LD_LIBRARY_PATH RADIANCE_HOME
+cd /tmp
+usage() {
+    echo 'Usage: /opt/rad1/serve-history PROFILE [--check]' >&2
+    echo '       /opt/rad1/ggml projection|expert [--self-test|--cpu|--plan|--hip-plan|--gpu]' >&2
+    echo '       /opt/rad1/ggml moe|route [--self-test|--cpu|--gpu]' >&2
+    exit 2
+}
+[ "$#" = 1 ] || [ "$#" = 2 ] || usage
+case "${0##*/}" in
+    serve-history)
+        [ "$#" = 1 ] || [ "$2" = --check ] || usage
+        export RADIANCE_HOME="$root/standard:$root/common"
+        case "$1" in
+            mistral5|flashnext|flashnext-fixed|qwen4|qwen4-auto|muse) ;;
+            deepseek41) RADIANCE_HOME="$root/optional/deepseek41:$RADIANCE_HOME:$root/optional/gfx1151" ;;
+            hy41|hy41-dfly) RADIANCE_HOME="$root/optional/hyv4flash:$RADIANCE_HOME:$root/optional/gfx1151" ;;
+            *) usage ;;
+        esac
+        config=$root/profiles/$1.yaml
+        shift
+        exec "$ld" --inhibit-cache --library-path "$libs" "$root/history/bin/radiance" --config "$config" "$@"
+        ;;
+    ggml)
+        case "$1" in
+            expert|moe|route) bin=test-rad1-ggml-expert ;;
+            projection) bin=test-rad1-ggml ;;
+            *) usage ;;
+        esac
+        case "${2---self-test}" in
+            --gpu|--hip-plan) libs="$root/math:$libs"; bin=$bin-hip ;;
+        esac
+        case "$1:${2---self-test}" in
+            moe:--self-test|route:--self-test) set -- "--$1-cpu" ;;
+            moe:--cpu|route:--cpu) set -- "--$1-cpu" /model.rad ;;
+            moe:--gpu|route:--gpu) set -- "--$1-gpu" /model.rad ;;
+            moe:*|route:*) usage ;;
+            *:--self-test) set -- ;;
+            *:--cpu|*:--plan|*:--gpu) set -- "$2" /model.rad ;;
+            *:--hip-plan) set -- --plan /model.rad ;;
+            *) usage ;;
+        esac
+        exec "$ld" --inhibit-cache --library-path "$root/ggml-bin:$libs" "$root/ggml-bin/$bin" "$@"
+        ;;
+    *) usage ;;
+esac

@@ -2,7 +2,7 @@
 name: s1-hy4-1-flash
 services:
   server:
-    image: "${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v85}"
+    image: "${LLAMA_S1_IMAGE:-docker.io/vahpetr/llama-cpp-s1-fork:v86}"
     entrypoint: ["/opt/hy41/llama-server"]
     init: true
     restart: "no"

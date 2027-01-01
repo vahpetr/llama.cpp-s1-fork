@@ -1,4 +1,74 @@
+# Build and verify v86
+
+The [Linux amd64 Dockerfile](flash-next-v86.Dockerfile) keeps the default
+`/app/llama-server` GGUF server, libraries and Web UI from the public,
+digest-pinned v84-long-r1 base. One layer adds the fork's RAD1 programs
+under `/opt/rad1`. The standard `serve` and `direct` programs retain the
+v85 behavior. [Text profiles and GGML tests](../rad1/README.md) run
+separately. The new vocabulary API requires building libllama from this
+checkout. The image does not run RAD1 generation through `llama_decode`.
+
+Use the [build prerequisites](#full-local-build), a fresh checkout and
+an empty work directory outside it. Run from the checkout root in Bash.
+Keep the build, SDK and source paths free of spaces. Use a complete ROCm
+SDK with the gfx1151 math libraries and their license files.
+
+```bash
+set -euo pipefail
+export ROCM_PATH=/absolute/path/to/rocm
+export CMAKE_BUILD_PARALLEL_LEVEL=2
+work=$(mktemp -d)
+recipe=deploy/image
+bash tools/rad1-direct/build-models.sh --verify
+for stage in base relink ggml; do
+  bash "$recipe/build-s1-v85.sh" "$stage" "$PWD" "$ROCM_PATH" "$work"
+done
+LD_LIBRARY_PATH="$ROCM_PATH/lib" python3 -IB tools/rad1-direct/build-chat-history.py "$work/base" "$work/history"
+for dir in base fast aligned history; do
+  (cd "$work/$dir" && sha256sum --strict -c runtime.sha256)
+done
+python3 -IB "$recipe/package-s1-v86.py" stage --fork "$PWD" \
+  --work "$work" --sdk "$ROCM_PATH" --context "$work/context"
+(cd "$work/context/rad1" && sha256sum --strict --quiet -c runtime.sha256)
+docker build --platform linux/amd64 --network=none -f "$recipe/flash-next-v86.Dockerfile" \
+  -t llama-s1:v86-local "$work/context"
+```
+
+The [packager](package-s1-v86.py) uses the existing profile, math and
+license staging code, then adds the opt-in history programs, new GGML
+launcher and [notices](NOTICE-v86.md). Use only trusted build products.
+The [release receipt](runtime-v86.json) records the source and file hashes
+and the original, untagged OCI archive metadata. Add `--check-release`
+to the staging command in a fresh context for exact file comparison.
+Compiler, CPU and build metadata can change local output. BuildKit can
+also serialize the same files into different layers and image history.
+Use the [Docker Hub digest](../../docs/s1/RELEASE-NOTES.md#v86) for pulls.
+
+The following checks use synthetic data without model files, a GPU or
+network access. In this build keep all GGML programs and libraries
+together under `/opt/rad1`. Their operation table differs from v85.
+
+```bash
+offline=(docker run --rm --network none --read-only --user 65532:65532
+  --cap-drop=ALL --security-opt=no-new-privileges
+  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777)
+"${offline[@]}" --entrypoint /opt/rad1/direct llama-s1:v86-local --self-test
+"${offline[@]}" --entrypoint /opt/rad1/serve-history llama-s1:v86-local qwen4 --check
+for graph in projection expert moe route; do
+  "${offline[@]}" --entrypoint /opt/rad1/ggml llama-s1:v86-local "$graph" --self-test
+done
+```
+
+`serve-history` opts into the 0628 parser for nine text profiles.
+The aligned Mistral experiment remains separate. `moe` exercises ten
+preselected Mistral experts. `route` also tests routing. Neither probe
+serves a model. Keep the licenses, notices and import records in
+`/opt/rad1/licenses` with redistributed copies.
+
 # Build and verify v85
+
+Use the [v85 release checkout](https://github.com/vahpetr/llama.cpp-s1-fork/tree/s1-public-b11498-c8bd4e0)
+to reproduce the older GGML operation table and build.
 
 The [v85 Dockerfile](flash-next-v85.Dockerfile) starts from the published
 [Linux amd64 v84-long-r1 image](../../docs/s1/RELEASE-NOTES.md#v84-long-r1)

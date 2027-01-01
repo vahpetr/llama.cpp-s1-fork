@@ -13,7 +13,7 @@ plan() {
     grep -Fq -- "$expected" <<<"$output"
     if [[ $expected == *radiance* ]]; then
         grep -Fq 'qwen3.8-next-flash-uncensored-iqr-v4.rad' <<<"$output"
-        grep -Eq 'llama-cpp-s1-fork:v85$' <<<"$output"
+        grep -Eq 'llama-cpp-s1-fork:v86$' <<<"$output"
     fi
 }
 plan docker-compose.qwen38-context-radiance-uncensored.yml

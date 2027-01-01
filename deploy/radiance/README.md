@@ -18,7 +18,7 @@ They assume access to `/dev/kfd` and `/dev/dri/renderD128` through the same
 supplementary group. Check those permissions first. Other devices, memory
 budgets and all alternative weights require their own validation.
 
-v85 keeps this gateway and its original binaries. Use `LLAMA_S1_LONG_IMAGE`
+v86 keeps this gateway and its original binaries. Use `LLAMA_S1_LONG_IMAGE`
 for the 1M profile or `LLAMA_S1_IMAGE` for the others. The optional
 [isolated text server](../rad1/README.md) has its own profiles and port.
 
@@ -103,7 +103,7 @@ the GGUF profiles if you rely on server-side tools or persistent slots.
 
 The request body limit is 32 MiB. Default timeouts are 10 minutes for
 upstream POST headers and 30 minutes total. For 1M use the long Compose
-file, its unmodified YAML and `v85`. It allows up to 40 and 45
+file, its unmodified YAML and `v86`. It allows up to 40 and 45
 minutes respectively for chat only. Configure client timeouts accordingly.
 DeepSeek and the largest Flash-Next weights can read heavily from disk.
 A warm prefix hit and a cold request can take very different times.
