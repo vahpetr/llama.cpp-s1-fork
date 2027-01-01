@@ -542,6 +542,12 @@ add_executable(test-rad1 test-rad1.cpp rad1-catalog.cpp)
 target_compile_features(test-rad1 PRIVATE cxx_std_17)
 llama_test(test-rad1)
 
+# [TAG_RAD1_LOADER] Exercise the public C API and the model loader.
+add_executable(test-rad1-loader test-rad1-loader.cpp)
+target_link_libraries(test-rad1-loader PRIVATE llama)
+target_compile_features(test-rad1-loader PRIVATE cxx_std_17)
+llama_test(test-rad1-loader)
+
 # [TAG_RAD1_TEXT] Plain-text BPE probes. The CTest uses synthetic vocabularies.
 add_executable(test-rad1-text test-rad1-text.cpp rad1-catalog.cpp rad1-text.cpp
     rad1-text/tokenizer.cpp rad1-text/tokenizer_bpe.cpp rad1-text/tokenizer_nfc.cpp

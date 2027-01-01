@@ -537,6 +537,70 @@ extern "C" {
               struct llama_model_params   params),
             "use llama_model_load_from_file instead");
 
+    // [TAG_RAD1_LOADER] Read-only RAD1 v2 catalog. Opening validates the front
+    // tables without loading any weights or initializing a backend. This is
+    // not a llama_model and cannot be passed to llama_init_from_model.
+    // Indices follow file order. Pointers returned in views stay valid until
+    // llama_rad1_free. Queries return false for a null argument or bad index.
+    struct llama_rad1_catalog;
+
+    struct llama_rad1_info {
+        const char * architecture;
+        const char * chat_template;
+        size_t n_metadata, n_tensors, n_tokens, n_merges, n_steps;
+        llama_token bos, eos, eot, pad, unk, sep;
+        bool add_bos, add_eos, ignore_merges;
+    };
+
+    // A key can occur once per wire type. Only the indicated value is valid.
+    struct llama_rad1_metadata {
+        const char * key;
+        uint32_t type; // 1 = integer, 2 = text, 100 = real
+        int64_t integer;
+        const char * text;
+        double real;
+    };
+
+    struct llama_rad1_tensor {
+        const char * name;
+        const char * scheme;
+        const char * transform;
+        const char * quant;
+        const char * options;
+        int32_t layer, expert, slot;
+        uint32_t encoding;
+        size_t n_dims, n_planes;
+        const uint64_t * shape; // RAD1 order, last dimension contiguous
+    };
+
+    struct llama_rad1_plane {
+        const char * role;
+        uint32_t dtype, kind; // RAD1 wire IDs, not ggml_type
+        uint64_t block_rows, block_cols, table_rows, table_cols;
+        uint64_t offset, bytes; // absolute byte offset and byte length
+    };
+
+    struct llama_rad1_step {
+        uint32_t kind, flags;
+        const char * arg0;
+        const char * arg1;
+        int64_t iarg;
+    };
+
+    LLAMA_API struct llama_rad1_catalog * llama_rad1_open(const char * path); // NULL on error
+    LLAMA_API void llama_rad1_free(struct llama_rad1_catalog * catalog);
+    LLAMA_API bool llama_rad1_get_info(const struct llama_rad1_catalog * catalog, struct llama_rad1_info * out);
+    LLAMA_API bool llama_rad1_get_metadata(const struct llama_rad1_catalog * catalog, size_t i, struct llama_rad1_metadata * out);
+    LLAMA_API bool llama_rad1_get_tensor(const struct llama_rad1_catalog * catalog, size_t i, struct llama_rad1_tensor * out);
+    LLAMA_API bool llama_rad1_get_plane(const struct llama_rad1_catalog * catalog, size_t tensor, size_t plane, struct llama_rad1_plane * out);
+    LLAMA_API bool llama_rad1_get_token(const struct llama_rad1_catalog * catalog, size_t i, const char ** spelling, uint8_t * type);
+    LLAMA_API bool llama_rad1_get_merge(const struct llama_rad1_catalog * catalog, size_t i, uint32_t * left, uint32_t * right);
+    LLAMA_API bool llama_rad1_get_step(const struct llama_rad1_catalog * catalog, size_t i, struct llama_rad1_step * out);
+    // Read from one byte to 128 MiB from a single plane in canonical
+    // order. Offset is relative to that plane. Serialize reads per catalog.
+    LLAMA_API bool llama_rad1_read(struct llama_rad1_catalog * catalog, size_t tensor, size_t plane,
+                                  uint64_t offset, void * dst, size_t bytes);
+
     // Load a model from a file
     // If the file is split into multiple parts, the file name must follow this pattern: <name>-%05d-of-%05d.gguf
     // If the split file name does not follow this pattern, use llama_model_load_from_splits

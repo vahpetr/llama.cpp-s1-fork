@@ -37,6 +37,8 @@ add_library(llama
             llama-mmap.cpp
             llama-muse-slot.cpp
             llama-model-loader.cpp
+            llama-rad1.cpp
+            rad1-catalog.cpp
             llama-model-saver.cpp
             llama-model.cpp
             llama-quant.cpp

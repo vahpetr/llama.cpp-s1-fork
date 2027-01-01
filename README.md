@@ -40,6 +40,10 @@ input tokens, median CPU time to parse a tool reply fell from 10.75 to 9.65 ms
 on Flash-Next and from 12.51 to 11.32 ms on Qwen4. The [100 paired trials](docs/s1/RAD1-BENCHMARKS.md#chat-parsing-on-the-cpu)
 measured parsing alone. The published v85 images and launch defaults are unchanged.
 
+The [libllama catalog API](docs/s1/KNOBS.md#rad1-catalog-api) reads metadata,
+vocabulary entries and bounded slices of the original RAD1 weight planes
+for all six checkpoints without allocating a model on the GPU.
+
 ## RAD1 performance on gfx1151
 
 These [December 2026 measurements](docs/s1/RAD1-BENCHMARKS.md) used the fork's

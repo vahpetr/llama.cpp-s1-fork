@@ -1,4 +1,5 @@
 #include "llama-model-loader.h"
+#include "llama-rad1.h"
 
 #include "ggml-alloc.h"
 #include "ggml.h"
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
@@ -529,6 +531,27 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_key_or_arr<std::array<float,    512>>(enum llm_kv kid, std::array<float,    512> & result, uint32_t n, bool required);
 
 
+// [TAG_RAD1_LOADER] Select by magic, never by extension. Check and parse
+// the same open handle. A damaged RAD1 must never retry as GGUF.
+static gguf_context * load_model_header(const char * path, gguf_init_params params, bool split) {
+    std::unique_ptr<FILE, int (*)(FILE *)> file(ggml_fopen(path, "rb"), std::fclose);
+    if (!file) {
+        throw std::runtime_error(format("failed to open model '%s': %s", path, strerror(errno)));
+    }
+    if (llama_rad1_signature(file.get())) {
+        if (split) {
+            throw std::runtime_error("RAD1 does not support split loading");
+        }
+        try {
+            llama_rad1_validate(file.get());
+        } catch (const std::exception & e) {
+            throw std::runtime_error(std::string("invalid RAD1: ") + e.what());
+        }
+        throw std::runtime_error("RAD1 v2 inference is not implemented, use llama_rad1_open for the catalog");
+    }
+    return gguf_init_from_file_ptr(file.get(), params);
+}
+
 llama_model_loader::llama_model_loader(
         struct gguf_context * meta,
         llama_model_set_tensor_data_t set_tensor_data,
@@ -567,7 +590,7 @@ llama_model_loader::llama_model_loader(
             /*.ctx      = */ &ctx,
         };
 
-        metadata_ptr.reset(gguf_init_from_file(fname.c_str(), params));
+        metadata_ptr.reset(load_model_header(fname.c_str(), params, !splits.empty()));
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
             throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
@@ -627,7 +650,7 @@ llama_model_loader::llama_model_loader(
                     /*.no_alloc = */ true,
                     /*.ctx      = */ &ctx,
                 };
-                gguf_context_ptr ctx_gguf { gguf_init_from_file(fname_split, split_params) };
+                gguf_context_ptr ctx_gguf { load_model_header(fname_split, split_params, true) };
                 if (!ctx_gguf) {
                     throw std::runtime_error(format("%s: failed to load GGUF split from %s", __func__, fname_split));
                 }
@@ -679,6 +702,9 @@ llama_model_loader::llama_model_loader(
             /*.ctx      = */ &ctx,
         };
 
+        if (llama_rad1_signature(file)) {
+            throw std::runtime_error("RAD1 FILE* loading is unsupported, use llama_rad1_open with a path");
+        }
         metadata_ptr.reset(gguf_init_from_file_ptr(file, params));
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {

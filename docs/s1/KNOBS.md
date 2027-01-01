@@ -918,6 +918,38 @@ original prefix check. Oversized input is rejected before 32-bit offsets
 can wrap. Empty native tokenization cannot turn into a BOS-only request.
 No model inference, scheduler or HTTP timing is covered by this check.
 
+## RAD1 catalog API
+
+`[TAG_RAD1_LOADER]` DIAG 0629. The [public C API](../../include/llama.h)
+recognizes RAD1 by its magic bytes. Use `llama_rad1_open(path)` on a
+single local RAD1 v2 file. It validates the catalog without uploading
+weights or initializing a backend. Inspect the returned catalog through
+`llama_rad1_get_info` and the indexed metadata, tensor, plane, token, merge
+and tokenizer-step queries. Views borrow storage until `llama_rad1_free`.
+Shape and dtype describe the file layout. Plane offsets are absolute.
+For `llama_rad1_read`, supply a **plane-relative** offset and a length
+from 1 byte to 128 MiB. Serialize reads on the same catalog.
+
+This handle has no inference context. The model loader rejects RAD1
+inference and reports malformed RAD1 without retrying as GGUF.
+The [loader test](../../tests/test-rad1-loader.cpp) exercises valid and
+malformed inputs and checks real checkpoint tables when given paths.
+
+```bash
+cmake -S . -B build-cpu -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_COMMON=ON \
+    -DLLAMA_BUILD_TESTS=ON -DGGML_HIP=OFF -DGGML_VULKAN=OFF
+cmake --build build-cpu --target test-rad1-loader test-rad1 test-gguf
+ctest --test-dir build-cpu -R '^(test-rad1(-loader)?|test-gguf)$' --output-on-failure
+build-cpu/bin/test-rad1-loader "$MODEL"
+python3 -IB tests/rad1-reference.py --check build-cpu/bin/test-rad1 "$MODEL"
+```
+
+The [independent Python comparison](../../tests/rad1-reference.py)
+matched 3,170,605 rows from the shared reader's diagnostic dump across
+[six checkpoints](../../deploy/rad1/MODELS.sha256). The dump includes
+sampled plane data. This checks catalog structure and selected bytes.
+Verify each complete file against its checksum before use.
+
 ## v85
 
 `[TAG_S1_RAD_V85]` · 0626. The default 1M gateway still uses
