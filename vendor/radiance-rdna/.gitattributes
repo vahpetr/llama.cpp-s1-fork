@@ -1,0 +1,12 @@
+# Preserve upstream bytes from 9de96b5f.
+extra/libr4d/r4d_ar_arc.h whitespace=-blank-at-eof
+extra/libr4d/r4d_fused_quant.hip whitespace=-blank-at-eof
+extra/libr4d/r4d_gdn_chunk_scan_k128_v128_c64_bf16.hip whitespace=-blank-at-eof
+extra/libr4d/r4d_gdn_kkt_solve_k128_c64_bf16.hip whitespace=-blank-at-eof
+extra/libr4d/r4d_gemm_fp8a8.hip whitespace=-blank-at-eof
+extra/libr4d/r4d_gemm_i8a8.hip whitespace=-blank-at-eof
+extra/libr4d/r4d_gemm_w2a8_nt.hip whitespace=-blank-at-eof
+extra/libr4d/r4d_gemm_w4a8_prefill.hip whitespace=-blank-at-eof
+extra/libr4d/r4d_hc_bf16_tiled.hip whitespace=-blank-at-eof
+extra/libr4d/r4d_qsa_score_bf16.hip whitespace=-blank-at-eof
+extra/libr4d/r4d_upscaler.hip whitespace=-blank-at-eof
