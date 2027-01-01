@@ -596,6 +596,8 @@ extern "C" {
         GGML_OP_GLU,
         GGML_OP_RAD1_MX4_MUL_MAT, // [TAG_RAD1_MX4] append, preserving all earlier op IDs
         GGML_OP_RAD1_M5_GATHER,   // [TAG_RAD1_M5_GATHER] ordered top-10 latent reduction
+        GGML_OP_RAD1_M5_ROUTE,    // [TAG_RAD1_M5_ROUTE] BF16 shortcut to top-10
+        GGML_OP_RAD1_MX4_MUL_MAT_ID,
 
         GGML_OP_COUNT,
     };
@@ -1470,6 +1472,32 @@ extern "C" {
             struct ggml_tensor  * codes,
             struct ggml_tensor  * scales,
             struct ggml_tensor  * x);
+
+    // [TAG_RAD1_M5_ROUTE] Mistral 5 Nano, B=1..8. BF16 shortcut [3072,B],
+    // BF16 gate [3072,512], F32 correction [512]. Returns one contiguous
+    // F32 buffer containing weights [10,B], IDs [10,B] (integers 0..511,
+    // represented exactly), and unrounded logits [512,B], in that order.
+    // Rank by sigmoid(logit)+correction, break ties towards smaller IDs.
+    // Nonfinite logits or ranks give IDs -1 and NaN weights for that row.
+    GGML_API struct ggml_tensor * ggml_rad1_m5_route(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * shortcut,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * correction);
+
+    // Per-token expert selection, same packing and rounding as RAD1_MX4_MUL_MAT.
+    // Contiguous codes [K/2,N,P], scales [K/32,N,P], 1..512 resident experts.
+    // F32 x [768,B] on up and [4096,B,10] on down, F32 IDs [10,B],
+    // I32 mapping [512] from global ID to bank index (negative = absent).
+    // Returns F32 [N,B,10]. Invalid ID or missing bank writes NaN to the
+    // affected slot. Both builders return NULL on unsupported shapes.
+    GGML_API struct ggml_tensor * ggml_rad1_mx4_mul_mat_id(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * codes,
+            struct ggml_tensor  * scales,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * mapping);
 
     // [TAG_RAD1_M5_GATHER] Ten Mistral 5 Nano down projections in router slot
     // order. F32 weights [10,B] and BF16-rounded F32 rows [768,B], B = 1..16.

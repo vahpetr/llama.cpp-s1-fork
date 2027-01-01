@@ -1,5 +1,5 @@
 // [TAG_RAD1_EXPERT] One expert, direct and automatically scheduled.
-// CTest uses synthetic CPU fixtures. Only --gpu in the HIP target opens a device.
+// CTest uses synthetic CPU fixtures. Only explicit GPU modes in the HIP target open a device.
 #include "../src/models/rad1-mistral5-expert.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
@@ -101,13 +101,10 @@ void check_activation(ggml_backend_t be, const row & table, bool split) {
     }
 }
 
-matrices load_expert(const char * path, int id = 0) {
+matrices load_planes(const rad1_reader * file, int id) {
     matrices w{};
-    if (path) {
-        std::ifstream input(path, std::ios::binary);
-        require(input.good(), "cannot open RAD1 model");
-        const rad1_reader reader(input, "mistrallarge5");
-        rad1_m5::gpu_pattern(reader);
+    if (file) {
+        const auto & reader = *file;
         for (size_t i = 0; i < w.size(); ++i) {
             const string name = (i ? "blk.5.ffn_down_exps." : "blk.5.ffn_gate_up_exps.") +
                                 std::to_string(id) + ".weight";
@@ -135,6 +132,17 @@ matrices load_expert(const char * path, int id = 0) {
         }
     }
     return w;
+}
+
+matrices load_expert(const char * path, int id = 0) {
+    if (!path) {
+        return load_planes(nullptr, id);
+    }
+    std::ifstream input(path, std::ios::binary);
+    require(input.good(), "cannot open RAD1 model");
+    const rad1_reader reader(input, "mistrallarge5");
+    rad1_m5::gpu_pattern(reader);
+    return load_planes(&reader, id);
 }
 
 struct resident {
@@ -533,12 +541,373 @@ void run_selected(const string & mode, const char * path, bool report) {
     }
 }
 
+// [TAG_RAD1_M5_ROUTE] A bounded layer-5 slice. The host oracle prepares
+// the union of resident experts before execution. No ID or score leaves
+// the backend between the router, the two projections and the gather.
+constexpr size_t routed_cap = 160u << 20;
+using bf_row = std::vector<uint16_t>;
+
+void append(row & out, const row & values) {
+    out.insert(out.end(), values.begin(), values.end());
+}
+
+float decode(uint16_t word) {
+    uint32_t u = uint32_t(word) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+struct routes {
+    row logits, ids, weights;
+    std::vector<int> resident_ids;
+    std::array<int32_t, 512> mapping{};
+    bf_row gate, shortcut;
+    row correction, latent;
+    std::vector<matrices> planes;
+
+    void reference() {
+        for (int b = 0; b < 3; ++b) {
+            std::array<int, 512> order{}, precise{};
+            row score(512), rank(512);
+            std::array<double, 512> high{};
+            for (int i = 0; i < 512; ++i) {
+                // Independently emulate the BF16x8 lane partition, rounding
+                // each accumulation from double. Also route the FP64 dot.
+                double total = 0;
+                float wave[32] = {};
+                for (int lane = 0; lane < 32; ++lane) {
+                    for (int tile = 0; tile < 12; ++tile) {
+                        for (int j = 0; j < 8; ++j) {
+                            const int k = tile*256 + lane*8 + j;
+                            const double term = double(decode(gate[i*3072+k]))*decode(shortcut[b*3072+k]);
+                            wave[lane] = float(wave[lane] + term);
+                            total += term;
+                        }
+                    }
+                }
+                for (int n = 16; n; n /= 2) {
+                    for (int j = 0; j < n; ++j) {
+                        wave[j] = float(double(wave[2*j]) + wave[2*j+1]);
+                    }
+                }
+                logits.push_back(wave[0]);
+                score[i] = 1.f/(1.f + float(std::exp(-double(wave[0]))));
+                rank[i] = score[i] + correction[i];
+                high[i] = 1.0/(1.0 + std::exp(-total)) + correction[i];
+                require(std::isfinite(rank[i]) && std::isfinite(high[i]), "non-finite gate");
+                order[i] = precise[i] = i;
+            }
+            std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return rank[i] > rank[j]; });
+            std::stable_sort(precise.begin(), precise.end(), [&](int i, int j) { return high[i] > high[j]; });
+            float sum = 0;
+            for (int j = 0; j < 10; ++j) {
+                require(order[j] == precise[j], "FP64 route differs at row "+std::to_string(b)+" slot "+std::to_string(j));
+                ids.push_back(float(order[j]));
+                resident_ids.push_back(order[j]);
+                sum += score[order[j]];
+            }
+            for (int j = 0; j < 10; ++j) {
+                weights.push_back(score[order[j]] * (3.16f / (sum + 1e-20f)));
+            }
+            for (int previous = 0; previous < b; ++previous) {
+                require(!std::equal(ids.begin()+10*b, ids.end(), ids.begin()+10*previous), "identical route rows");
+            }
+        }
+        // Deliberately permute the bank. Slot, logical ID and plane index
+        // must not be interchangeable even when two rows select the same ID.
+        std::sort(resident_ids.rbegin(), resident_ids.rend());
+        resident_ids.erase(std::unique(resident_ids.begin(), resident_ids.end()), resident_ids.end());
+        require(resident_ids.size() > 10 && resident_ids.size() <= 30, "degenerate route set");
+        mapping.fill(-1);
+        for (size_t i = 0; i < resident_ids.size(); ++i) {
+            mapping[resident_ids[i]] = int32_t(i);
+        }
+    }
+
+    explicit routes(const char * path) : gate(512*3072), correction(512) {
+        if (path) {
+            std::ifstream input(path, std::ios::binary);
+            require(input.good(), "cannot open RAD1 model");
+            const rad1_reader reader(input, "mistrallarge5");
+            rad1_m5::gpu_pattern(reader);
+            const string name = "blk.5.glm_router";
+            const auto load = [&](const string & suffix, rad1_m5::encoding enc, size_t k, void * dst, size_t bytes) {
+                rad1_m5::gpu_validate(reader, name+suffix, enc, 512, k);
+                const auto matrix = reader.load(name+suffix);
+                require(matrix.planes[0].data.size() == bytes, "route plane size");
+                std::memcpy(dst, matrix.planes[0].data.data(), bytes);
+            };
+            load(".weight", rad1_m5::encoding::bf16, 3072, gate.data(), gate.size()*sizeof(uint16_t));
+            load(".correction", rad1_m5::encoding::f32, 0, correction.data(), correction.size()*sizeof(float));
+            {
+                rad1_m5::session prefix(reader, 3, false, rad1_m5::trunk_cache::all_fwht);
+                for (uint32_t token : {1u, 42u, 12345u}) {
+                    const auto step = prefix.step(token, false);
+                    require(step.trace.size() == 3, "missing prefix trace");
+                    row x, z;
+                    rad1_m5::route_inputs(reader, step.trace.back().streams, x, z);
+                    for (float v : x) {
+                        require(std::isfinite(v) && !(bits(v) & 0xffffu), "invalid shortcut");
+                        shortcut.push_back(uint16_t(bits(v) >> 16));
+                    }
+                    append(latent, z);
+                }
+            }
+            reference();
+            for (int id : resident_ids) {
+                planes.push_back(load_planes(&reader, id));
+            }
+        } else {
+            uint32_t seed = 41;
+            const auto sample = [&]() {
+                seed = seed*1664525u + 1013904223u;
+                return float(int(seed >> 24)-128)/128;
+            };
+            for (auto & w : gate) { w = uint16_t(bits(sample()/32) >> 16); }
+            for (auto & v : correction) { v = sample()/8; }
+            for (int j = 0; j < 3*3072; ++j) { shortcut.push_back(uint16_t(bits(sample()) >> 16)); }
+            for (int j = 0; j < 3*768; ++j) { latent.push_back(sample()); }
+            reference();
+            for (int id : resident_ids) {
+                planes.push_back(load_planes(nullptr, id));
+            }
+        }
+    }
+};
+
+struct routed_reference {
+    row route, up, activated, down, partial, output;
+
+    routed_reference(const routes & r, const row & table, int batch) {
+        row ew(r.weights.begin(), r.weights.begin()+10*batch);
+        route = ew;
+        route.insert(route.end(), r.ids.begin(), r.ids.begin()+10*batch);
+        route.insert(route.end(), r.logits.begin(), r.logits.begin()+512*batch);
+        projections rows;
+        for (int slot = 0; slot < 10; ++slot) {
+            for (int b = 0; b < batch; ++b) {
+                const int id = int(r.ids[b*10+slot]);
+                const auto & e = r.planes.at(r.mapping.at(id));
+                const row x(r.latent.begin()+b*768, r.latent.begin()+(b+1)*768);
+                auto hidden = rad1_m5::mx4_reference(x, e[0]);
+                append(up, hidden);
+                for (auto & v : hidden) {
+                    require(std::isfinite(v) && !(bits(v) & 0xffffu), "invalid routed up");
+                    v = table[65536+(bits(v) >> 16)];
+                }
+                append(activated, hidden);
+                append(rows[slot], rad1_m5::mx4_reference(hidden, e[1]));
+            }
+            append(down, rows[slot]);
+        }
+        const reduction sum(rows, ew);
+        partial = sum.partial;
+        output = sum.sum;
+        require(std::any_of(output.begin(), output.end(), [](float v) { return v != 0; }), "trivial routed sum");
+    }
+};
+
+struct route_bank {
+    ggml_context_ptr ctx = context();
+    ggml_backend_buffer_ptr buffer;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * correction = nullptr;
+    ggml_tensor * mapping = nullptr;
+    m5::mx4_planes planes[2]{};
+
+    route_bank(ggml_backend_t be, const routes & r) {
+        const int64_t n = r.planes.size();
+        gate = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_BF16, 3072, 512);
+        correction = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 512);
+        mapping = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 512);
+        for (int i = 0; i < 2; ++i) {
+            const auto & w = r.planes[0][i];
+            planes[i].codes  = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_I8, w.cols/2,  w.rows, n);
+            planes[i].scales = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_I8, w.cols/32, w.rows, n);
+        }
+        buffer.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
+        require(buffer && ggml_backend_buffer_get_size(buffer.get()) <= routed_cap, "route bank allocation");
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(gate, r.gate.data(), 0, ggml_nbytes(gate));
+        ggml_backend_tensor_set(correction, r.correction.data(), 0, ggml_nbytes(correction));
+        ggml_backend_tensor_set(mapping, r.mapping.data(), 0, ggml_nbytes(mapping));
+        for (size_t j = 0; j < r.planes.size(); ++j) {
+            for (int i = 0; i < 2; ++i) {
+                const auto & w = r.planes[j][i].planes;
+                ggml_backend_tensor_set(planes[i].codes, w[0].data.data(), j*w[0].data.size(), w[0].data.size());
+                ggml_backend_tensor_set(planes[i].scales, w[1].data.data(), j*w[1].data.size(), w[1].data.size());
+            }
+        }
+    }
+};
+
+// A corrected tie must switch the winning ID without increasing its weight.
+// Bad IDs and missing planes must leave a visible error, never a zero expert.
+void route_controls(ggml_backend_t be, const route_bank & bank) {
+    const auto ctx = context(20, 64);
+    auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_BF16, 3072, 1);
+    auto * bias = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 512);
+    auto * bad = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_BF16, 3072, 9);
+    auto * map = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 512);
+    auto * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 10);
+    auto * z = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 768);
+    const auto & p = bank.planes[0];
+    require(!ggml_rad1_m5_route(ctx.get(), bad, bank.gate, bias) &&
+            !ggml_rad1_m5_route(ctx.get(), x, bank.gate, map) &&
+            !ggml_rad1_mx4_mul_mat_id(ctx.get(), p.codes, p.scales, z, ids, bias), "route shape guard");
+    auto * route = ggml_rad1_m5_route(ctx.get(), x, bank.gate, bias);
+    auto * up = ggml_rad1_mx4_mul_mat_id(ctx.get(), p.codes, p.scales, z, ids, map);
+    require(route && up, "route controls");
+    auto * g1 = graph_for(ctx.get(), be, route, 1, 64);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
+    require(buffer && ggml_backend_buffer_get_size(buffer.get()) <= graph_cap, "control allocation");
+    const bf_row zeros(3072);
+    row bias_values(512), result(532);
+    ggml_backend_tensor_set(x, zeros.data(), 0, ggml_nbytes(x));
+    for (int pass = 0; pass < 3; ++pass) {
+        bias_values[511] = pass == 2 ? INFINITY : float(pass)/4;
+        ggml_backend_tensor_set(bias, bias_values.data(), 0, ggml_nbytes(bias));
+        require(ggml_backend_graph_compute(be, g1) == GGML_STATUS_SUCCESS, "router control compute");
+        ggml_backend_tensor_get(route, result.data(), 0, ggml_nbytes(route));
+        for (int j = 0; j < 10; ++j) {
+            if (pass == 2) {
+                require(result[j+10] == -1 && std::isnan(result[j]), "invalid rank accepted");
+            } else {
+                const float id = pass ? (j ? j-1 : 511) : j;
+                require(result[j+10] == id && result[j] == .5f*(3.16f/5.f), "biased weight or unstable tie");
+            }
+        }
+    }
+    const row invalid = {-1, 512, INFINITY, -INFINITY, NAN, 0.5f, 0, 1, 2, 511};
+    std::array<int32_t, 512> mapping{};
+    mapping.fill(-1);
+    mapping[1] = int32_t(p.codes->ne[2]);
+    mapping[2] = INT32_MAX;
+    mapping[511] = 0;
+    const row zero(768);
+    ggml_backend_tensor_set(z, zero.data(), 0, ggml_nbytes(z));
+    ggml_backend_tensor_set(ids, invalid.data(), 0, ggml_nbytes(ids));
+    ggml_backend_tensor_set(map, mapping.data(), 0, ggml_nbytes(map));
+    ggml_graph_clear(g1);
+    ggml_build_forward_expand(g1, up);
+    require(ggml_backend_graph_compute(be, g1) == GGML_STATUS_SUCCESS, "invalid-index compute");
+    result.resize(10*4096);
+    ggml_backend_tensor_get(up, result.data(), 0, ggml_nbytes(up));
+    for (size_t i = 0; i < result.size(); ++i) {
+        require(i < 9*4096 ? std::isnan(result[i]) : result[i] == 0, "missing or invalid expert not detected");
+    }
+}
+
+size_t check_route(ggml_backend_t be, ggml_backend_t cpu, const route_bank & bank, const routes & r,
+                   const routed_reference & ref, int batch, bool scheduled) {
+    const auto ctx = context(48, 64);
+    auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_BF16, 3072, batch);
+    auto * z = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 768, batch);
+    ggml_set_input(x);
+    ggml_set_input(z);
+    const auto g = m5::build_routed(ctx.get(), x, bank.gate, bank.correction, z, bank.planes[0], bank.planes[1], bank.mapping);
+    require(g.sum && g.sum->src[3], "routed graph");
+    for (auto * t : {g.route, g.up, g.activated, g.down, g.sum->src[3]}) {
+        ggml_set_output(t);
+    }
+    auto * graph = graph_for(ctx.get(), be, g.sum, 26, 64);
+    ggml_backend_sched_ptr sched;
+    ggml_backend_buffer_ptr buffer;
+    size_t bytes = ggml_backend_buffer_get_size(bank.buffer.get());
+    if (scheduled) {
+        ggml_backend_t backends[] = {be,cpu};
+        sched.reset(ggml_backend_sched_new(backends, nullptr, be == cpu ? 1 : 2, 128, false, false));
+        require(sched && ggml_backend_sched_alloc_graph(sched.get(), graph), "routed scheduler allocation");
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            require(ggml_backend_sched_get_tensor_backend(sched.get(), ggml_graph_node(graph,i)) == be,
+                    "routed graph backend fallback at "+std::to_string(i));
+        }
+        bytes += ggml_backend_sched_get_buffer_size(sched.get(), be);
+        if (be != cpu) {
+            bytes += ggml_backend_sched_get_buffer_size(sched.get(), cpu);
+        }
+    } else {
+        buffer.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), be));
+        require(buffer != nullptr, "routed direct allocation");
+        bytes += ggml_backend_buffer_get_size(buffer.get());
+    }
+    require(bytes <= routed_cap, "routed graph storage cap");
+    ggml_backend_tensor_set(x, r.shortcut.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(z, r.latent.data(), 0, ggml_nbytes(z));
+    const auto rc = scheduled ? ggml_backend_sched_graph_compute(sched.get(), graph) : ggml_backend_graph_compute(be, graph);
+    require(rc == GGML_STATUS_SUCCESS, "routed graph compute");
+    compare_tensor(g.route, ref.route, "route [weights,ids,logits]");
+    compare_tensor(g.up, ref.up, "routed up");
+    compare_tensor(g.activated, ref.activated, "routed activation");
+    compare_tensor(g.down, ref.down, "routed down");
+    compare_tensor(g.sum->src[3], ref.partial, "routed partial");
+    compare_tensor(g.sum, ref.output, "routed output");
+    return bytes;
+}
+
+void run_routed(const string & mode, const char * path, bool report) {
+    const routes r(path);
+    ggml_backend_ptr cpu(ggml_backend_cpu_init()), gpu;
+    require(cpu != nullptr, "CPU initialization");
+    ggml_backend_cpu_set_n_threads(cpu.get(), 2);
+#ifdef RAD1_M5_HIP
+    if (mode == "gpu") {
+        require(ggml_backend_cuda_get_device_count() == 1, "expected exactly one visible device");
+        gpu.reset(ggml_backend_cuda_init(0));
+        require(gpu && ggml_backend_is_cuda(gpu.get()), "HIP initialization");
+    }
+#endif
+    const auto be = gpu ? gpu.get() : cpu.get();
+    const auto table = rad1_m5::gpu_activation_table();
+    const route_bank bank(be, r);
+    route_controls(be, bank);
+    uint64_t hash = 14695981039346656037ull;
+    size_t peak = 0, outputs = 0, rows = 0, cases = 0;
+    for (int batch : {1, 3}) {
+        const routed_reference ref(r, table, batch);
+        for (const row * values : {&ref.route, &ref.up, &ref.activated, &ref.down, &ref.partial, &ref.output}) {
+            for (float v : *values) {
+                for (int shift = 0; shift < 32; shift += 8) {
+                    hash = (hash ^ uint8_t(bits(v) >> shift))*1099511628211ull;
+                }
+            }
+        }
+        for (bool scheduled : {false,true}) {
+            peak = std::max(peak, check_route(be, cpu.get(), bank, r, ref, batch, scheduled));
+            outputs += ref.output.size();
+            rows += batch;
+        }
+        ++cases;
+    }
+    if (report) {
+        const auto bytes = weight_bytes*r.planes.size() + ggml_nbytes(bank.gate) + ggml_nbytes(bank.correction);
+        std::cout << "rad1_ggml={\"status\":\"ok\",\"mode\":\"" << mode << "\",\"backend\":\""
+                  << (gpu ? "gfx1151" : "cpu") << "\",\"model\":\"mistral5\",\"op\":\"M5_MX4_ROUTED\""
+                  << ",\"layer\":5,\"real\":" << (path ? "true" : "false") << ",\"resident_ids\":[";
+        for (size_t j = 0; j < r.resident_ids.size(); ++j) { std::cout << (j ? "," : "") << r.resident_ids[j]; }
+        std::cout << "],\"weights_bytes\":" << bytes << ",\"graph_cap_bytes\":" << routed_cap
+                  << ",\"graph_peak_bytes\":" << peak << ",\"direct\":" << cases << ",\"scheduled\":" << cases
+                  << ",\"outputs\":" << outputs << ",\"partial\":" << outputs << ",\"down\":" << 10*outputs
+                  << ",\"up\":" << rows*10*4096 << ",\"activated\":" << rows*10*4096
+                  << ",\"logits\":" << rows*512 << ",\"route_ids\":" << rows*10 << ",\"route_weights\":" << rows*10
+                  << ",\"hash\":\"" << std::hex << std::setw(16) << std::setfill('0') << hash << "\"}\n";
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) try {
     if (argc == 1) {
         run("cpu", nullptr);
         run_selected("cpu", nullptr, false);
+        run_routed("cpu", nullptr, false);
+    } else if ((argc == 2 || argc == 3) && (string(argv[1]) == "--route-cpu"
+#ifdef RAD1_M5_HIP
+               || string(argv[1]) == "--route-gpu"
+#endif
+               )) {
+        run_routed(argv[1]+8, argc == 3 ? argv[2] : nullptr, true);
     } else if ((argc == 2 || argc == 3) && (string(argv[1]) == "--moe-cpu"
 #ifdef RAD1_M5_HIP
                || string(argv[1]) == "--moe-gpu"
@@ -552,7 +921,7 @@ int main(int argc, char ** argv) try {
                              )) {
         run(argv[1]+2, argv[2]);
     } else {
-        throw std::invalid_argument("expected --plan/--cpu MODEL or --moe-cpu [MODEL] (HIP also accepts --gpu/--moe-gpu)");
+        throw std::invalid_argument("expected --plan/--cpu MODEL or --moe-cpu/--route-cpu [MODEL] (HIP also accepts --gpu/--moe-gpu/--route-gpu)");
     }
     return 0;
 } catch (const std::exception & e) {

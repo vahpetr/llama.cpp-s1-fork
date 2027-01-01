@@ -974,6 +974,15 @@ void contract(const rad1_reader & f) {
 } // namespace
 
 #ifdef RAD1_M5_GGML
+// [TAG_RAD1_M5_ROUTE] Reuse the pre-attention reader and FWHT projection
+// that feed the first MoE layer in block::step, before the streams change.
+void route_inputs(const rad1_reader & reader, const row & incoming, row & shortcut, row & latent) {
+    require(incoming.size() == wide, "route input shape");
+    weights w{reader,false,trunk_cache::none,false,nullptr,{}};
+    shortcut = w.read("blk.5.route_read", incoming);
+    latent = w.linear("blk.5.ffn_latent_in", shortcut, 768);
+}
+
 row mx4_reference(const row & x, const rad1_matrix & w) {
     require(w.cols == x.size() && w.cols % 32 == 0 && w.planes.size() == 2 &&
             w.planes[0].data.size() == w.rows*w.cols/2 && w.planes[1].data.size() == w.rows*w.cols/32,

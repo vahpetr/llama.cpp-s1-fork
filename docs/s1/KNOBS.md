@@ -669,7 +669,8 @@ HTTP latency unverified. No service or deployment defaults change.
 adds one Mistral 5 Nano expert projection to a GGML graph. Existing op
 IDs stay fixed. No loader, model graph or service selects it by default.
 In 0622 this op took ID 106 and raised `GGML_OP_COUNT` to 107.
-[0631](#rad1-ggml-selected-mistral-experts) adds one more op. Build the GGML
+[0631](#rad1-ggml-selected-mistral-experts) and [0632](#rad1-ggml-mistral-router)
+append three more operations. Build the GGML
 libraries and any op tables together. RPC patch marker 6 does not exclude
 older peers. Keep this op local to matching backends.
 
@@ -1008,7 +1009,7 @@ builds ten [0623 experts](#rad1-ggml-selected-expert) on one input and
 reduces their outputs in slot order. All rows use the same ten distinct
 expert IDs in 0–511. Provide contiguous F32 latent rows `[768,B]`, B=1–16,
 and F32 route weights `[10,B]`. Each row can have different weights.
-The [new GGML operation](../../ggml/include/ggml.h) takes ID 107,
+In 0631 the [GGML operation](../../ggml/include/ggml.h) took ID 107,
 bringing `GGML_OP_COUNT` to 108. Existing IDs and `GGML_MAX_SRC` stay
 fixed. Rebuild consumers and backends together. RPC patch marker 7 does
 not enforce peer compatibility.
@@ -1038,6 +1039,58 @@ With a single idle gfx1151 in a guarded GPU window, use
 Both `--moe-gpu` and the older `--gpu` open the GPU.
 See the [hardware result](RAD1-BENCHMARKS.md#ten-mistral-experts-on-gfx1151)
 for the scope of this check.
+
+## RAD1 GGML Mistral router
+
+`[TAG_RAD1_M5_ROUTE]` DIAG 0632. [`build_routed`](../../src/models/rad1-mistral5-expert.h)
+takes a BF16 pre-attention shortcut `[3072,B]`, a BF16 gate
+`[3072,512]`, F32 correction `[512]` and the matching F32 latent
+`[768,B]`. Provide 1–8 rows. The caller computes both inputs from the
+same incoming residual streams. After the weighted sum the caller still
+owns latent normalization and output projection.
+
+* `ggml_rad1_m5_route` computes wave32-ordered F32 logits, a sigmoid per
+  expert, then the ten largest corrected scores per row. Lower IDs win
+  ties. The weights use the original sigmoid scores normalized in slot
+  order with gain 3.16. One contiguous F32 tensor holds all weights
+  `[10,B]`, exactly representable IDs `[10,B]`, then logits `[512,B]`.
+  Following the 0615 device reference, HIP evaluates `exp` in double
+  and rounds it to F32 before adding one. It divides in double before
+  rounding to F32 to avoid an approximate device reciprocal. Upstream
+  `halo_fast_sigmoid` uses `expf`, so last bits may differ.
+* `ggml_rad1_mx4_mul_mat_id` reads the ID view and an I32 `[512]`
+  logical-to-resident map. Both projections use the same map. Stack
+  the [0622 planes](#rad1-ggml-expert-projection) along a third
+  dimension of 1–512 residents. Supply the ten selected experts for
+  every row. The builder checks layout and alignment. The kernel checks
+  the ID and resident index before reading weights. Bad ranks yield
+  IDs of −1 and NaN weights. Unmapped or invalid IDs yield NaN rows.
+* Two indexed projections with the routed activation produce
+  `[768,B,10]`. The [0631 gather](#rad1-ggml-selected-mistral-experts)
+  consumes views in routing order. No host step selects experts or
+  copies routes between nodes.
+
+The appended operation IDs are 108 and 109. `GGML_OP_COUNT` is 110.
+Existing operation IDs, tensor layout and `GGML_MAX_SRC` stay fixed.
+Rebuild all backends and consumers together. RPC patch marker 8 does
+not enforce peer compatibility. Keep these operations local.
+
+Build the [test](../../tests/test-rad1-ggml-expert.cpp) as for
+[0622](#rad1-ggml-expert-projection), with `GGML_HIP_GRAPHS=OFF`.
+Set `MODEL` to the [Mistral IQ8R RTN file](../../deploy/rad1/MODELS.sha256).
+
+```bash
+cmake --build build-cpu --target test-rad1-ggml-expert
+build-cpu/bin/test-rad1-ggml-expert --route-cpu
+build-cpu/bin/test-rad1-ggml-expert --route-cpu "$MODEL"
+cmake --build build-hip --target test-rad1-ggml-expert-hip
+build-hip/bin/test-rad1-ggml-expert-hip --route-cpu "$MODEL"
+```
+
+Only in a guarded window on one idle gfx1151, run
+`build-hip/bin/test-rad1-ggml-expert-hip --route-gpu "$MODEL"`.
+See the [scope of the comparison](RAD1-BENCHMARKS.md#per-token-mistral-routing).
+Without a model both route modes exercise synthetic weights and inputs.
 
 ## v85
 

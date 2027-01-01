@@ -443,6 +443,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     switch (op->op) {
         case GGML_OP_RAD1_MX4_MUL_MAT:
             return ggml_rad1_mx4_valid(op);
+        case GGML_OP_RAD1_M5_ROUTE:
+            return ggml_rad1_m5_route_valid(op);
+        case GGML_OP_RAD1_MX4_MUL_MAT_ID:
+            return ggml_rad1_mx4_id_valid(op);
         case GGML_OP_RAD1_M5_GATHER:
             return ggml_rad1_m5_gather_valid(op);
         case GGML_OP_CPY:

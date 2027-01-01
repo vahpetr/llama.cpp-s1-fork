@@ -299,6 +299,60 @@ through monitoring include setup and reference checks. They do not
 measure kernel latency or throughput. The router, shared branch,
 normalization and full model remain outside this test.
 
+An independent check repeated the 0631 test with four files extracted
+from an earlier release candidate (ledger prefix `64fe96d943c60f28`).
+It ran in the same v85 runtime, with HIP graph capture disabled at
+compile time. Both output streams matched the original run byte for
+byte. The observed GTT increase was 176 MiB across five samples.
+The container check took 0.887 seconds. This test preceded 0632.
+
+## Per-token Mistral routing
+
+The [0632 graph](KNOBS.md#rad1-ggml-mistral-router) starts at block 5
+of Mistral 5 Nano IQ8R RTN. The CPU reference ran tokens 1, 42 and
+12,345 through the first three mixers in order. From the incoming
+residual streams it computed the BF16 pre-attention shortcut and
+the 768-channel latent input. The test read the original gate,
+correction and both MXFP4 planes per projection for the 29 experts
+selected across the three rows, 100,075,520 bytes of weights.
+
+The reference rounded each double-precision multiply-add and each
+wave32 reduction step to F32. It sorted the corrected scores with a
+stable CPU sort. A separate FP64 dot and sigmoid gave the same
+ten IDs in the same order on each of the three rows. The fixture
+preloaded their union into a permuted bank before graph submission.
+This verifies per-token indexing without testing cache misses or paging.
+
+Both CPU and gfx1151 HIP ran the 26-node graph directly and through the
+scheduler at batch sizes 1 and 3. Per backend, all 4,096 logits, 80 IDs,
+80 weights, 327,680 up-projection values, 327,680 activations,
+61,440 down-projection values, 6,144 partial sums and 6,144 outputs matched the reference
+bit for bit. Counts include repeated rows across the four runs.
+The hash over reference arrays was `c4aa108661483792` on real data.
+A separate synthetic CPU run gave `d32729b3580451be`. Controls covered
+ties, score correction, nonfinite ranks and invalid or unmapped IDs.
+
+The sigmoid rounds a double exponential to F32. An extra host check
+substituted the system `expf` on the same wave32 logits. None of the
+1,536 real scores changed. One synthetic score changed by 2.98 × 10⁻⁸
+without changing the ten selections or their weights. Computing the
+entire real router in FP64 changed 22 of 30 weights after rounding to
+F32. Using those weights with the same down projections and ordered
+F32 FMA changed none of the 2,304 distinct BF16 output positions.
+This checks rounding sensitivity on three rows. The vendor HIP
+`halo_fast_sigmoid` was outside the comparison.
+
+Graph storage peaked at 104,645,888 bytes including the resident bank.
+This excludes the oracle, backend scratch and runtime. The hardware
+run used the test executable and three GGML libraries extracted from
+a v86 OCI image (local image SHA-256 prefix `f81d550a85fdd8bb`) in an
+isolated v85 runtime. HIP graph capture was disabled at build time.
+Five GTT samples showed an increase of 244 MiB from 45,518 MiB.
+The 0.920 seconds include container startup, checks and monitoring.
+The check ends at the weighted expert sum, before latent normalization, output
+projection and the shared branch. It measures numerical correctness
+and provides no inference or HTTP throughput result.
+
 ## Weights and reproduction
 
 Match the exact [checkpoint names and SHA-256 values](../../deploy/rad1/MODELS.sha256).

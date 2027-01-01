@@ -2297,9 +2297,14 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_lightning_indexer(params, tensor);
             } break;
+        case GGML_OP_RAD1_MX4_MUL_MAT_ID:
         case GGML_OP_RAD1_MX4_MUL_MAT:
             {
                 ggml_compute_forward_rad1_mx4_mul_mat(params, tensor);
+            } break;
+        case GGML_OP_RAD1_M5_ROUTE:
+            {
+                ggml_compute_forward_rad1_m5_route(params, tensor);
             } break;
         case GGML_OP_RAD1_M5_GATHER:
             {
@@ -2657,7 +2662,9 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_TIMESTEP_EMBEDDING:
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
+        case GGML_OP_RAD1_MX4_MUL_MAT_ID:
         case GGML_OP_RAD1_MX4_MUL_MAT:
+        case GGML_OP_RAD1_M5_ROUTE:
         case GGML_OP_RAD1_M5_GATHER:
         case GGML_OP_QSA_TOP_K:
         case GGML_OP_KQ_MASK:
@@ -3242,6 +3249,7 @@ struct ggml_cplan ggml_graph_plan(
                     {
                         cur += sizeof(int32_t)*node->src[0]->ne[0]*n_tasks;
                     } break;
+                case GGML_OP_RAD1_MX4_MUL_MAT_ID:
                 case GGML_OP_RAD1_MX4_MUL_MAT:
                     {
                         // One decoded FP8 input and one FP32 scale per 32 values, shared across workers.

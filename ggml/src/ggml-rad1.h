@@ -30,6 +30,51 @@ static inline bool ggml_rad1_mx4_valid(const struct ggml_tensor * op) {
            ggml_rad1_matrix(op, GGML_TYPE_F32, op->src[0]->ne[1], op->src[2]->ne[1], 4);
 }
 
+// [TAG_RAD1_M5_ROUTE] A row of ten weights, IDs and 512 logits per token.
+// Kernels load eight adjacent BF16 values and sixteen MXFP4 bytes at a time.
+static inline bool ggml_rad1_m5_route_inputs(const struct ggml_tensor * x, const struct ggml_tensor * w,
+                                            const struct ggml_tensor * bias) {
+    return x && x->ne[1] >= 1 && x->ne[1] <= 8 &&
+           ggml_rad1_matrix(x, GGML_TYPE_BF16, 3072, x->ne[1], 16) &&
+           ggml_rad1_matrix(w, GGML_TYPE_BF16, 3072, 512, 16) &&
+           ggml_rad1_matrix(bias, GGML_TYPE_F32, 512, 1, 4);
+}
+
+static inline bool ggml_rad1_m5_route_valid(const struct ggml_tensor * op) {
+    return op && op->op == GGML_OP_RAD1_M5_ROUTE && !op->view_src &&
+           ggml_rad1_m5_route_inputs(op->src[0], op->src[1], op->src[2]) &&
+           ggml_rad1_matrix(op, GGML_TYPE_F32, 532*op->src[0]->ne[1], 1, 4);
+}
+
+static inline bool ggml_rad1_bank(const struct ggml_tensor * t, enum ggml_type type,
+                                  int64_t cols, int64_t rows, int64_t slots, size_t alignment) {
+    return t && t->type == type && t->ne[0] == cols && t->ne[1] == rows &&
+           t->ne[2] == slots && t->ne[3] == 1 && ggml_is_contiguous(t) &&
+           t->view_offs % alignment == 0 && (uintptr_t) t->data % alignment == 0;
+}
+
+static inline bool ggml_rad1_mx4_id_inputs(const struct ggml_tensor * codes, const struct ggml_tensor * scales,
+                                          const struct ggml_tensor * x, const struct ggml_tensor * ids,
+                                          const struct ggml_tensor * mapping) {
+    if (!codes || !x) {
+        return false;
+    }
+    const int64_t k = x->ne[0], n = codes->ne[1], batch = x->ne[1], count = codes->ne[2];
+    return ((k == 768 && n == 4096) || (k == 4096 && n == 768)) && batch >= 1 && batch <= 8 &&
+           count >= 1 && count <= 512 &&
+           ggml_rad1_bank(codes, GGML_TYPE_I8, k/2, n, count, 16) &&
+           ggml_rad1_bank(scales, GGML_TYPE_I8, k/32, n, count, 1) &&
+           ggml_rad1_bank(x, GGML_TYPE_F32, k, batch, k == 768 ? 1 : 10, 4) &&
+           ggml_rad1_matrix(ids, GGML_TYPE_F32, 10, batch, 4) &&
+           ggml_rad1_matrix(mapping, GGML_TYPE_I32, 512, 1, 4);
+}
+
+static inline bool ggml_rad1_mx4_id_valid(const struct ggml_tensor * op) {
+    return op && op->op == GGML_OP_RAD1_MX4_MUL_MAT_ID && !op->view_src &&
+           ggml_rad1_mx4_id_inputs(op->src[0], op->src[1], op->src[2], op->src[3], op->src[4]) &&
+           ggml_rad1_bank(op, GGML_TYPE_F32, op->src[0]->ne[1], op->src[2]->ne[1], 10, 4);
+}
+
 // [TAG_RAD1_M5_GATHER] Both nodes read the route weights as src[0].
 // The first folds slots 0..7, the second continues from src[3] with slots 8,9.
 static inline bool ggml_rad1_m5_weights(const struct ggml_tensor * w) {
@@ -128,6 +173,16 @@ RAD1_INLINE float activation(float value, float scale) {
 
 RAD1_INLINE float weight_scale(uint8_t e) {
     return from_bits(e == 255 ? 0x7fc00000u : e ? uint32_t(e) << 23 : 0x00400000u);
+}
+
+// Reject NaN and infinity before conversion, then check both levels
+// of indirection before any access to a potentially sparse expert bank.
+RAD1_INLINE int resident(float id, const int32_t * mapping, int count) {
+    if ((bits(id) & 0x7fffffffu) >= 0x7f800000u || id < 0 || id >= 512 || float(int(id)) != id) {
+        return -1;
+    }
+    const int p = mapping[int(id)];
+    return (p >= 0 && p < count) ? p : -1;
 }
 
 #undef RAD1_INLINE

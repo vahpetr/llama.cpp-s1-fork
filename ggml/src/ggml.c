@@ -1104,9 +1104,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GLU",
     "RAD1_MX4_MUL_MAT",
     "RAD1_M5_GATHER",
+    "RAD1_M5_ROUTE",
+    "RAD1_MX4_MUL_MAT_ID",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1226,9 +1228,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "glu(x)",
     "rad1_mx4_mul_mat(codes,scales,x)",
     "rad1_m5_gather(weights,down)",
+    "rad1_m5_route(shortcut,gate,correction)",
+    "rad1_mx4_mul_mat_id(codes,scales,x,ids,mapping)",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3490,6 +3494,44 @@ struct ggml_tensor * ggml_rad1_mx4_mul_mat(
     result->src[0] = codes;
     result->src[1] = scales;
     result->src[2] = x;
+    return result;
+}
+
+// [TAG_RAD1_M5_ROUTE] Keep route weights and integer-valued IDs in
+// consecutive planes so the scheduler sees a single dependency.
+struct ggml_tensor * ggml_rad1_m5_route(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * shortcut,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * correction) {
+    if (!ctx || !ggml_rad1_m5_route_inputs(shortcut, gate, correction)) {
+        return NULL;
+    }
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 532*shortcut->ne[1]);
+    result->op = GGML_OP_RAD1_M5_ROUTE;
+    result->src[0] = shortcut;
+    result->src[1] = gate;
+    result->src[2] = correction;
+    return result;
+}
+
+struct ggml_tensor * ggml_rad1_mx4_mul_mat_id(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * codes,
+        struct ggml_tensor  * scales,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * mapping) {
+    if (!ctx || !ggml_rad1_mx4_id_inputs(codes, scales, x, ids, mapping)) {
+        return NULL;
+    }
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, codes->ne[1], x->ne[1], 10);
+    result->op = GGML_OP_RAD1_MX4_MUL_MAT_ID;
+    result->src[0] = codes;
+    result->src[1] = scales;
+    result->src[2] = x;
+    result->src[3] = ids;
+    result->src[4] = mapping;
     return result;
 }
 

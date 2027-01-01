@@ -9020,9 +9020,64 @@ static inline float kq_vis_value_f16_as_f32(const int32_t * cs, int64_t n_kv, in
     return vp.alibi ? GGML_CPU_FP16_TO_FP32(ggml_fp32_to_fp16(v)) : 0.0f;
 }
 
+// [TAG_RAD1_M5_ROUTE] Halo's small-batch 32-lane BF16 dot. Reduce adjacent
+// pairs, then fours, etc. The correction bias affects order, never the gain.
+void ggml_compute_forward_rad1_m5_route(const ggml_compute_params * params, ggml_tensor * dst) {
+    GGML_ASSERT(ggml_rad1_m5_route_valid(dst));
+    const auto * shortcut = static_cast<const ggml_bf16_t *>(dst->src[0]->data);
+    const auto * gate = static_cast<const ggml_bf16_t *>(dst->src[1]->data);
+    const auto * bias = static_cast<const float *>(dst->src[2]->data);
+    const int batch = int(dst->src[0]->ne[1]);
+    auto * weights = static_cast<float *>(dst->data);
+    auto * ids = weights + 10*batch;
+    auto * logits = ids + 10*batch;
+    for (int i = params->ith; i < batch*512; i += params->nth) {
+        const auto * x = shortcut + (i/512)*3072;
+        const auto * w = gate + (i%512)*3072;
+        float lane[32] = {};
+        for (int j = 0; j < 3072; ++j) {
+            float & acc = lane[j/8%32];
+            acc = std::fma(GGML_BF16_TO_FP32(x[j]), GGML_BF16_TO_FP32(w[j]), acc);
+        }
+        for (int step = 1; step < 32; step *= 2) {
+            for (int j = 0; j < 32; j += 2*step) {
+                lane[j] += lane[j+step];
+            }
+        }
+        logits[i] = lane[0];
+    }
+    ggml_barrier(params->threadpool);
+    for (int b = params->ith; b < batch; b += params->nth) {
+        float score[512], rank[512];
+        bool valid = true;
+        for (int j = 0; j < 512; ++j) {
+            const float dot = logits[b*512+j];
+            score[j] = 1.f/(1.f + float(std::exp(-double(dot))));
+            rank[j] = score[j] + bias[j];
+            valid &= (ggml_rad1::bits(dot)&0x7fffffffu) < 0x7f800000u &&
+                     (ggml_rad1::bits(rank[j])&0x7fffffffu) < 0x7f800000u;
+        }
+        float sum = 0.f;
+        for (int slot = 0; slot < 10; ++slot) {
+            const int id = int(std::max_element(rank, rank + 512) - rank);
+            rank[id] = -INFINITY;
+            ids[b*10+slot] = valid ? float(id) : -1.f;
+            weights[b*10+slot] = valid ? score[id] : ggml_rad1::from_bits(0x7fc00000u);
+            sum += score[id];
+        }
+        const float gain = 3.16f / (sum + 1e-20f);
+        for (int slot = 0; slot < 10; ++slot) {
+            weights[b*10+slot] *= gain;
+        }
+    }
+}
+
 // [TAG_RAD1_MX4] Scalar reference for the two Mistral 5 Nano expert projections.
 void ggml_compute_forward_rad1_mx4_mul_mat(const ggml_compute_params * params, ggml_tensor * dst) {
-    GGML_ASSERT(ggml_rad1_mx4_valid(dst));
+    const bool indexed = dst->op == GGML_OP_RAD1_MX4_MUL_MAT_ID;
+    GGML_ASSERT(indexed ? ggml_rad1_mx4_id_valid(dst) : ggml_rad1_mx4_valid(dst));
+    const auto * ids = indexed ? static_cast<const float *>(dst->src[3]->data) : nullptr;
+    const auto * mapping = indexed ? static_cast<const int32_t *>(dst->src[4]->data) : nullptr;
     const auto * codes = static_cast<const uint8_t *>(dst->src[0]->data);
     const auto * scales = static_cast<const uint8_t *>(dst->src[1]->data);
     const auto * x = static_cast<const float *>(dst->src[2]->data);
@@ -9030,11 +9085,12 @@ void ggml_compute_forward_rad1_mx4_mul_mat(const ggml_compute_params * params, g
     const int groups = int(dst->src[2]->ne[0]/32);
     const int n = int(dst->ne[0]);
     const int batch = int(dst->ne[1]);
-    GGML_ASSERT(params->wsize >= sizeof(float)*batch*groups*33);
+    const int inputs = int(ggml_nelements(dst->src[2])/(groups*32));
+    GGML_ASSERT(params->wsize >= sizeof(float)*inputs*groups*33);
     auto * a = static_cast<float *>(params->wdata);
-    auto * factors = a + batch*groups*32;
+    auto * factors = a + inputs*groups*32;
 
-    for (int g = params->ith; g < batch*groups; g += params->nth) {
+    for (int g = params->ith; g < inputs*groups; g += params->nth) {
         float peak = 0;
         for (int i = 0; i < 32; ++i) {
             peak = std::max(peak, std::abs(x[g*32+i]));
@@ -9047,11 +9103,17 @@ void ggml_compute_forward_rad1_mx4_mul_mat(const ggml_compute_params * params, g
     ggml_barrier(params->threadpool);
 
     static const float e2m1[16] = { 0, .5f, 1, 1.5f, 2, 3, 4, 6, -0.f, -.5f, -1, -1.5f, -2, -3, -4, -6 };
-    for (int row = params->ith; row < batch*n; row += params->nth) {
+    for (int row = params->ith; row < dst->ne[2]*batch*n; row += params->nth) {
+        const int r = row/n;
+        const int plane = indexed ? ggml_rad1::resident(ids[(r%batch)*10+r/batch], mapping, int(dst->src[0]->ne[2])) : 0;
+        if (plane < 0) {
+            y[row] = ggml_rad1::from_bits(0x7fc00000u);
+            continue;
+        }
         float sum = 0;
         for (int b = 0; b < groups; ++b) {
-            const int w = (row%n)*groups + b;
-            const int g = (row/n)*groups + b;
+            const int w = (plane*n+row%n)*groups + b;
+            const int g = (r%inputs)*groups + b;
             float dot = 0;
             for (int j = 0; j < 16; ++j) {
                 const uint8_t q = codes[w*16+j];
