@@ -1,0 +1,231 @@
+--- a/core/server/bridges.h
++++ b/core/server/bridges.h
+@@ -13,6 +13,7 @@
+  */
+ #pragma once
+ #include "iface.h"
++#include "chat_history.h"
+ #include "mem/kvtier.h"
+ #include "mm/align.h"
+ #include "text/tokenizer.h"
+@@ -345,7 +346,7 @@
+     Detokenizer d_;
+ };
+
+-class TokenizerBridge final : public ITokenizer {
++class TokenizerBridge final : public ITokenizer, public IHistoryTokenizer {
+ public:
+     explicit TokenizerBridge(std::shared_ptr<const Vocab> v) : vocab_(std::move(v)) {
+         tok_.init(vocab_);
+@@ -385,6 +386,19 @@
+         }
+         return out;
+     }
++
++    std::vector<int32_t> encode_chat(
++        const std::string& text, const std::vector<std::pair<size_t, size_t>>& spans,
++        size_t history_bytes, size_t& history_tokens) const override {
++        std::vector<int32_t> out;
++        const int st = tok_.encode_chat(text, out, spans, history_bytes, history_tokens);
++        if (st < 0) {
++            RAD_WARN("server: tokenise failed: %s", rad_strerror(st));
++            out.clear();
++            history_tokens = 0;
++        }
++        return out;
++    }
+
+     std::string decode(const std::vector<int32_t>& ids) const override {
+         /* Sanitised like Detokenizer::push: byte-fallback ids need not decode to valid UTF-8,
+--- /dev/null
++++ b/core/server/chat_history.h
+@@ -0,0 +1,19 @@
++// [TAG_RAD1_CHAT_HISTORY] Optional text-only capability. Keep ITokenizer unchanged.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace rad::server {
++struct IHistoryTokenizer {
++    virtual ~IHistoryTokenizer() = default;
++    // Same as encode_no_special_spans(..., false, spans). Set history_tokens to
++    // zero unless the history on its own has exactly these initial token IDs.
++    virtual std::vector<int32_t> encode_chat(
++        const std::string& text, const std::vector<std::pair<size_t, size_t>>& spans,
++        size_t history_bytes, size_t& history_tokens) const = 0;
++};
++}
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -1,4 +1,6 @@
+ #include "oai_priv.h"
++#include "chat_history.h"
++#include "text/tokenizer.h"
+ #include "documents.h"
+ #include "http.h"
+ #include "json_partial.h"
+@@ -2736,6 +2738,10 @@
+         *err = err_bad("messages", "the chat template rendered an empty prompt");
+         return RAD_E_INVAL;
+     }
++    if (!Tokenizer::fits_special_offsets(render.prompt.size())) {
++        *err = err_bad("messages", "the rendered prompt exceeds the tokenizer byte range");
++        return RAD_E_INVAL;
++    }
+
+     /* A requested constraint that came back without a grammar is refused, not served
+      * unconstrained. */
+@@ -2779,11 +2785,28 @@
+     const std::string& rendered = render.prompt;
+
+     PromptInput p;
++    size_t history_tokens = 0;
+     if (media.empty()) {
+         /* add_special is false: the template renders the model's special tokens; BOS is placed
+          * below. Control tokens inside caller-supplied message/tool spans are tokenised as
+          * ordinary text so user content cannot inject control tokens. */
+-        p.tokens = d.tok->encode_no_special_spans(rendered, false, render.input_spans);
++        // [TAG_RAD1_CHAT_HISTORY] Reuse only a proven prefix of this exact
++        // encoding. Adapters without the capability keep the original check.
++        const auto& gen = render.generation_prompt;
++        const auto* native = dynamic_cast<const IHistoryTokenizer*>(d.tok);
++        if (native && opt.add_generation_prompt && !gen.empty() &&
++            gen.size() < rendered.size() && rendered.ends_with(gen)) {
++            p.tokens = native->encode_chat(rendered, render.input_spans,
++                                           rendered.size() - gen.size(), history_tokens);
++        } else {
++            p.tokens = d.tok->encode_no_special_spans(rendered, false, render.input_spans);
++        }
++        // A failed native encode returns an empty vector. Do not mask
++        // this error by inserting BOS into an otherwise empty prompt.
++        if (native && p.tokens.empty()) {
++            *err = err_bad("messages", "the rendered prompt tokenised to nothing");
++            return RAD_E_INVAL;
++        }
+         p.text = rendered;
+     } else {
+         MediaOpts mo;
+@@ -2818,8 +2841,10 @@
+      * that point further from the prompt's end. The scheduler snapshots the linear state there
+      * (Request::history_end). A media prompt's tokens are not its text's, so it is left out. */
+     if (media.empty() && opt.add_generation_prompt) {
+-        p.history_end = chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead,
+-                                         &render.input_spans);
++        p.history_end = history_tokens && history_tokens < p.tokens.size() - lead
++            ? lead + (int64_t)history_tokens
++            : chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead,
++                               &render.input_spans);
+         RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
+                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
+     }
+--- a/core/text/tokenizer.cpp
++++ b/core/text/tokenizer.cpp
+@@ -239,7 +239,8 @@
+     }
+
+     void split(std::string_view text, bool parse_special, std::vector<SpecialFrag>& out,
+-               const std::vector<std::pair<size_t, size_t>>* no_special = nullptr) const {
++               const std::vector<std::pair<size_t, size_t>>* no_special = nullptr,
++               size_t* history_bytes = nullptr) const {
+         out.clear();
+         const uint8_t* s = (const uint8_t*)text.data();
+         const size_t n = text.size();
+@@ -278,6 +279,10 @@
+                     const size_t start = i + 1 - tk.len;
+                     if (no_special && tk.control && overlaps_any(start, i + 1, *no_special))
+                         continue;
++                    // [TAG_RAD1_CHAT_HISTORY] Check *all* eligible occurrences,
++                    // even ones that later lose to a higher-priority match.
++                    if (history_bytes && start < *history_bytes && *history_bytes < i + 1)
++                        *history_bytes = 0;
+                     occ.push_back({ prio, (uint32_t)start });
+                 }
+             }
+@@ -1834,6 +1839,7 @@
+     p.buf.assign(seg.data(), seg.size());
+     for (const TokEncoder::Step& st : e.norm) apply_norm(p.buf, st);
+     if (!e.has_nspecials) return encode_normalized(v, e, out, sc, words, at_start);
++    if (!Tokenizer::fits_special_offsets(p.buf.size())) return RAD_E_INVAL;
+
+     const std::string norm = p.buf;
+     std::vector<SpecialFrag> frags;
+@@ -1949,12 +1955,14 @@
+
+ static int encode_impl(const Vocab& v, const TokEncoder& e, bool use_cache, std::string_view text,
+                        std::vector<int32_t>& out, bool add_special, bool parse_special,
+-                       const std::vector<std::pair<size_t, size_t>>* no_special) {
++                       const std::vector<std::pair<size_t, size_t>>* no_special,
++                       size_t history_bytes = 0, size_t* history_tokens = nullptr) {
++    if (!Tokenizer::fits_special_offsets(text.size())) return RAD_E_INVAL;
+     /* Cut the text into (raw, token, raw, ...) around special tokens before any other step, so
+      * the pre-tokeniser never splits one. With parse_special off, or inside a no_special span,
+      * control tokens are ordinary text (see encode() in tokenizer.h). */
+     std::vector<SpecialFrag> frags;
+-    e.specials.split(text, parse_special, frags, no_special);
++    e.specials.split(text, parse_special, frags, no_special, history_tokens ? &history_bytes : nullptr);
+
+     /* No second BOS when the text already opens with one (a client-rendered chat template); a
+      * doubled BOS is a sequence the model never saw in training. */
+@@ -1971,6 +1979,11 @@
+     EncodeScratch sc;
+     WordCache words;
+     for (const SpecialFrag& f : frags) {
++        // No candidate reaches across the cut, so earlier special matches
++        // cannot change when the suffix is dropped. A raw fragment is also
++        // indivisible here: its normalisation, merges and cache are local.
++        if (history_tokens && f.off == history_bytes && history_bytes != 0)
++            *history_tokens = out.size();
+         if (f.id >= 0) { out.push_back(f.id); continue; }
+         if (f.len == 0) continue;
+         const std::string_view seg = text.substr(f.off, f.len);
+@@ -2011,6 +2024,27 @@
+                        no_special_spans.empty() ? nullptr : &no_special_spans);
+ }
+
++int Tokenizer::encode_chat(std::string_view text, std::vector<int32_t>& out,
++                           const std::vector<std::pair<size_t, size_t>>& spans,
++                           size_t history_bytes, size_t& history_tokens) const {
++    history_tokens = 0;
++    if (!v_ || !v_->ready()) return RAD_E_STATE;
++    if (!out.empty() || history_bytes >= text.size())
++        history_bytes = 0;
++    // Clipping sorted spans at the cut preserves every overlap in earlier
++    // fragments. Do not rely on that property for malformed ranges.
++    size_t last = 0;
++    for (auto [b, e] : spans) {
++        if (b < last || b >= e || e > text.size()) history_bytes = 0;
++        last = e;
++    }
++    size_t count = 0;
++    const int st = encode_impl(*v_, *v_->enc_, use_cache_, text, out, false, true,
++                               spans.empty() ? nullptr : &spans, history_bytes, &count);
++    if (st == RAD_OK && count < out.size()) history_tokens = count;
++    return st;
++}
++
+ Tokenizer::CacheStats Tokenizer::cache_stats() const {
+     return v_ && v_->enc_ ? v_->enc_->cache.stats() : CacheStats{};
+ }
+--- a/core/text/tokenizer.h
++++ b/core/text/tokenizer.h
+@@ -192,6 +192,16 @@
+                                 bool add_special,
+                                 const std::vector<std::pair<size_t, size_t>>& no_special_spans) const;
+
++    // [TAG_RAD1_CHAT_HISTORY] SpecialFrag stores byte offsets and lengths as
++    // uint32_t. Check before splitting either raw or normalised text.
++    static constexpr bool fits_special_offsets(size_t bytes) { return bytes <= UINT32_MAX; }
++
++    // No BOS/EOS. Returns a nonzero prefix count only
++    // when the split before the generation prompt is safe to reuse.
++    int encode_chat(std::string_view text, std::vector<int32_t>& out,
++                    const std::vector<std::pair<size_t, size_t>>& no_special_spans,
++                    size_t history_bytes, size_t& history_tokens) const;
++
+     /* Non-streaming detokenise, for tests, logging and the /v1/completions echo path. The server
+      * streams through Detokenizer. */
+     std::string decode(const std::vector<int32_t>& ids, bool render_special = false) const;

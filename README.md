@@ -32,6 +32,14 @@ also packages CPU and HIP tests for a real [Mistral GGML expert](docs/s1/KNOBS.m
 Full RAD1 inference still uses the separate engine. The ordinary
 `llama-server` accepts GGUF.
 
+## v86 candidate
+
+The [optional chat parser](docs/s1/KNOBS.md#rad1-chat-history) avoids a second
+tokenization of the history when it can prove the split. At about 1.048 million
+input tokens, median CPU time to parse a tool reply fell from 10.75 to 9.65 ms
+on Flash-Next and from 12.51 to 11.32 ms on Qwen4. The [100 paired trials](docs/s1/RAD1-BENCHMARKS.md#chat-parsing-on-the-cpu)
+measured parsing alone. The published v85 images and launch defaults are unchanged.
+
 ## RAD1 performance on gfx1151
 
 These [December 2026 measurements](docs/s1/RAD1-BENCHMARKS.md) used the fork's

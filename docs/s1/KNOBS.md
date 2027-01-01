@@ -883,6 +883,41 @@ scheduler can request cuts the new plugin rejects. To revert, select
 the original 0621 build and its own plugin directory. Existing drivers,
 servers, GGML builds and deployment settings stay unchanged.
 
+## RAD1 chat history
+
+`[TAG_RAD1_CHAT_HISTORY]` DIAG 0628. The [build helper](../../tools/rad1-direct/build-chat-history.py)
+relinks an opt-in direct server and driver over [0624](#rad1-numeric-prompts).
+It uses a trusted, complete [0621 Ninja build](#rad1-targeted-profiles)
+with `--targets`, its dependency records and compile commands. Choose a new
+directory outside the source and build trees. The imported source stays
+untouched. The probes run offline with real tokenizer data and synthetic chat.
+
+```bash
+export LD_LIBRARY_PATH="$ROCM_PATH/lib"
+python3 -IB tools/rad1-direct/build-chat-history.py "$base" "$out" --probes
+for arm in stock delta; do
+    printf '0\n1\n2\n' | "$out/bin/test-$arm" flashnext "$MODEL" 1048576 "$out/$arm.ids" varied
+done
+cmp "$out/stock.ids" "$out/delta.ids"
+```
+
+Set `MODEL` to the corresponding checkpoint. Other probe names are
+`qwen4`, `muse`, `deepseek41`, `hy41` and `mistral5`. On startup the
+[probe](../../tools/rad1-direct/test-chat-history.cpp) checks boundary
+cases and writes token IDs and history lengths to the specified file.
+Keep it private. Each input line selects one timed turn, with 0 for the
+request, 1 for a tool reply, 2 for an edit and 3 for a separate request
+with the tokenizer segment cache cleared. For the [paired comparison](RAD1-BENCHMARKS.md#chat-parsing-on-the-cpu),
+keep both probes alive and alternate their order on one CPU.
+
+For text-only chat the [overlay](../../tools/rad1-direct/chat-history.patch)
+records a token count only at a whole fragment boundary before a matching
+generation suffix. It accounts for protected spans, all eligible special
+token overlaps and the optional leading BOS. Ambiguous cuts retain the
+original prefix check. Oversized input is rejected before 32-bit offsets
+can wrap. Empty native tokenization cannot turn into a BOS-only request.
+No model inference, scheduler or HTTP timing is covered by this check.
+
 ## v85
 
 `[TAG_S1_RAD_V85]` · 0626. The default 1M gateway still uses

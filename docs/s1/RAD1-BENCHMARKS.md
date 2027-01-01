@@ -213,6 +213,63 @@ all follow-ups the aligned mode replayed more tokens and summed TTFT rose
 from 1,098.44 to 1,150.28 ms. Other numeric continuation tests changed
 generated IDs. Keep this option experimental.
 
+## Chat parsing on the CPU
+
+The [0628 probes](KNOBS.md#rad1-chat-history) compare **0624 → 0628** on
+one pinned Ryzen AI Max+ 395 core. They time the in-process chat parser,
+including JSON, template rendering, tokenization and history detection.
+There is no GPU context, HTTP transfer, scheduling or generation here.
+These milliseconds cannot be subtracted from the token-ID TTFT above.
+
+The `varied` fixture builds synthetic C++ files and tool messages with the
+actual tokenizer and chat format of each model. The three turns are a request,
+a failed test result and an edit request. Rendered prompts were 419–784
+tokens below the target, with 1,047,792–1,048,059 input tokens at 1 Mi.
+Both arms returned identical IDs and history offsets on all 72 cases.
+Five models took the shortcut. Mistral had no generation suffix and kept
+the original path.
+
+In both runs the parser's segment cache was warm. We excluded one cleared-cache
+sample per arm and two warm-up pairs, alternating which arm went first.
+The first run (`final-varied`) used 12 measured pairs per case, six in
+each order. Entries are **median tool-turn parser time in ms**.
+
+| Model | 256 Ki | 512 Ki | 768 Ki | 1 Mi |
+|---|---:|---:|---:|---:|
+| Flash-Next | 3.043 → 2.815 | 5.694 → 5.265 | 8.325 → 7.380 | 10.734 → 9.630 |
+| Qwen4 | 3.565 → 3.330 | 6.831 → 6.204 | 9.492 → 8.660 | 12.285 → 11.256 |
+| Muse | 5.295 → 4.988 | 9.554 → 8.950 | 13.885 → 12.919 | 18.262 → 16.754 |
+| DeepSeek | 6.736 → 5.979 | 11.595 → 10.558 | 16.479 → 14.925 | 21.798 → 19.580 |
+| Hy | 5.669 → 5.330 | 10.136 → 9.582 | 14.600 → 13.701 | 19.372 → 18.117 |
+| Mistral | 4.455 → 4.423 | 8.039 → 8.037 | 11.710 → 11.692 | 19.447 → 15.476 |
+
+The second run (`final-long100`) reversed process startup order and
+repeated the 1 Mi cases below with **100 measured pairs per row**.
+Times and paired savings are in ms. The two savings columns are separate
+medians of within-pair differences and percentages. MAD is the median
+absolute deviation of those differences. Percentiles use nearest ranks
+for p95 and p99. The usual ±1.5% host variation is a guide only.
+
+| Model | Turn | p50 | p95 | p99 | Saved | Saved % | MAD | Wins |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Flash-Next | request | 10.617 → 9.529 | 10.746 → 9.628 | 10.951 → 9.698 | 1.182 | 11.18% | 0.333 | 100 |
+| Flash-Next | tool | 10.746 → 9.648 | 10.864 → 9.736 | 11.172 → 9.776 | 1.107 | 10.29% | 0.032 | 100 |
+| Flash-Next | edit | 10.797 → 9.714 | 10.961 → 9.817 | 11.323 → 10.124 | 1.090 | 10.08% | 0.037 | 100 |
+| Qwen4 | request | 12.250 → 11.147 | 12.546 → 11.488 | 15.349 → 13.483 | 1.160 | 9.42% | 0.289 | 99 |
+| Qwen4 | tool | 12.512 → 11.324 | 12.764 → 11.839 | 16.081 → 14.424 | 1.160 | 9.29% | 0.089 | 98 |
+| Qwen4 | edit | 12.585 → 11.419 | 13.052 → 11.681 | 21.572 → 20.710 | 1.151 | 9.17% | 0.088 | 98 |
+| Mistral | request | 19.582 → 19.298 | 20.420 → 19.864 | 27.503 → 20.373 | 0.336 | 1.70% | 0.484 | 65 |
+| Mistral | tool | 19.797 → 19.672 | 20.496 → 20.634 | 37.829 → 35.752 | 0.114 | 0.57% | 0.181 | 71 |
+| Mistral | edit | 19.910 → 19.793 | 20.653 → 20.662 | 21.040 → 20.751 | 0.089 | 0.45% | 0.173 | 67 |
+
+The apparent Mistral tool-turn gain in the 12-pair run did not repeat.
+Its 100-pair median saving was below 1% and smaller than the paired MAD.
+The Flash-Next and Qwen4 tool turns used 1,048,011 and 1,048,014 tokens.
+They saved over 1 ms in both execution orders by median paired difference.
+
+Recorded parser summary SHA-256 prefixes are `e79176c02eb5337f`
+and `cf16de105e66de16`, respectively.
+
 ## Weights and reproduction
 
 Match the exact [checkpoint names and SHA-256 values](../../deploy/rad1/MODELS.sha256).
