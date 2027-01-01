@@ -44,6 +44,10 @@ The [libllama catalog API](docs/s1/KNOBS.md#rad1-catalog-api) reads metadata,
 vocabulary entries and bounded slices of the original RAD1 weight planes
 for all six checkpoints without allocating a model on the GPU.
 
+With [`vocab_only`](docs/s1/KNOBS.md#rad1-vocabulary-only), the model API
+also exposes each tokenizer and its stored chat template. The six-file
+comparison matched Radiance on 34,300 encodes and 137,200 decodes.
+
 ## RAD1 performance on gfx1151
 
 These [December 2026 measurements](docs/s1/RAD1-BENCHMARKS.md) used the fork's

@@ -544,7 +544,7 @@ llama_test(test-rad1)
 
 # [TAG_RAD1_LOADER] Exercise the public C API and the model loader.
 add_executable(test-rad1-loader test-rad1-loader.cpp)
-target_link_libraries(test-rad1-loader PRIVATE llama)
+target_link_libraries(test-rad1-loader PRIVATE llama llama-common)
 target_compile_features(test-rad1-loader PRIVATE cxx_std_17)
 llama_test(test-rad1-loader)
 

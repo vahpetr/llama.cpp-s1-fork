@@ -25,6 +25,7 @@
 #include <iterator>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -1913,12 +1914,14 @@ std::vector<llama_token> common_tokenize(
            const std::string & text,
                         bool   add_special,
                         bool   parse_special) {
-    // upper limit for the number of tokens
-    int n_tokens = text.length() + 2 * add_special;
-    std::vector<llama_token> result(n_tokens);
-    n_tokens = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
-    if (n_tokens == std::numeric_limits<int32_t>::min()) {
-        throw std::runtime_error("Tokenization failed: input text too large, tokenization result exceeds int32_t limit");
+    // [TAG_RAD1_VOCAB] Bound the tentative allocation before input validation.
+    if (text.size() > INT32_MAX) {
+        throw std::length_error("Tokenization input exceeds int32_t");
+    }
+    std::vector<llama_token> result(std::min<size_t>(text.size() + 2 * add_special, 8u << 20));
+    int32_t n_tokens = llama_tokenize(vocab, text.data(), text.length(), result.data(), result.size(), add_special, parse_special);
+    if (n_tokens == INT32_MIN) {
+        throw std::runtime_error("Tokenization failed due to overflow or invalid input (RAD1 requires valid UTF-8)");
     }
     if (n_tokens < 0) {
         result.resize(-n_tokens);
@@ -1959,9 +1962,16 @@ std::string common_detokenize(const struct llama_context * ctx, const std::vecto
 }
 
 std::string common_detokenize(const struct llama_vocab * vocab, const std::vector<llama_token> & tokens, bool special) {
+    // [TAG_RAD1_VOCAB] Avoid narrowing the count or negating the overflow sentinel.
+    if (tokens.size() > INT32_MAX) {
+        throw std::length_error("token count exceeds int32_t");
+    }
     std::string text;
-    text.resize(std::max(text.capacity(), tokens.size()));
+    text.resize(std::max(text.capacity(), std::min<size_t>(tokens.size(), 1u << 20)));
     int32_t n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
+    if (n_chars == INT32_MIN) {
+        throw std::length_error("detokenized text exceeds int32_t");
+    }
     if (n_chars < 0) {
         text.resize(-n_chars);
         n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);

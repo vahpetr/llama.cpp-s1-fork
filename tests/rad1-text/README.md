@@ -1,5 +1,8 @@
 # RAD1 text sources
 
+The 0630 library implementation is in [src/rad1-text](../../src/rad1-text).
+Forwarding files here preserve the standalone 0618 build commands.
+
 `[TAG_RAD1_TEXT]` DIAG 0618 implements the plain UTF-8 input and output
 of the Flash-Next and Mistral 5 Nano block tests. The wrapper in
 [`../rad1-text.h`](../rad1-text.h) accepts an already validated reader.

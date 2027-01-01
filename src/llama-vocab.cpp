@@ -4,6 +4,8 @@
 #include "gguf.h"
 #include "llama-impl.h"
 #include "llama-model-loader.h"
+#include "rad1-catalog.h"
+#include "rad1-text/tokenizer.h"
 
 #include "unicode.h"
 
@@ -1844,6 +1846,7 @@ struct llama_vocab::impl {
     std::vector<llama_token> suppress_tokens;
 
     std::unique_ptr<llm_tokenizer> tokenizer;
+    std::unique_ptr<rad1_text_impl::tokenizer> rad1;
 
     std::vector<char> precompiled_charsmap;
 
@@ -3389,6 +3392,9 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
         const std::string & raw_text,
         bool add_special,
         bool parse_special) const {
+    if (rad1) {
+        return rad1->encode(raw_text, add_special, parse_special);
+    }
     GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
 
     std::vector<llama_token> output;
@@ -3592,6 +3598,9 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
 }
 
 int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t length, int32_t lstrip, bool special) const {
+    if (rad1 && (token < 0 || size_t(token) >= id_to_token.size())) {
+        return 0;
+    }
     // ref: https://github.com/ggml-org/llama.cpp/pull/7587#discussion_r1620983843
     static const int attr_special = LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_CONTROL;
     const llama_token_attr attr = token_get_attr(token);
@@ -3619,6 +3628,10 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
 
     // if we have a cache - use it
     {
+        if (rad1) {
+            const auto & result = token_to_piece(token);
+            return _try_copy(result.data(), result.size());
+        }
         const auto & cache = cache_token_to_piece;
 
         if (!cache.empty()) {
@@ -3712,6 +3725,10 @@ int32_t llama_vocab::impl::token_to_piece(llama_token token, char * buf, int32_t
 }
 
 const std::string & llama_vocab::impl::token_to_piece(llama_token token) const {
+    if (rad1) {
+        const auto & t = id_to_token.at(token);
+        return t.attr & (LLAMA_TOKEN_ATTR_UNKNOWN | LLAMA_TOKEN_ATTR_CONTROL) ? t.text : rad1->piece(token);
+    }
     return cache_token_to_piece.at(token);
 }
 
@@ -3722,11 +3739,14 @@ int32_t llama_vocab::impl::detokenize(
                          int32_t   text_len_max,
                             bool   remove_special,
                             bool   unparse_special) const {
+    if (n_tokens < 0 || text_len_max < 0 || (!tokens && n_tokens) || (!text && text_len_max)) {
+        return INT32_MIN;
+    }
     if (type == LLAMA_VOCAB_TYPE_NONE) {
         return 0;
     }
 
-    GGML_ASSERT(tokenizer && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
+    GGML_ASSERT((tokenizer || rad1) && "Tokenizer not initialized. Call llama_vocab::init_tokenizer() first.");
 
     int32_t avail = text_len_max;
     int32_t total = 0;
@@ -3754,6 +3774,9 @@ int32_t llama_vocab::impl::detokenize(
         remove_space = false;
         if (n_chars < 0) {
             avail = 0;
+            if (total > INT32_MAX + n_chars) {
+                return INT32_MIN;
+            }
             total -= n_chars;
         } else if (n_chars > 0) {
             avail -= n_chars;
@@ -3865,6 +3888,65 @@ llama_vocab::~llama_vocab() = default;
 
 void llama_vocab::load(llama_model_loader & ml, const LLM_KV & kv) {
     pimpl->load(ml, kv);
+}
+
+// [TAG_RAD1_VOCAB] Preserve the file's special roles and merge order. Avoid
+// a second string-keyed merge table and a second copy of the decoded pieces.
+void llama_vocab::load_rad1(const rad1_reader & reader) {
+    auto & p = *pimpl;
+    const auto & v = reader.vocab();
+    const auto & names = reader.tokens();
+    p.rad1 = std::make_unique<rad1_text_impl::tokenizer>(v, names, reader.merges());
+    p.type = LLAMA_VOCAB_TYPE_BPE;
+    p.tokenizer_model = "rad1-bpe";
+    p.tokenizer_pre = "rad1";
+    p.escape_whitespaces = false;
+    p.add_bos = v.add_bos;
+    p.add_eos = v.add_eos;
+    p.ignore_merges = v.ignore_merges;
+    p.special_bos_id = v.bos;
+    p.special_eos_id = v.eos;
+    p.special_eot_id = v.eot;
+    p.special_pad_id = v.pad;
+    p.special_unk_id = v.unk;
+    p.special_sep_id = v.sep;
+    p.id_to_token.reserve(names.size());
+    p.token_to_id.reserve(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+        llama_token_attr attr;
+        switch (v.types[i]) {
+            case 1: attr = LLAMA_TOKEN_ATTR_NORMAL;       break;
+            case 2: attr = LLAMA_TOKEN_ATTR_UNKNOWN;      break;
+            case 3: attr = LLAMA_TOKEN_ATTR_CONTROL;      break;
+            case 4: attr = LLAMA_TOKEN_ATTR_USER_DEFINED; break;
+            default: throw std::invalid_argument("unsupported RAD1 vocabulary role");
+        }
+        const auto id = llama_token(i);
+        p.id_to_token.push_back({names[i], 0.0f, attr});
+        p.token_to_id.emplace(names[i], id);
+        p.max_token_len = std::max(p.max_token_len, int(names[i].size()));
+        if (p.rad1->is_eog(id)) {
+            p.special_eog_ids.insert(id);
+        }
+    }
+    p.linefeed_id = byte_to_token('\n');
+    // Same FIM spellings as the GGUF reader, without changing token roles
+    // or extending the checkpoint's end-of-generation set.
+    auto special = [&](std::initializer_list<const char *> spellings) -> llama_token {
+        for (const char * name : spellings) {
+            const auto id = text_to_token(name);
+            if (id >= 0 && (is_control(id) || is_user_defined(id))) {
+                return id;
+            }
+        }
+        return LLAMA_TOKEN_NULL;
+    };
+    p.special_fim_pre_id = special({"<|fim_prefix|>", "<｜fim▁begin｜>", "<｜hy_fim▁begin｜>"});
+    p.special_fim_suf_id = special({"<|fim_suffix|>", "<｜fim▁hole｜>", "<｜hy_fim▁hole｜>"});
+    p.special_fim_mid_id = special({"<|fim_middle|>", "<｜fim▁end｜>", "<｜hy_fim▁end｜>"});
+    p.special_fim_pad_id = special({"<|fim_pad|>"});
+    p.special_fim_rep_id = special({"<|repo_name|>"});
+    p.special_fim_sep_id = special({"<|file_sep|>"});
 }
 
 std::string llama_vocab::get_tokenizer_model() const {
@@ -4162,7 +4244,20 @@ int32_t llama_vocab::tokenize(
                      int32_t   n_tokens_max,
                         bool   add_special,
                         bool   parse_special) const {
-    auto res = tokenize(std::string(text, text_len), add_special, parse_special);
+    std::vector<llama_token> res;
+    if (pimpl->rad1) {
+        if (text_len < 0 || n_tokens_max < 0 || (!text && text_len) || (!tokens && n_tokens_max)) {
+            return INT32_MIN;
+        }
+        try {
+            res = pimpl->rad1->encode(std::string_view(text ? text : "", size_t(text_len)), add_special, parse_special);
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: RAD1: %s\n", __func__, e.what());
+            return INT32_MIN;
+        }
+    } else {
+        res = tokenize(std::string(text, text_len), add_special, parse_special);
+    }
     if (res.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
         LLAMA_LOG_ERROR("%s: tokenization result size %zu exceeds int32_t limit\n", __func__, res.size());
         return std::numeric_limits<int32_t>::min();
@@ -4206,9 +4301,16 @@ int32_t llama_vocab::detokenize(
 }
 
 std::string llama_vocab::detokenize(const std::vector<llama_token> & tokens, bool special) const {
+    if (tokens.size() > INT32_MAX) {
+        throw std::length_error("token count exceeds int32_t");
+    }
     std::string text;
-    text.resize(std::max(text.capacity(), tokens.size()));
+    // Bound the tentative allocation until the decoded length is known.
+    text.resize(std::max(text.capacity(), std::min<size_t>(tokens.size(), 1u << 20)));
     int32_t n_chars = detokenize(tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
+    if (n_chars == INT32_MIN) {
+        throw std::length_error("detokenized text exceeds int32_t");
+    }
     if (n_chars < 0) {
         text.resize(-n_chars);
         n_chars = detokenize(tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);

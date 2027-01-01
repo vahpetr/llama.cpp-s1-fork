@@ -100,6 +100,8 @@ struct llama_model_loader {
     const llama_model_tensor_buft_override * tensor_buft_overrides;
 
     gguf_context_ptr metadata_ptr;
+    // [TAG_RAD1_VOCAB] Present only while loading a single RAD1 vocabulary.
+    std::shared_ptr<llama_rad1_catalog> rad1;
     struct gguf_context * metadata; // either metadata_ptr.get() or externally set
     llama_model_set_tensor_data_t set_tensor_data;
     void * set_tensor_data_ud;
@@ -150,7 +152,8 @@ struct llama_model_loader {
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        bool vocab_only = false);
 
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type

@@ -39,6 +39,14 @@ add_library(llama
             llama-model-loader.cpp
             llama-rad1.cpp
             rad1-catalog.cpp
+            # [TAG_RAD1_VOCAB] C++17 only, no vendor runtime or GPU dependencies.
+            rad1-text/tokenizer.cpp
+            rad1-text/tokenizer_bpe.cpp
+            rad1-text/tokenizer_nfc.cpp
+            rad1-text/tokenizer_regex.cpp
+            rad1-text/tokenizer_ucd.cpp
+            rad1-text/unicode_norm.cpp
+            rad1-text/unicode_norm_data.cpp
             llama-model-saver.cpp
             llama-model.cpp
             llama-quant.cpp

@@ -950,6 +950,56 @@ matched 3,170,605 rows from the shared reader's diagnostic dump across
 sampled plane data. This checks catalog structure and selected bytes.
 Verify each complete file against its checksum before use.
 
+## RAD1 vocabulary only
+
+`[TAG_RAD1_VOCAB]` DIAG 0630. With the [catalog API](#rad1-catalog-api)
+available, `llama_model_load_from_file` can also load the embedded
+ByteLevel BPE tokenizer from a single RAD1 v2 file. Use a path and
+explicitly request vocabulary-only mode. Check for a null return.
+
+```cpp
+auto params = llama_model_default_params();
+params.vocab_only = true;
+if (auto * model = llama_model_load_from_file(path, params)) {
+    const auto * vocab = llama_model_get_vocab(model);
+    const char * tmpl = llama_model_chat_template(model, nullptr);
+    // Use vocab and the borrowed template before freeing model.
+    llama_model_free(model);
+}
+```
+
+See the [tokenizer notes](../../src/rad1-text/README.md) for UTF-8,
+special tokens and short-buffer handling. Check `INT32_MIN` before
+negating a size result. The API returns the stored template. Rendering
+it and applying chat-specific end conditions are separate tasks. RAD1
+split paths, open `FILE *` handles, GGUF overrides, saving, context
+creation and inference remain unsupported. The explicit GGUF split API
+now checks that the supplied path count matches the file declaration.
+
+For an offline comparison, use a shared Linux build from [0629](#rad1-catalog-api)
+and C++20 for the [original scalar tokenizer](../../tests/rad1-vocab-donor.sh).
+
+```bash
+cmake --build build-cpu --target test-rad1-loader
+bash tests/rad1-vocab-donor.sh build-cpu "$MODEL"
+```
+
+The [differential test](../../tests/rad1-vocab-donor.cpp) checked every
+token spelling, token piece and EOG flag, the full template bytes, both
+BOS and special-token parsing options and all four detokenization flag
+combinations. These are counts of test inputs and calls, including
+repeated options. They give no evidence of model output quality.
+
+| Checkpoint | Tokens | Template bytes | Inputs | Encodes | Decodes |
+|---|---:|---:|---:|---:|---:|
+| Flash-Next | 248,077 | 9,004 | 590 | 2,360 | 9,440 |
+| Qwen4 | 248,077 | 11,895 | 590 | 2,360 | 9,440 |
+| Muse | 202,048 | 17,153 | 2,606 | 10,424 | 41,696 |
+| DeepSeek | 129,280 | 17,076 | 1,841 | 7,364 | 29,456 |
+| Hy | 120,832 | 17,234 | 1,390 | 5,560 | 22,240 |
+| Mistral | 262,144 | 8,625 | 1,558 | 6,232 | 24,928 |
+| Total | 1,210,458 | 80,987 | 8,575 | 34,300 | 137,200 |
+
 ## v85
 
 `[TAG_S1_RAD_V85]` · 0626. The default 1M gateway still uses

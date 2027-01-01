@@ -7,6 +7,8 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-rad1.h"
+#include "rad1-catalog.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -356,7 +358,25 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
     return model;
 }
 
+// [TAG_RAD1_VOCAB] Keep the on-disk architecture in metadata. Mapping to a
+// similarly named GGUF architecture would select an incompatible graph.
+struct llama_model_rad1_vocab final : llama_model_base {
+    llama_model_rad1_vocab(const llama_model_params & params, const rad1_reader & reader);
+    void load_arch_hparams(llama_model_loader &) override {
+        throw std::logic_error("RAD1 vocabulary has no GGUF hyperparameters");
+    }
+    void load_arch_tensors(llama_model_loader &) override {
+        throw std::logic_error("RAD1 vocabulary has no tensors");
+    }
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params &) const override {
+        throw std::logic_error("RAD1 vocabulary has no graph");
+    }
+};
+
 llama_model * llama_model_create(llama_model_loader & ml, const llama_model_params & params) {
+    if (ml.rad1 && params.vocab_only) {
+        return new llama_model_rad1_vocab(params, llama_rad1_reader(*ml.rad1));
+    }
     llm_arch arch = ml.get_arch();
     if (arch == LLM_ARCH_UNKNOWN) {
         throw std::runtime_error("unknown model architecture: '" + ml.get_arch_name() + "'");
@@ -1183,6 +1203,21 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
 }
 
+llama_model_rad1_vocab::llama_model_rad1_vocab(const llama_model_params & params, const rad1_reader & reader) :
+    llama_model_base(params) {
+    rad1_vocab_only = true;
+    hparams.vocab_only = true;
+    hparams.no_alloc = true;
+    name = reader.architecture();
+    pimpl->ftype = LLAMA_FTYPE_VOCAB_ONLY;
+    pimpl->desc_str = name + " RAD1 vocabulary";
+    gguf_kv.emplace("general.architecture", name);
+    if (!reader.vocab().chat_template.empty()) {
+        gguf_kv.emplace("tokenizer.chat_template", reader.vocab().chat_template);
+    }
+    vocab.load_rad1(reader);
+}
+
 llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
@@ -1843,7 +1878,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
 }
 
 std::string llama_model::arch_name() const {
-    return llm_arch_name(arch);
+    return rad1_vocab_only ? name : llm_arch_name(arch);
 }
 
 std::string llama_model::type_name() const {
@@ -2127,6 +2162,9 @@ void llama_model::print_info() const {
 
 // [TAG_CACHE_COMPAT2] the effective placement (see llama_model_placement_desc)
 std::string llama_model::placement_desc() const {
+    if (rad1_vocab_only) {
+        return "RAD1 vocabulary only";
+    }
     const auto dn = [](ggml_backend_dev_t d) { return d ? std::string(ggml_backend_dev_name(d)) : std::string("-"); };
     std::string r = "ngl=" + std::to_string(n_gpu_layers()) + ";split=" + std::to_string((int) split_mode()) + ";dev=[";
     for (const auto & d : devices) {
@@ -2858,11 +2896,11 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
 }
 
 int32_t llama_model_n_head(const llama_model * model) {
-    return model->hparams.n_head();
+    return model->rad1_vocab_only ? 0 : model->hparams.n_head();
 }
 
 int32_t llama_model_n_head_kv(const llama_model * model) {
-    return model->hparams.n_head_kv();
+    return model->rad1_vocab_only ? 0 : model->hparams.n_head_kv();
 }
 
 int32_t llama_model_n_swa(const llama_model * model) {
@@ -2908,6 +2946,9 @@ int32_t llama_n_head(const llama_model * model) {
 }
 
 llama_rope_type llama_model_rope_type(const llama_model * model) {
+    if (model->rad1_vocab_only) {
+        return LLAMA_ROPE_TYPE_NONE;
+    }
     switch (model->arch) {
         // these models do not use RoPE
         case LLM_ARCH_CLIP:
@@ -3201,6 +3242,9 @@ bool llama_model_has_encoder(const llama_model * model) {
 }
 
 bool llama_model_has_decoder(const llama_model * model) {
+    if (model->rad1_vocab_only) {
+        return false;
+    }
     switch (model->arch) {
         case LLM_ARCH_T5ENCODER: return false;
         default:                 return true;

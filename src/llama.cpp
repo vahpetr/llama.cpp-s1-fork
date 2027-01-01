@@ -316,7 +316,13 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
     try {
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
-            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+            params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides,
+            params.vocab_only);
+
+        // [TAG_RAD1_VOCAB] No device discovery or GGUF metadata for this path.
+        if (ml.rad1) {
+            return {0, llama_model_create(ml, params)};
+        }
 
         ml.tensor_read_lazy = params.tensor_read_lazy;
 
@@ -473,12 +479,17 @@ struct llama_model * llama_model_load_from_splits(
         size_t n_paths,
         struct llama_model_params params) {
     std::vector<std::string> splits;
-    if (n_paths == 0) {
-        LLAMA_LOG_ERROR("%s: list of splits is empty\n", __func__);
+    // [TAG_RAD1_VOCAB] GGUF split.count is uint16_t. Validate before reserve.
+    if (!paths || n_paths == 0 || n_paths > UINT16_MAX) {
+        LLAMA_LOG_ERROR("%s: invalid split count or list (%zu paths)\n", __func__, n_paths);
         return nullptr;
     }
     splits.reserve(n_paths);
     for (size_t i = 0; i < n_paths; ++i) {
+        if (!paths[i] || !paths[i][0]) {
+            LLAMA_LOG_ERROR("%s: missing path for split %zu\n", __func__, i);
+            return nullptr;
+        }
         splits.push_back(paths[i]);
     }
     return llama_model_load_from_file_impl(nullptr, nullptr, nullptr, splits.front(), splits, /*file*/ nullptr, params);
@@ -495,6 +506,10 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
 }
 
 void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
+    if (model->rad1_vocab_only) {
+        LLAMA_LOG_ERROR("%s: cannot save a RAD1 vocabulary as GGUF\n", __func__);
+        return;
+    }
     llama_model_saver ms(model);
     ms.add_kv_from_model();
     ms.add_tensors_from_model();

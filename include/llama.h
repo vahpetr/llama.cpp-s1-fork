@@ -163,6 +163,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
 
+        LLAMA_FTYPE_VOCAB_ONLY = 1023, // [TAG_RAD1_VOCAB] no weights loaded
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
 
@@ -601,7 +602,10 @@ extern "C" {
     LLAMA_API bool llama_rad1_read(struct llama_rad1_catalog * catalog, size_t tensor, size_t plane,
                                   uint64_t offset, void * dst, size_t bytes);
 
-    // Load a model from a file
+    // Load a model from a file. [TAG_RAD1_VOCAB] A single RAD1 v2 path with
+    // params.vocab_only supports the recognized ByteLevel BPE chains and
+    // embedded chat template. Context creation, saving and inference are
+    // unsupported for this handle. Use llama_rad1_open for raw metadata.
     // If the file is split into multiple parts, the file name must follow this pattern: <name>-%05d-of-%05d.gguf
     // If the split file name does not follow this pattern, use llama_model_load_from_splits
     LLAMA_API struct llama_model * llama_model_load_from_file(
@@ -613,8 +617,8 @@ extern "C" {
                                    FILE * file,
               struct llama_model_params   params);
 
-    // Load a model from multiple splits (support custom naming scheme)
-    // The paths must be in the correct order
+    // Load a GGUF model from an ordered list of paths (custom naming supported).
+    // Supply exactly the declared split count, or one path for an unsplit GGUF.
     LLAMA_API struct llama_model * llama_model_load_from_splits(
                              const char ** paths,
                                  size_t    n_paths,
@@ -1264,8 +1268,9 @@ extern "C" {
     /// @details Convert the provided text into tokens.
     /// @param tokens The tokens pointer must be large enough to hold the resulting tokens.
     /// @return Returns the number of tokens on success, no more than n_tokens_max
-    /// @return Returns a negative number on failure - the number of tokens that would have been returned
-    /// @return Returns INT32_MIN on overflow (e.g., tokenization result size exceeds int32_t limit)
+    /// @return Returns the negated token count if the buffer is too small.
+    /// @return Returns INT32_MIN on overflow or RAD1 validation failure (including malformed UTF-8).
+    ///         Check for INT32_MIN before negating the result.
     /// @param add_special Allow to add BOS and EOS tokens if model is configured to do so.
     /// @param parse_special Allow tokenizing special and/or control tokens which otherwise are not exposed and treated
     ///                      as plaintext. Does not insert a leading space.
@@ -1294,7 +1299,9 @@ extern "C" {
     /// @details Convert the provided tokens into text (inverse of llama_tokenize()).
     /// @param text The char pointer must be large enough to hold the resulting text.
     /// @return Returns the number of chars/bytes on success, no more than text_len_max.
-    /// @return Returns a negative number on failure - the number of chars/bytes that would have been returned.
+    /// @return Returns the negated byte count if the buffer is too small.
+    /// @return Returns INT32_MIN on invalid buffer arguments or if the byte count exceeds INT32_MAX.
+    ///         Check for INT32_MIN before negating the result.
     /// @param remove_special Allow to remove BOS and EOS tokens if model is configured to do so.
     /// @param unparse_special If true, special tokens are rendered in the output.
     LLAMA_API int32_t llama_detokenize(

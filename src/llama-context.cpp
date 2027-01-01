@@ -5719,6 +5719,12 @@ llama_context * llama_init_from_model_swa(
         return nullptr;
     }
 
+    // [TAG_RAD1_VOCAB] No graph, KV cache or serializable inference state.
+    if (model->rad1_vocab_only) {
+        LLAMA_LOG_ERROR("%s: cannot create a context from a RAD1 vocabulary\n", __func__);
+        return nullptr;
+    }
+
     // [TAG_SPARSE_KV] Only the global K/V of the real target is sparse.
     // DFlash and MTP retain their original independent/shared memory policy.
     const char * sparse = std::getenv("LLAMA_KV_SPARSE");

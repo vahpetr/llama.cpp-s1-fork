@@ -36,6 +36,7 @@ const char * llama_ftype_name(llama_ftype ftype) {
     static constexpr size_t guessed_prefix_len = sizeof(LLAMA_FTYPE_PREFIX) - 1;
     const char * name;
     switch ((enum llama_ftype) (ftype & ~LLAMA_FTYPE_GUESSED)) {
+        case LLAMA_FTYPE_VOCAB_ONLY:       name = LLAMA_FTYPE_PREFIX "vocabulary only"; break;
         case LLAMA_FTYPE_ALL_F32:          name = LLAMA_FTYPE_PREFIX "all F32"; break;
         case LLAMA_FTYPE_MOSTLY_F16:       name = LLAMA_FTYPE_PREFIX "F16"; break;
         case LLAMA_FTYPE_MOSTLY_BF16:      name = LLAMA_FTYPE_PREFIX "BF16"; break;
@@ -533,8 +534,9 @@ namespace GGUFMeta {
 
 // [TAG_RAD1_LOADER] Select by magic, never by extension. Check and parse
 // the same open handle. A damaged RAD1 must never retry as GGUF.
-static gguf_context * load_model_header(const char * path, gguf_init_params params, bool split) {
-    std::unique_ptr<FILE, int (*)(FILE *)> file(ggml_fopen(path, "rb"), std::fclose);
+static gguf_context * load_model_header(const char * path, gguf_init_params params, bool split,
+                                        std::shared_ptr<llama_rad1_catalog> * vocab = nullptr) {
+    llama_rad1_file file(ggml_fopen(path, "rb"), std::fclose);
     if (!file) {
         throw std::runtime_error(format("failed to open model '%s': %s", path, strerror(errno)));
     }
@@ -543,11 +545,15 @@ static gguf_context * load_model_header(const char * path, gguf_init_params para
             throw std::runtime_error("RAD1 does not support split loading");
         }
         try {
-            llama_rad1_validate(file.get());
+            auto catalog = llama_rad1_open_file(std::move(file));
+            if (vocab) {
+                *vocab = std::move(catalog);
+                return nullptr;
+            }
         } catch (const std::exception & e) {
             throw std::runtime_error(std::string("invalid RAD1: ") + e.what());
         }
-        throw std::runtime_error("RAD1 v2 inference is not implemented, use llama_rad1_open for the catalog");
+        throw std::runtime_error("RAD1 v2 inference is not implemented, use vocab_only or llama_rad1_open");
     }
     return gguf_init_from_file_ptr(file.get(), params);
 }
@@ -564,7 +570,8 @@ llama_model_loader::llama_model_loader(
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        bool vocab_only)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
@@ -590,7 +597,13 @@ llama_model_loader::llama_model_loader(
             /*.ctx      = */ &ctx,
         };
 
-        metadata_ptr.reset(load_model_header(fname.c_str(), params, !splits.empty()));
+        metadata_ptr.reset(load_model_header(fname.c_str(), params, !splits.empty(), vocab_only ? &rad1 : nullptr));
+        if (rad1) {
+            if (!kv_overrides.empty()) {
+                throw std::runtime_error("GGUF metadata overrides are unsupported for RAD1");
+            }
+            return;
+        }
         metadata = metadata_ptr.get();
         if (metadata == nullptr) {
             throw std::runtime_error(format("%s: failed to load model from %s", __func__, fname.c_str()));
@@ -617,6 +630,13 @@ llama_model_loader::llama_model_loader(
         }
         uint16_t n_split = 0;
         get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);
+        // [TAG_RAD1_VOCAB] Never silently ignore an extra path (including RAD1)
+        // on a single-file GGUF. Compare without narrowing the supplied count.
+        const size_t expected_splits = std::max<size_t>(1, n_split);
+        if (!splits.empty() && splits.size() != expected_splits) {
+            throw std::runtime_error(format("invalid split count, given: %zu splits, but expected %zu",
+                                            splits.size(), expected_splits));
+        }
 
         // Load additional GGML contexts
         if (n_split > 1) {
@@ -631,11 +651,6 @@ llama_model_loader::llama_model_loader(
             // generate list of splits if needed
             if (splits.empty()) {
                 splits = llama_get_list_splits(fname, idx, n_split);
-            }
-
-            // in case user give a custom list of splits, check if it matches the expected number
-            if (n_split != (uint16_t)splits.size()) {
-                throw std::runtime_error(format("invalid split count, given: %zu splits, but expected %d", splits.size(), n_split));
             }
 
             if (trace > 0) {

@@ -62,22 +62,24 @@ struct index_stream {
 
 } // namespace
 
-void llama_rad1_validate(FILE * file) {
-    index_stream index(file);
-}
-
-using rad1_file = std::unique_ptr<FILE, int (*)(FILE *)>;
-
 struct llama_rad1_catalog {
-    rad1_file file;
+    llama_rad1_file file;
     index_stream index;
 
-    explicit llama_rad1_catalog(rad1_file fp) : file(std::move(fp)), index(file.get()) {}
+    explicit llama_rad1_catalog(llama_rad1_file fp) : file(std::move(fp)), index(file.get()) {}
 };
+
+std::shared_ptr<llama_rad1_catalog> llama_rad1_open_file(llama_rad1_file file) {
+    return std::make_shared<llama_rad1_catalog>(std::move(file));
+}
+
+const rad1_reader & llama_rad1_reader(const llama_rad1_catalog & c) {
+    return c.index.reader;
+}
 
 llama_rad1_catalog * llama_rad1_open(const char * path) {
     try {
-        rad1_file file(path ? ggml_fopen(path, "rb") : nullptr, std::fclose);
+        llama_rad1_file file(path ? ggml_fopen(path, "rb") : nullptr, std::fclose);
         if (!file) {
             throw std::runtime_error("cannot open model file");
         }

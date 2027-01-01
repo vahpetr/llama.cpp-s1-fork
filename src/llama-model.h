@@ -617,6 +617,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
+    // [TAG_RAD1_VOCAB] A vocabulary has no GGUF architecture or graph.
+    bool rad1_vocab_only = false;
 
     std::string name = "n/a";
 
