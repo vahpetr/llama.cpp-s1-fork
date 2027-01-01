@@ -1450,6 +1450,18 @@ and was not in the gated configuration. Patch numbers: docs/s1/PATCHES.md.
 | `GGML_VK_DISPATCH_LOG=1` | 0 | 0230: one `[vk-dispatch]` line per MUL_MAT / MUL_MAT_ID / MUL_MAT_ROWS dispatch decision: path, types, m / n / k, n_as / n_used, pipeline, split_k, mmvq / mmq; no barrier | DIAG | - |
 | `LLAMA_SPEC_TRACE_IDS=1` | 0 | 0238: one `[spec-ids]` line per speculative verify round: round, n_past, the drafted ids, width, the accepted ids, draft / catch-up / verify wall time, n_att (draft positions sampled). For comparing draft proposals between two builds | DIAG | - |
 
+## RAD1 Vision
+
+| Параметр | Действие |
+| --- | --- |
+| `mm-max-patches` | В базовых профилях v85 задан 0. Для [сборки Vision](../../tools/rad1-direct/vision/README.md) профиль Qwen4 на S1 задаёт 16384. |
+
+## RAD1 RDNA
+
+| Параметр | Действие |
+| --- | --- |
+| `build-rdna.sh ROCM_PATH OUT ARCH` | [Сборка HIP-ядер](../../vendor/radiance-rdna/README.md) для gfx1150, gfx1151, gfx1152, gfx1200 или gfx1201. Выбор задаётся явно. |
+
 ## Test / debug only
 
 `LLAMA_GDN_NO_DIRECT`, `LLAMA_SERVER_DEBUG_FAULT=slot|decode|ckpt`, `LLAMA_PLE_DUMP=<file>`, `LLAMA_KLD_DUMP=<file>`
