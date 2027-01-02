@@ -1,5 +1,22 @@
 # llama.cpp for Strix Halo
 
+## v88 · Images and video with RAD1
+
+Use the [same model names](deploy/rad1/README.md#qwen4-vision) for text and
+images on Radeon 8060S (gfx1151). Qwen4, Flash-Next, Muse and Hy4.1 also
+support video input with the matching checkpoints. Qwen4 lets you [choose
+concurrency](deploy/rad1/README.md#choosing-concurrency) and opt into
+[gradual KV allocation](docs/s1/KNOBS.md#rad1-kv-preallocation). Long
+prompts still need room for growth.
+
+The Linux amd64 images `vahpetr/llama-cpp-s1-fork:v88` and `:v88k`
+contain the same programs. The default `/app/llama-server` runs Vulkan GGUF.
+Its updated Web UI checks the available context before sending and checks
+again after compaction. For the v86 text runtime, use
+`/opt/rad1/text/serve`. The image contains no model weights.
+
+[Release notes](docs/s1/RELEASE-NOTES.md#v88) · [Build and verify](deploy/image/README.md#build-and-verify-v88) · [Roll back](docs/s1/DEPLOY.md#5-rollback)
+
 [RAD1 performance](#rad1-performance-on-gfx1151) · [RAD1 profiles](deploy/rad1/README.md#choose-a-profile) · [Vulkan and GGUF](#vulkan-and-gguf-alternatives) · [Benchmark details](docs/s1/RAD1-BENCHMARKS.md)
 
 ## RAD1 text and GGML on gfx1151

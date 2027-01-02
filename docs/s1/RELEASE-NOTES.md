@@ -1,5 +1,46 @@
 # Release notes
 
+## v88
+
+This release adds [Qwen4 Vision](../../deploy/rad1/README.md#qwen4-vision)
+to the direct RAD1 server on Radeon 8060S (gfx1151). The Linux amd64
+image has two versioned tags, `v88` and `v88k`, for the same build.
+Model files are separate. Existing GGUF and RAD1 text executables are
+inherited from [v86](#v86).
+
+* Run `/opt/rad1/serve qwen4`. Image input is enabled for all six RAD1
+  model names. Qwen4, Flash-Next, Muse and Hy4.1 also support video
+  with their matching checkpoints. The standard Qwen4
+  profile keeps two slots, MTP2 and static KV. The optional
+  [KV allocator](KNOBS.md#rad1-kv-preallocation) starts with 8,192
+  positions of page backing and can grow or return unused memory.
+  Its full-window peak can reach the same size as static KV. The
+  configured 1,048,576 positions are a capacity limit. Full-window
+  accuracy and generation speed on real weights remain unverified.
+* The GGUF Web UI now estimates the pending request again after
+  compaction and retains unsent drafts and files on refusal. A known
+  limit also applies to the first message. All 875 UI unit tests passed.
+  Server-side prompt formatting can change the final token count.
+* [RDNA build instructions](../../vendor/radiance-rdna/README.md)
+  cover additional HIP targets. The packaged Vision path targets
+  gfx1151. Other architectures have no full-model validation here.
+
+For Qwen4 we exercised three concurrent text requests with one, two
+and three slots and staged KV allocation. Each configuration completed
+all seven groups. This used the same Qwen4 binaries and YAML as the
+release, before adding the other model families to the launcher.
+The test checked completion, without grading answer quality.
+
+On CPU the bundled server loaded a local LFM2-350M Q4_0 GGUF, returned
+the packaged index page byte for byte and generated four tokens.
+This checks the local HTTP route and static asset selection. It does
+not exercise a browser or Vulkan inference.
+
+Check the [build and verification instructions](../../deploy/image/README.md#build-and-verify-v88).
+Keep the previous image and profile, use a fresh directory for GGUF
+slots and let active requests finish before switching. To roll back,
+restore the previous image, launch options and matching slot directory.
+
 ## v86
 
 The Linux amd64 profiles use `v86` on gfx1151 and `v86k` for the

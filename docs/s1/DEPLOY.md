@@ -1,5 +1,11 @@
 # Deploying the s1 brain and 780M hands
 
+For the optional v88 image, choose `LLAMA_S1_IMAGE=vahpetr/llama-cpp-s1-fork:v88`
+for GGUF templates that accept this setting. The existing Compose
+defaults remain pinned. Use [separate instructions](../../deploy/rad1/README.md#qwen4-vision)
+for the direct Qwen4 Vision service on gfx1151. Keep the active profile
+and its data until you have verified the new image and rollback path.
+
 The s1 default is [Qwen3.8 Flash-Next Radiance 1M](../../deploy/radiance/README.md)
 via `deploy/s1/setup-brain.sh`. Choose `BRAIN_CTX=256k` for native context.
 Stop the old profile using its original Compose file before starting

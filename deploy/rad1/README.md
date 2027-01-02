@@ -1,3 +1,100 @@
+# Qwen4 Vision
+
+Use `/opt/rad1/serve` and your model name on **Radeon 8060S (gfx1151)**.
+The v88 launcher enables the media path with FFmpeg by default. Use
+the exact [RAD1 checkpoints](MODELS.sha256). Their metadata names a
+vision encoder. None of these files includes an audio encoder.
+
+| Model argument | Image input | Video input |
+|---|---|---|
+| `qwen4`, `flashnext`, `muse`, `hy41` | Yes | Yes |
+| `mistral5`, `deepseek41` | Yes | No |
+
+These are processor capabilities. Check the loaded server's `/props`
+before sending media. For a supported clip, use a `video_url` content
+part with `video_url.url` set to a base64 video data URL. Video frames
+consume context. The packaged profiles use a 16,384-patch encoder pass
+budget, rounded down as needed for the model's merge size. This setting
+does not measure visual accuracy. To keep the previous text runtime,
+use `/opt/rad1/text/serve` with the original profile name.
+
+The following example uses Qwen4 with MTP2, two sequence slots and
+one request in flight. Both `v88` and `v88k` contain the same programs. Use the 780M for the
+existing Vulkan paths only. The direct server requires a compatible RAD1
+checkpoint and runs separately from the GGUF Web UI and the gateway.
+
+Check the configuration first. This step uses no GPU or weights.
+
+```bash
+image=docker.io/vahpetr/llama-cpp-s1-fork:v88
+docker run --rm --network none --read-only --cap-drop ALL --user 65532:65532 \
+  --entrypoint /opt/rad1/serve "$image" qwen4 --check
+```
+
+For generation use a trusted Linux host with an idle GPU, ample unified
+memory and port 18081 free. The profile budgets 60 GiB for GPU memory,
+8 GiB for host data and 10 GiB of host headroom. It configures a maximum
+of 1,048,576 positions including generation. The full window has not
+been validated with this model and image. Use the exact Qwen4 IQ4R V4
+checkpoint in [MODELS.sha256](MODELS.sha256), readable by UID 65532.
+From the fork root, set `RAD1_MODEL` to its absolute path and run in Bash.
+
+```bash
+set -eu
+: "${RAD1_MODEL:?absolute path to Qwen4 IQ4R V4 .rad}"
+hash=$(awk '/ qwen4-35b-a3b-uncensored-iq4r-v4.rad$/ {print $1}' deploy/rad1/MODELS.sha256)
+printf '%s  %s\n' "$hash" "$RAD1_MODEL" | sha256sum --check --strict -
+docker run --rm --init --name s1-qwen4-vision --network host --read-only \
+  --cap-drop ALL --security-opt no-new-privileges --ulimit core=0 \
+  --user 65532:65532 --group-add "$(stat -c %g /dev/dri/renderD128)" \
+  --device /dev/kfd --device /dev/dri/renderD128 --pids-limit 384 \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=128m,mode=1777 \
+  --mount "type=bind,src=$RAD1_MODEL,dst=/model.rad,readonly" \
+  --entrypoint /opt/rad1/serve "$image" qwen4
+```
+
+The server listens on loopback without authentication. Host networking
+also permits outbound connections. In another terminal, wait for
+`curl -fsS http://127.0.0.1:18081/health`, then send a local JPEG.
+
+```bash
+python3 - photo.jpg <<'IMAGE' | curl -fsS http://127.0.0.1:18081/v1/chat/completions -H 'Content-Type: application/json' --data-binary @-
+import base64, json, pathlib, sys
+url = "data:image/jpeg;base64," + base64.b64encode(pathlib.Path(sys.argv[1]).read_bytes()).decode()
+content = [{"type": "text", "text": "Describe this image."},
+           {"type": "image_url", "image_url": {"url": url}}]
+print(json.dumps({"model": "qwen4", "messages": [{"role": "user", "content": content}], "max_tokens": 256}))
+IMAGE
+```
+
+When all requests have finished, stop the foreground process. To try
+the [experimental KV allocator](../../docs/s1/KNOBS.md#rad1-kv-preallocation)
+append `--kv-prealloc on` after `qwen4`. Check it offline with
+`qwen4 --check --kv-prealloc on`. This selects the
+[second YAML](../image/qwen4-prealloc-v88.yaml), which changes only that
+setting. With no flags the [static profile](../image/qwen4-vision-v88.yaml)
+allows two sequence slots and one in-flight request.
+
+### Choosing concurrency
+
+Set `--slots 1`, `--slots 2` or `--slots 3` after `qwen4` to
+set the sequence slots **and** the maximum number of in-flight requests
+to the same value. For example, check a three-request profile first.
+
+```bash
+docker run --rm --network none --read-only --cap-drop ALL --user 65532:65532 \
+  --entrypoint /opt/rad1/serve "$image" qwen4 --check --slots 3 --kv-prealloc on
+```
+
+To run that profile, use the generation command above with
+`qwen4 --slots 3 --kv-prealloc on` after the image. Each flag may appear
+only once. The image contains a separate YAML for each combination.
+A bind mount over the default YAML will not change those files.
+`--check` validates configuration syntax without testing GPU allocation.
+Concurrent requests share the available KV capacity. Increasing the
+slot count does not guarantee that each request can use the full
+configured token window at the same time.
+
 # RAD1 text and GGML on gfx1151
 
 The v86 image keeps three separate serving paths. Running the image starts

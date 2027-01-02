@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# [TAG_RAD1_KV_PREALLOC] Explicit opt-in. The v86 text path remains separate.
+set -eu
+usage() {
+    echo 'Usage: /opt/rad1/serve-vision qwen4 [--check] [--kv-prealloc on|off] [--slots 1|2|3]' >&2
+    exit 2
+}
+[ "${1:-}" = qwen4 ] || usage
+shift
+check=
+slots=
+prealloc=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --check)
+            [ -z "$check" ] || usage
+            check=--check ;;
+        --kv-prealloc)
+            [ -z "$prealloc" ] && [ "$#" -ge 2 ] || usage
+            case "$2" in on|off) prealloc=$2 ;; *) usage ;; esac
+            shift ;;
+        --slots)
+            [ -z "$slots" ] && [ "$#" -ge 2 ] || usage
+            case "$2" in 1|2|3) slots=-$2 ;; *) usage ;; esac
+            shift ;;
+        *) usage ;;
+    esac
+    shift
+done
+suffix=
+if [ "$prealloc" = on ]; then suffix=-prealloc; fi
+config="qwen4${slots}${suffix}.yaml"
+root=/opt/rad1/vision
+export HOME=/tmp TMPDIR=/tmp XDG_CACHE_HOME=/tmp/.cache RADIANCE_HOME="$root"
+unset LD_LIBRARY_PATH
+cd /tmp
+exec /opt/radiance/runtime/ld-linux-x86-64.so.2 --inhibit-cache \
+    --library-path /opt/radiance/runtime/lib:/opt/radiance/lib \
+    "$root/bin/radiance" --config "$root/$config" $check

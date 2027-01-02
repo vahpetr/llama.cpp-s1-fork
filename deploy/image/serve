@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# [TAG_RAD1_V88] Use the matching media runtime for ordinary RAD1 model names.
+set -eu
+root=/opt/rad1
+usage() {
+    echo 'Usage: /opt/rad1/serve {qwen4|flashnext|mistral5|muse|deepseek41|hy41} [--check]' >&2
+    echo 'Qwen4 only: [--kv-prealloc on|off] [--slots 1|2|3]' >&2
+    exit 2
+}
+case "${1:-}" in
+    qwen4) exec "$root/serve-vision" "$@" ;;
+    flashnext|mistral5|muse) extra= ;;
+    deepseek41) extra=deepseek41 ;;
+    hy41) extra=hyv4flash ;;
+    flashnext-fixed|mistral5-aligned|qwen4-auto|hy41-dfly)
+        exec "$root/text/serve" "$@" ;;
+    *) usage ;;
+esac
+alias=$1
+shift
+[ "$#" = 0 ] || { [ "$#" = 1 ] && [ "$1" = --check ]; } || usage
+export HOME=/tmp TMPDIR=/tmp XDG_CACHE_HOME=/tmp/.cache RADIANCE_HOME="$root/vision"
+if [ -n "$extra" ]; then
+    export RADIANCE_HOME="$root/optional/$extra:$RADIANCE_HOME:$root/optional/gfx1151"
+fi
+unset LD_LIBRARY_PATH
+cd /tmp
+exec /opt/radiance/runtime/ld-linux-x86-64.so.2 --inhibit-cache \
+    --library-path /opt/radiance/runtime/lib:/opt/radiance/lib \
+    "$root/vision/bin/radiance" --config "$root/vision/$alias.yaml" "$@"

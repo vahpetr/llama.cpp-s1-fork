@@ -1,0 +1,32 @@
+server:
+  host: 127.0.0.1
+  port: 18081
+  no-cors: true
+memory:
+  gpu-memory-mib: 61440
+  host-mib: 8192
+  host-headroom-mib: 10240
+scheduler:
+  max-in-flight: 1
+models:
+  qwen4:
+    model: "/model.rad"
+    mm-max-patches: 16384
+    tp: 1
+    placement: all_vram
+    ngram-placement: disk
+    max-model-len: 1048576
+    kv-cache-dtype: i8
+    max-num-seqs: 2
+    max-num-batched-tokens: 2048
+    checkpoint-interval: 1024
+    checkpoint-slots: 2
+    prefix-cache-mib: 512
+    prefix-resume: nearest
+    num-speculative-tokens: 2
+    draft-hybrid: off
+    draft-depth: fixed
+    draft-window: fixed
+    draft-coupling: on
+    draft-verify: token
+    kv-prealloc: on

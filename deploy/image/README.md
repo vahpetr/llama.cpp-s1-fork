@@ -1,3 +1,71 @@
+# Build and verify v88
+
+The Linux amd64 [recipe](flash-next-v88.Dockerfile) adds one layer to
+the digest-pinned v86 image. It supplies the [RAD1 launcher](serve),
+two executables, ten plugins, thirteen profiles, a notice and the updated GGUF
+Web UI. The parent supplies the runtime loader, FFmpeg and HIP libraries.
+The default GGUF server reads its UI from `LLAMA_ARG_STATIC_PATH=/opt/s1-ui-v88`.
+To override it pass `--path` to llama-server. Keep the image working
+directory `/app` so that the server can locate its shared libraries.
+The [image receipt](runtime-v88.json) identifies the local OCI archive
+before registry compression. For deployment, use the public registry
+digest in the release attachment `s1-rad1.json`. Its configuration and
+ordered uncompressed layer hashes must match the receipt.
+
+The inherited Radiance licenses and notices are under `/opt/rad1/licenses`.
+For FFmpeg see `/opt/radiance/runtime/doc/ffmpeg` for the upstream source,
+configuration, license and LGPL text. See also [changes in v88](NOTICE-v88.md).
+
+Use the [local build prerequisites](#full-local-build), Python 3.11+,
+Node 24 with npm, Ninja, CMake and a complete gfx1151 ROCm SDK.
+Supply a matching FFmpeg 8.1.3 development tree under `FFMPEG_SDK`
+with headers, shared libraries and pkg-config files in `lib/pkgconfig`.
+Use the following commands in Bash from the fork root. The dash skips
+the optional byte comparison with an old v85 build tree.
+Keep source and SDK paths free of spaces.
+
+```bash
+set -euo pipefail
+out=$(mktemp -d)
+export CMAKE_BUILD_PARALLEL_LEVEL=4
+tool=tools/rad1-direct
+for variant in cpu hip; do
+  bash "$tool/build-vision-v88.sh" "$variant" - "$FFMPEG_SDK" "$ROCM_PATH" "$out/$variant"
+done
+bash "$tool/test-kv-prealloc.sh" "$out/cpu" "$FFMPEG_SDK" "$out/check"
+(cd tools/ui && npm ci && npm run test:unit -- --run && npm run check && LLAMA_BUILD_NUMBER=s1-v88 npm run build)
+python3 -IB deploy/image/package-s1-v88.py "$out/hip" tools/ui/dist "$out/context"
+docker build --network none -f deploy/image/flash-next-v88.Dockerfile -t s1-v88-local "$out/context"
+docker run --rm --network none --read-only --entrypoint sha256sum s1-v88-local -c --quiet /opt/rad1/v88.sha256
+docker run --rm --network none --read-only --entrypoint /opt/rad1/serve s1-v88-local qwen4 --check
+```
+
+Recompile all objects together when changing the engine configuration.
+Use the [Vision instructions](../rad1/README.md#qwen4-vision) to test
+generation separately. Docker metadata, UI build versions and compression
+can change the digest of a local rebuild.
+
+## Release metadata
+
+For maintainers, after the registry has accepted both immutable tags,
+use a full clone at the release commit and Skopeo to create the GitHub
+release attachment. Set `PUBLIC_DIGEST` to the verified registry manifest
+digest, including `sha256:`. Compare it with the public digest independently
+before announcing the release.
+
+```bash
+python3 -IB deploy/image/release-manifest.py v88 "$PUBLIC_DIGEST" > s1-rad1.json
+sha256sum s1-rad1.json > s1-rad1.sha256
+```
+
+[The generator](release-manifest.py) reads both tags anonymously and
+checks the common manifest, Linux amd64 configuration and ordered
+uncompressed layer IDs against the build receipt committed at HEAD.
+It does not upload data. The attachment provides paths and immutable
+identifiers for client catalogs. It contains no executable commands,
+model weights or local configuration. Keep a trusted copy of its hash
+with the release record.
+
 # Build and verify v86
 
 The [Linux amd64 Dockerfile](flash-next-v86.Dockerfile) keeps the default

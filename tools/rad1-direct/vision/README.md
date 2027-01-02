@@ -1,13 +1,30 @@
-# Qwen4 Vision для локального v85
+# Qwen4 Vision for a local v85 build
 
-Сборка сохраняет HIP-ядра, архитектуры, обработчик чата и оптимизации v85. В Radiance 2.14.0 только единицы трансляции `core/mm/media.cpp` и `core/mm/mp4.cpp` зависят от `RAD_HAVE_FFMPEG`. Пересобираем их из проверенных исходников, заменяем объекты в копии архива и повторяем линковку обеих стандартных программ. Библиотеки FFmpeg уже поставляются родительским образом. Экспериментальная сборка aligned остаётся прежней.
+For the **v88** image use the [full rebuild](../../../deploy/image/README.md#build-and-verify-v88).
+The older recipe below preserves the v85 HIP kernels, model architectures,
+chat handler and optimizations. Only two Radiance 2.14.0 translation units,
+`core/mm/media.cpp` and `core/mm/mp4.cpp`, depend on `RAD_HAVE_FFMPEG`.
+The script rebuilds them from verified sources, replaces the objects in
+a copy of the archive and relinks both standard programs. The parent
+image already supplies FFmpeg. The experimental aligned build stays intact.
 
-Нужны исходное дерево сборки v85 (после base и relink с установленными SDK и Ninja), локальный образ `flash-next:vulkan-v85`, [архив FFmpeg 8.1.3](https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz), Python с Pillow и новый каталог вывода. Сценарий использует команды из доверенного дерева сборки. Запускайте от имени владельца дерева.
+Use the original v85 build tree after the base and relink stages, with
+its SDKs and Ninja installed. You also need the local image
+`flash-next:vulkan-v85`, the [FFmpeg 8.1.3 archive](https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz),
+Python with Pillow and a new output directory. The script runs commands
+from the build tree. Use a trusted tree and run as its owner.
 
 ```bash
 bash tools/rad1-direct/vision/rebuild.sh "$V85_BUILD" "$FFMPEG_ARCHIVE" "$OUTPUT"
 ```
 
-Сценарий проверяет входные файлы и контрольные суммы в образе, проверяет декодирование PNG, JPEG и WebP на CPU, сохраняет ID в `image.id`. Рабочий тег не меняется. При повторной сборке ID может измениться из-за метаданных Docker. Перед установкой сверяйте бинарные файлы и обновляйте закреплённые версии в piagent.
+The script verifies the inputs and image checksums, tests PNG, JPEG and
+WebP decoding on the CPU and records the image ID in `image.id`. It
+leaves the active tag untouched. Docker metadata can change the ID
+across builds. Compare the binaries before updating any pinned version
+in piagent.
 
-Для штатного запуска нужен отдельный Compose-профиль piagent с `mm-max-patches: 16384`. Старые профили монтируют текстовый YAML поверх встроенного. Тестируйте распознавание через сервер `/opt/rad1/serve qwen4`. Проверка конфигурации с `--check` сама по себе не подтверждает работу зрения.
+The v85 deployment needs a separate piagent Compose profile with
+`mm-max-patches: 16384`. Older text profiles mount their own YAML over the
+bundled file. To test image recognition use the actual v85 Vision server
+`/opt/rad1/serve qwen4`. The `--check` option validates configuration only.

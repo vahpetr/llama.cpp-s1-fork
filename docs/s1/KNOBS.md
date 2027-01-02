@@ -1452,15 +1452,15 @@ and was not in the gated configuration. Patch numbers: docs/s1/PATCHES.md.
 
 ## RAD1 Vision
 
-| Параметр | Действие |
+| Option | Effect |
 | --- | --- |
-| `mm-max-patches` | В базовых профилях v85 задан 0. Для [сборки Vision](../../tools/rad1-direct/vision/README.md) профиль Qwen4 на S1 задаёт 16384. |
+| `mm-max-patches` | Base v85 profiles use 0. The S1 Qwen4 [Vision build](../../tools/rad1-direct/vision/README.md) sets 16384. |
 
 ## RAD1 RDNA
 
-| Параметр | Действие |
+| Option | Effect |
 | --- | --- |
-| `build-rdna.sh ROCM_PATH OUT ARCH` | [Сборка HIP-ядер](../../vendor/radiance-rdna/README.md) для gfx1150, gfx1151, gfx1152, gfx1200 или gfx1201. Выбор задаётся явно. |
+| `build-rdna.sh ROCM_PATH OUT ARCH` | [Build HIP kernels](../../vendor/radiance-rdna/README.md) for an explicit target of gfx1150, gfx1151, gfx1152, gfx1200 or gfx1201. |
 
 ## Test / debug only
 
@@ -1471,7 +1471,7 @@ and was not in the gated configuration. Patch numbers: docs/s1/PATCHES.md.
 
 `[TAG_RAD1_KV_PREALLOC]` · 0639 · opt-in scheduling experiment
 
-The [v88 Vision launcher](../../deploy/image/serve-vision) accepts
+The [v88 launcher](../../deploy/image/serve) accepts
 `qwen4 [--check] [--kv-prealloc on|off] [--slots 1|2|3]`. The default is off. The launcher
 selects a complete model YAML before it starts the server. In a custom
 configuration, set `kv-prealloc: on` under `models.qwen4`. Keep the rebuilt
@@ -1509,3 +1509,13 @@ After a summary it checks the new conversation again before sending.
 When a request still exceeds the estimate, shorten it and retry manually.
 An unknown window or a later server-side template change can invalidate
 the estimate. This check applies to the interactive chat send flow.
+
+## v88
+
+`[TAG_RAD1_V88]` · 0641 · packaging
+
+`LLAMA_ARG_STATIC_PATH=/opt/s1-ui-v88` selects the bundled Web UI in
+the GGUF server. Keep the existing server entrypoint and use `--path`
+for your own assets. [Qwen4 Vision](../../deploy/rad1/README.md#qwen4-vision)
+and the other five RAD1 models use `/opt/rad1/serve` on gfx1151.
+Use `/opt/rad1/text/serve` to keep the previous text runtime.

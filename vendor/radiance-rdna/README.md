@@ -1,15 +1,19 @@
-# HIP для Radiance на RDNA 3.5 и RDNA 4
+# Radiance HIP kernels for RDNA 3.5 and RDNA 4
 
-Сборка `tools/rad1-direct/build-rdna.sh` выпускает плагины ABI 54 для движка RAD1. Она не меняет стандартный бэкенд GGUF, запущенный сервер или теги Docker.
+`tools/rad1-direct/build-rdna.sh` builds ABI 54 plugins for the RAD1
+engine. It leaves the GGUF backend, running server and Docker tags intact.
 
-| Цель ROCm | Специализированная библиотека | Общие ядра, включая операции зрения |
+| ROCm target | Specialized library | Common kernels, including vision |
 | --- | --- | --- |
 | gfx1150, gfx1151, gfx1152 | libhalo.so | libgeneric.so |
 | gfx1200, gfx1201 | libr4d.so | libgeneric.so |
 
-## Сборка
+## Build
 
-Нужны Linux x86-64, HIP SDK с AMD Clang и llvm-objdump, g++, Ninja, CMake и [зависимости RAD1](../radiance/IMPORT.md#build-from-the-fork-root). Из корня форка укажите цель и новый каталог сборки. Для каждой архитектуры нужен отдельный каталог. Карта для кросс-компиляции не нужна.
+Use Linux x86-64, a HIP SDK with AMD Clang and llvm-objdump, g++, Ninja,
+CMake and the [RAD1 dependencies](../radiance/IMPORT.md#build-from-the-fork-root).
+In the fork root, select the target and a new output directory. Use a
+separate directory for each target. Cross-compilation works without a GPU.
 
 ```bash
 arch=gfx1151
@@ -19,18 +23,43 @@ kernels="$out/build/radiance_home/kernels"
 bash tools/rad1-direct/test-rdna.sh "$ROCM_PATH" "$kernels" "$arch"
 ```
 
-Проверка сопоставляет архитектуру всех HIP-объектов с аргументом, проверяет отказ для несовместимого семейства и читает через `dlopen` версию ABI, тип плагина, имя и `build_target`. Запускайте её только для доверенных сборок. Четвёртым аргументом можно передать локальный репозиторий Radiance для побайтового сравнения исходников с зафиксированной версией. Для проверки одного файла без загрузки библиотеки есть `check-rdna.sh ROCM_PATH PLUGIN ARCH`.
+The test checks the architecture of every HIP object, rejects incompatible
+families and reads the ABI version, plugin type, name and `build_target`
+through `dlopen`. Use trusted builds only. An optional fourth argument
+selects a local Radiance repository for a byte comparison with the pinned
+revision. To inspect one library without loading it, use
+`check-rdna.sh ROCM_PATH PLUGIN ARCH`.
 
-Пара библиотек должна соответствовать цели устройства. Путь к ядрам указывается через корень `radiance_home` в `RADIANCE_HOME`. Применяйте библиотеки вместе с совместимой сборкой движка и плагинами архитектуры модели. На S1 рабочий образ и параметры запуска закреплены в piagent. Замена файлов в работающем контейнере не предусмотрена. Кодек FFmpeg собирается [вместе с сервером](../../tools/rad1-direct/vision/README.md), он не требуется при сборке самих HIP-ядер.
+Both libraries must match the device. Point `RADIANCE_HOME` at the
+`radiance_home` root and use a compatible engine and model architecture
+plugins. On S1, piagent pins the active image and launch options. Never
+replace libraries in a running container. The [server build](../../tools/rad1-direct/vision/README.md)
+uses FFmpeg separately. Building the HIP kernels does not require FFmpeg.
 
-## Сверка GPU-кода при обновлении
+## Compare device code after an update
 
-Чтобы сравнить сборку с сохранённой парой библиотек для той же карты, задайте `RAD_REFERENCE_KERNELS` с путём к каталогу эталонных файлов при вызове `test-rdna.sh`. Нужен GNU objcopy. Проверка извлекает непустые секции `.hip_fatbin` и сравнивает их побайтово. Для gfx1151 на S1 обе секции совпали с v85 Vision. Код хоста и служебные данные в файлах .so могут отличаться. После изменения исходников или компилятора проверяйте причину расхождений и повторяйте тесты на карте.
+Set `RAD_REFERENCE_KERNELS` to the directory containing a saved pair for
+the same GPU before running `test-rdna.sh`. With GNU objcopy installed,
+the test extracts nonempty `.hip_fatbin` sections and compares them byte
+for byte. Both gfx1151 sections on S1 matched v85 Vision. Host code and
+metadata can differ. Investigate any differences after a compiler or
+source change and repeat the hardware tests.
 
-## Происхождение
+## Provenance
 
-[Исходники Radiance 2.14.0](https://github.com/vahpetr/radiance-ro/tree/9de96b5faed138c869a36611e8f269d229454c4c), Copyright 2026 Deadcode and the radiance contributors, [Apache-2.0](LICENSE), [NOTICE](NOTICE).
+[Radiance 2.14.0 sources](https://github.com/vahpetr/radiance-ro/tree/9de96b5faed138c869a36611e8f269d229454c4c),
+Copyright 2026 Deadcode and the radiance contributors, [Apache-2.0](LICENSE),
+[NOTICE](NOTICE).
 
-В `extra/libr4d` находятся 187 неизменённых файлов из `libr4d`, которые дополняют [базовый импорт](../radiance/IMPORT.md) и [дополнительные файлы](../radiance-models/README.md). Файлы из подкаталога экспериментов `isa` и служебный `.gitignore` не нужны для сборки. Полный список и контрольные суммы хранятся в [SHA256SUMS](SHA256SUMS). Для gfx1200 сценарий меняет описание и поле `build_target` в копии `r4d_rows.cpp` в каталоге сборки, поскольку в исходнике прописан gfx1201. Измерения из комментариев относятся к исходным картам. Для gfx115x сохраняется исправление IQR из форка.
+The 187 unmodified files from `libr4d` under `extra/libr4d` complement the
+[base import](../radiance/IMPORT.md) and [supplemental files](../radiance-models/README.md).
+The build omits the experimental `isa` directory and the local `.gitignore`.
+See [SHA256SUMS](SHA256SUMS) for the file list and checksums. For gfx1200
+the script adjusts the description and `build_target` in a build-directory
+copy of `r4d_rows.cpp`, which originally specifies gfx1201. Numbers in
+source comments refer to the original GPUs. The gfx115x build keeps the
+fork's IQR correction.
 
-На S1 есть только gfx1151 (Radeon 8060S). На нём проверено распознавание изображений сервером Qwen4 v85 Vision. Кросс-компиляция и тесты ABI для других архитектур не подтверждают точность вычислений, производительность или запуск полной модели на соответствующих устройствах.
+S1 has a Radeon 8060S (gfx1151). Qwen4 v85 Vision image recognition was
+tested on that device. Other targets have cross-build and ABI checks only.
+Accuracy, performance and full-model operation on those GPUs remain untested.
