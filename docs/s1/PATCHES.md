@@ -611,3 +611,4 @@ COMPOSITION risk. Timing comparisons apply only to the measured configurations.
 | 0634 | `[TAG_RAD1_V86]` [Image and launchers](KNOBS.md#v86) | Package the explicit chat parser and GGML diagnostics. Standard text profiles retain the direct v85 launch path. [Build and verify](../../deploy/image/README.md#build-and-verify-v86). |
 | 0635 | `[TAG_RAD1_VISION]` [v85 Vision](KNOBS.md#rad1-vision) | DIAG. Отдельная пересборка мультимедийного декодера Radiance и проверка PNG, JPEG, WebP. |
 | 0636 | `[TAG_RAD1_RDNA]` [HIP RDNA](KNOBS.md#rad1-rdna) | DIAG. Раздельные цели RDNA 3.5 и RDNA 4 для RAD1. Проверка HIP-объектов и ABI. |
+| 0639 | `[TAG_RAD1_KV_PREALLOC]` [Qwen4 KV preallocation](KNOBS.md#rad1-kv-preallocation) | SCHED, opt-in. The [CPU regression](../../tools/rad1-direct/test-kv-prealloc.cpp) checks allocation failures, rollback, output lengths and scheduler traces. No full-window model equivalence claim. |

@@ -1466,3 +1466,36 @@ and was not in the gated configuration. Patch numbers: docs/s1/PATCHES.md.
 
 `LLAMA_GDN_NO_DIRECT`, `LLAMA_SERVER_DEBUG_FAULT=slot|decode|ckpt`, `LLAMA_PLE_DUMP=<file>`, `LLAMA_KLD_DUMP=<file>`
 (llama-perplexity), `GGML_TEST_*` (test-backend-ops).
+
+## RAD1 KV preallocation
+
+`[TAG_RAD1_KV_PREALLOC]` · 0639 · opt-in scheduling experiment
+
+The [v88 Vision launcher](../../deploy/image/serve-vision) accepts
+`qwen4 [--check] [--kv-prealloc on|off] [--slots 1|2|3]`. The default is off. The launcher
+selects a complete model YAML before it starts the server. In a custom
+configuration, set `kv-prealloc: on` under `models.qwen4`. Keep the rebuilt
+server, driver and plugins together. The original v85/v86 text executables
+do not implement this setting.
+
+The new mode reserves the KV address range, backs an initial 8,192
+token positions and adds backing in chunks before demand reaches the
+mapped boundary. Growth requires headroom on both the GPU and host.
+An idle trim keeps active cache pages. If the headroom check denies
+growth, the scheduler uses the mapped capacity and may evict prefixes or
+reject a request. A device or mapping error can stop the engine.
+At the full configured window the physical peak
+can reach the static allocation. Turning this on leaves the configured
+slot count and the token limit unchanged.
+
+Use one dedicated Qwen4 model on unified gfx1151 with the AQL backend,
+TP1, all_vram, i8 KV, 1,048,576 configured positions, 1–3 slots, a 2,048
+token batch, fixed coupled MTP2 and nearest prefix resume with two
+checkpoints at 1,024-token intervals. The packaged default has two slots
+and one request in flight. Only an explicit `--slots N` sets both counts
+to N. The corresponding files are named `qwen4-N.yaml` and
+`qwen4-N-prealloc.yaml` under `/opt/rad1/vision`.
+Shared or tiered pools and unsupported devices are outside this mode.
+The [host regression](../../tools/rad1-direct/test-kv-prealloc.sh) checks
+allocation, scheduler decisions and rollback using synthetic tokens.
+It cannot establish numerical equivalence or speed at the full window.

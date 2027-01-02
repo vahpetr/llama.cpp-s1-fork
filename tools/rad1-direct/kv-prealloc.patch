@@ -1,0 +1,472 @@
+diff --git a/core/config.cpp b/core/config.cpp
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -1165,6 +1165,9 @@
+                 "                                    One drafter window more pinned host memory per slot (fewer\n"
+                 "                                    auto slots). Needs the prefix cache",
+                 &Config::checkpoint_draft_window),
++        opt_bool("--kv-prealloc", "MODE",
++                "off (default) | on -- incrementally back Qwen4 TP1 KV on unified gfx1151",
++                &Config::kv_prealloc, "on", "off"),
+         opt_bool("--prefix-resume", "MODE",
+                 "where a prefix hit resumes: exact (default) only where\n"
+                 "                                    an idle server's cold prefill of the prompt starts a\n"
+diff --git a/core/engine.cpp b/core/engine.cpp
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -3,6 +3,9 @@
+  * their own files (engine_priv.h).
+  */
+ #include "engine_priv.h"
++#include "engine_hostmem.h"
++#include "mem/vram_budget.h"
++#include "mem/kv_prealloc.h"
+ #include "place/expert_memory.h"
+ #include "gen/driver.h"
+ #include "gen/audio_driver.h"
+@@ -1871,6 +1874,9 @@
+     }
+     const RadBatch* nb = sched_.step_next();
+     if (!nb) return RAD_OK;
++    if (cfg_.kv_prealloc && !sched_.locked([&]{
++            return KVPrealloc(ranks_[0]->kv, ranks_[0]->pools.kv(), cfg_).issued_safe();
++        })) return RAD_E_STATE;
+     /* Its rows' tokens, positions and slots, advanced on the card behind this step's acceptance
+      * and drafts. */
+     RAD_TRY(advance_all(ADV_TRUNK, 0, false));
+@@ -1927,6 +1933,15 @@
+      * pass issued ahead would overwrite them. */
+     pipelining_ = !cfg_.kld() && !cfg_.calib() && !embedding_ &&
+                   (serial_drafting() || block_drafting() || cfg_.n_spec <= 0);
++    std::optional<KVPrealloc> reserve;
++    if (cfg_.kv_prealloc) {
++        if (!pipelining_ || !serial_drafting() || broker_ || lending_ ||
++            ranks_.size() != 1 || !ranks_[0]->kv.flex()) {
++            RAD_ERR("kv-prealloc: requires dedicated serial MTP without sharing or lending");
++            return fail_loop(RAD_E_UNSUPPORTED);
++        }
++        reserve.emplace(ranks_[0]->kv, ranks_[0]->pools.kv(), cfg_);
++    }
+     early_ids_ = !cfg_.kld() && !embedding_;
+     /* A tree's acceptance moves K and V on the card behind the step issued ahead. The KL mode
+      * drafts nothing and an embedding model declares no drafter, so no server reaches this today;
+@@ -2030,6 +2045,51 @@
+             quiet_service();
+             flex_room_tick(rad_mono_ns());
+         }
++        if (reserve && sched_.locked([&]{
++                return !sched_.prealloc_idle_locked() && reserve->due();
++            })) {
++            if (ahead) return fail_loop(RAD_E_STATE);
++            if (const int rc = drain_streams(); rc < 0) return fail_loop(rc);
++            gpu_work_pending = false;
++            sched_.flush_tps_pending();
++            reclaim_tps_events();
++            tp_lock.reset();
++            int rc;
++            auto& pool = ranks_[0]->pools.kv();
++            const auto prior = pool.committed();
++            const bool constrained = reserve->constrained();
++            bool device_error = false;
++            {
++                TpCardPause pause(tp_cards);
++                rc = sched_.locked([&]{
++                    return reserve->prepare(false, !tp_step_lock_held(), [&](int64_t delta) {
++                        RadDeviceProps p{};
++                        std::string why;
++                        if (rad_dev_props(ranks_[0]->device, &p) < 0 ||
++                            p.vram_bytes <= 0 || p.vram_free < 0) {
++                            device_error = true;
++                            return false;
++                        }
++                        constexpr int64_t mib = 1 << 20;
++                        int64_t head = vram_budget_headroom_mib(cfg_, 0)*mib;
++                        if (cfg_.gpu_memory_mib > 0)
++                            head = std::max(head, p.vram_bytes - cfg_.gpu_memory_mib*mib);
++                        return p.vram_free >= delta + head &&
++                               lockable_room(delta, 0, host_margin_bytes(), false, &why);
++                    });
++                });
++            }
++            if (device_error) return fail_loop(RAD_E_DEVICE);
++            if (!constrained && reserve->constrained())
++                RAD_WARN("kv-prealloc: no growth budget; scheduling within committed capacity");
++            if (rc < 0) {
++                RAD_ERR("kv-prealloc: growth refused (%d)", rc);
++                return fail_loop(rc);
++            }
++            if (pool.committed() != prior)
++                RAD_INFO("kv-prealloc: stage=grow committed=%lld cap=%lld",
++                         (long long)pool.committed(), (long long)pool.reserved_bytes());
++        }
+         const bool issued = ahead != nullptr;
+         const RadBatch* b = ahead;
+         ahead = nullptr;
+@@ -2046,6 +2106,8 @@
+         int step_st = RAD_OK;
+         if (issued) sched_.promote_next();
+         else        b = sched_.step(&step_st);
++        if (reserve && b && !sched_.locked([&]{ return reserve->valid(); }))
++            return fail_loop(RAD_E_STATE);
+         if (step_st < 0) return fail_loop(step_st);
+         if (memory_fence_status() < 0) return fail_loop(memory_fence_status());
+         if (!b) {
+@@ -2103,6 +2165,20 @@
+                 continue;
+             }
+             expire_tick(rad_mono_ns());
++            if (reserve && !idle && sched_.locked([&]{ return sched_.prealloc_idle_locked(); })) {
++                int rc;
++                {
++                    TpCardPause pause(tp_cards);
++                    rc = sched_.locked([&]() -> int {
++                        if (!sched_.prealloc_idle_locked()) return RAD_OK;
++                        return reserve->trim(true, !tp_step_lock_held());
++                    });
++                }
++                if (rc < 0) return fail_loop(rc);
++                auto& pool = ranks_[0]->pools.kv();
++                RAD_INFO("kv-prealloc: stage=idle committed=%lld cap=%lld",
++                         (long long)pool.committed(), (long long)pool.reserved_bytes());
++            }
+             loan_tick(/*idle=*/true);
+             xflex_tick(/*busy=*/false, tp_cards);
+             /* A request (or a cancel, a park, a quiet call) wakes the wait at once; otherwise it
+@@ -2388,7 +2464,7 @@
+          * commit. The card runs straight on while the host waits, commits and stages.
+          * Skipped while another TP>=2 engine shares our cards so the GPUs drain before releasing
+          * tp_lock. */
+-        if (!tp_shared) {
++        if (!tp_shared && (!reserve || sched_.locked([&]{ return reserve->can_issue(); }))) {
+             st = issue_ahead(&ahead);
+             if (st < 0) return fail_loop(st);
+         }
+diff --git a/core/engine_kv.cpp b/core/engine_kv.cpp
+--- a/core/engine_kv.cpp
++++ b/core/engine_kv.cpp
+@@ -1,5 +1,6 @@
+ /* engine_kv.cpp -- Engine::configure_kv(): KV pool sizing, chunk geometry and prefix cache setup. */
+ #include "engine_priv.h"
++#include "mem/kv_prealloc.h"
+ #include "rad_internal.h"
+ #include "engine_hostmem.h"
+ #include "device/device.h"
+@@ -97,9 +98,28 @@
+         const KVManager::StreamCost sc = r->kv.stream_cost();
+         if (sc.groups > 0)
+             RAD_TRY(r->kv.alloc_stream(rad_device_allocator(), r->pools.kv()));
++        if (cfg_.kv_prealloc) {
++            RadDeviceProps p{};
++            if (broker_ || lending_ || ranks_.size() != 1 || stream.group >= 0 ||
++                !meta_.arch_id || std::string(meta_.arch_id) != "qwen4exp" ||
++                rad_dev_props(r->device, &p) < 0 || !p.unified ||
++                std::string(p.arch) != "gfx1151" || std::string(device_backend_name()) != "aql" ||
++                KVPrealloc(r->kv, r->pools.kv(), cfg_).begin(cfg_) < 0) {
++                RAD_ERR("kv-prealloc: requires one Qwen4 all_vram TP1 model on unified gfx1151 AQL, "
++                        "i8 1M context, 1-3 slots, batch 2048, fixed coupled MTP2, nearest "
++                        "prefix cache with 1024 interval and two checkpoints, no tiering or broker");
++                return RAD_E_UNSUPPORTED;
++            }
++        }
+         if (cfg_.kv_reserve > 0)
+             r->kv.set_flex(rank_cfg_[(size_t)r->index].vram_kv_mib * ((int64_t)1 << 20));
+         RAD_TRY(r->kv.carve(r->pools.kv()));
++        if (cfg_.kv_prealloc) {
++            auto& pool = r->pools.kv();
++            RAD_TRY(KVPrealloc(r->kv, pool, cfg_).start());
++            RAD_INFO("kv-prealloc: stage=start committed=%lld cap=%lld",
++                     (long long)pool.committed(), (long long)pool.reserved_bytes());
++        }
+         if (r->index == 0) flex_floor_bytes_ = r->pools.kv().committed();
+         if (sc.groups > 0) RAD_TRY(kvstream_fill(r->kv));   /* the maps, after the elastic pool */
+         /* Without virtual memory management the cache cannot lend: everything still works, but
+diff --git a/core/mem/kv_prealloc.h b/core/mem/kv_prealloc.h
+new file mode 100644
+--- /dev/null
++++ b/core/mem/kv_prealloc.h
+@@ -0,0 +1,186 @@
++// SPDX-License-Identifier: Apache-2.0
++// [TAG_RAD1_KV_PREALLOC] Dedicated TP1 KV pool. The step thread owns all
++// mutations after startup. Lock order: drained streams, card pause, scheduler.
++#pragma once
++#include "mem/kv.h"
++#include "mem/pools.h"
++#include "rad_core.h"
++#include <algorithm>
++#include <vector>
++
++namespace rad {
++class KVPrealloc {
++    KVManager& kv;
++    Pool& pool;
++    const int64_t chunk;
++    bool request = false, deferred = false;
++    static constexpr int64_t Mi = 1 << 20;
++    // B2048 plus rounding, COW and MTP2 lookahead for up to three owners.
++    static constexpr int64_t spare = 2048 / 4 + 32;
++    using Mask = std::vector<uint8_t>;
++
++    // Each layer has its own live prefix. A granule shared by adjacent
++    // stripes can only be released when both have stopped using it.
++    Mask wanted(int64_t loan) const {
++        const auto unit = VMem::granularity();
++        Mask mask(pool.reserved_bytes() / unit);
++        auto add = [&](int64_t start, int64_t size) {
++            if (start < 0 || size <= 0 || start > pool.bytes() - size) return false;
++            std::fill(mask.begin()+start/unit, mask.begin()+(start+size+unit-1)/unit, 1);
++            return true;
++        };
++        for (auto& p : kv.plans()) {
++            if (!p.index) continue;
++            if (!kv.lendable(p.index)) {
++                if (!add(p.pool_offset, p.pool_bytes)) return {};
++            } else {
++                if (loan < 0 || loan % p.block_size) return {};
++                for (int l = 0; l < p.n_layers; ++l)
++                    if (!add(p.pool_offset + l*p.layer_stride(),
++                             (p.n_blocks-loan/p.block_size)*p.layer_bytes_per_block())) return {};
++            }
++        }
++        return mask;
++    }
++    static int64_t bytes(const Mask& m) {
++        return VMem::granularity()*std::count(m.begin(), m.end(), 1);
++    }
++    bool matches(const Mask& m) const {
++        if (m.empty() || pool.committed() != bytes(m)) return false;
++        const auto u = VMem::granularity();
++        for (size_t j = 0; j < m.size(); ++j)
++            if (m[j] && !pool.backed(j*u, u)) return false;
++        return true;
++    }
++    int release(int64_t loan, const Mask& keep) {
++        if (keep.empty() || kv.flex_unback_above(loan) < 0) return RAD_E_STATE;
++        // flex_unback_above rounds inward at the logical end. The final
++        // physical granule can extend into padding of this exclusive pool.
++        const auto u = VMem::granularity(), off = pool.reserved_bytes()-u;
++        if (!keep.back() && pool.backed(off, u) &&
++            (pool.committed() != bytes(keep)+u || pool.decommit(off, u) < 0)) return RAD_E_STATE;
++        return matches(keep) ? RAD_OK : RAD_E_STATE;
++    }
++    bool ready(int64_t pages) const {
++        for (auto& p : kv.plans())
++            if (kv.lendable(p.index) && kv.free_blocks(p.index) < pages) return false;
++        return true;
++    }
++    bool complete() const {
++        return !kv.loan_tokens() && pool.committed() == pool.reserved_bytes() &&
++               pool.backed(0, pool.reserved_bytes());
++    }
++public:
++    KVPrealloc(KVManager& k, Pool& p, const Config& cfg)
++        : kv(k), pool(p), chunk(4LL*cfg.max_tok) {}
++
++    static bool profile(const Config& c) {
++        return c.tp == 1 && c.max_seqs >= 1 && c.max_seqs <= 3 && c.max_ctx == 1048576 &&
++               c.placement == "all_vram" && c.kv_cache_dtype == "i8" && c.max_tok == 2048 &&
++               c.n_spec == 2 && !c.draft_hybrid && !c.draft_depth_adaptive && c.draft_coupling &&
++               c.prefix_cache && !c.prefix_exact && c.prefix_cache_save.empty() &&
++               !c.handoff_pool_mib && !c.kv_streams && c.prefill_span == 1 &&
++               c.checkpoint_interval == 1024 && c.checkpoint_slots == 2 && !c.kv_reserve;
++    }
++    int begin(const Config& cfg) {
++        const auto u = VMem::granularity();
++        if (!profile(cfg) || !pool.elastic() || pool.committed() || pool.used() ||
++            u != 2*Mi || pool.reserved_bytes() != ((pool.bytes()+u-1)/u)*u ||
++            pool.bytes() % Mi || pool.bytes() > ((kv.ceiling(cfg.max_ctx)+Mi-1)/Mi)*Mi)
++            return RAD_E_UNSUPPORTED;
++        // The normal budget resolver may grant fewer than max_seqs full
++        // histories. Keep that exact grant and all per-sequence state.
++        // Admission shares its pages. Never advertise less than one full
++        // context and never count the rounded VA tail as usable pages.
++        if (kv.paged_tokens(pool.bytes()) < cfg.max_ctx)
++            return RAD_E_FULL;
++        int64_t rate = 0;
++        int groups = 0;
++        for (auto& p : kv.plans()) {
++            if (!p.index) continue;
++            if (p.zero) return RAD_E_UNSUPPORTED;
++            if (p.kind == RAD_KV_FULL && !p.streamed() && p.block_size == 4 &&
++                p.n_layers > 0 && p.bytes_per_block > 0 && !(p.bytes_per_block % p.block_size)) {
++                rate += p.bytes_per_block / p.block_size;
++                ++groups;
++            } else if (!p.stateful()) return RAD_E_UNSUPPORTED;
++        }
++        if (groups != 2 || !rate) return RAD_E_UNSUPPORTED;
++        kv.set_flex(kv.fixed_bytes() + chunk*rate);
++        return RAD_OK;
++    }
++    int start() {
++        if (!kv.flex() || kv.ckpt_stage() || !valid() || !matches(wanted(kv.loan_tokens())))
++            return RAD_E_STATE;
++        for (auto& p : kv.plans())
++            if (kv.lendable(p.index) && kv.live_blocks(p.index)*p.block_size != chunk)
++                return RAD_E_STATE;
++        // Admission can see the full future capacity. No on-demand change
++        // of ownership or mapping is allowed from inside the scheduler.
++        kv.set_flex_room(kv.loan_tokens());
++        kv.set_reclaim([](int64_t) -> int { return RAD_E_FULL; });
++        return RAD_OK;
++    }
++    bool valid() const {
++        for (auto& p : kv.plans()) {
++            if (!kv.lendable(p.index)) continue;
++            const auto live = kv.live_blocks(p.index);
++            if (live <= 0 || live > p.n_blocks || kv.held_blocks(p.index) > live) return false;
++            for (int l = 0; l < p.n_layers; ++l)
++                if (!pool.backed(p.pool_offset + l*p.layer_stride(), live*p.layer_bytes_per_block()))
++                    return false;
++        }
++        return true;
++    }
++    bool constrained() const { return deferred; }
++    bool due() const { return request || (!ready(spare) && !complete()); }
++    bool can_issue() {
++        if (ready(spare+32) || complete()) return true;
++        if (!deferred) request = true;
++        return false;
++    }
++    bool issued_safe() const { return !due() && valid(); }
++    template<class Allow>
++    int prepare(bool ahead, bool paused, Allow allow) {
++        if (ahead || !paused) return RAD_E_STATE;
++        if (!due()) return RAD_OK;
++        request = false;
++        const auto old = kv.loan_tokens();
++        if (old <= 0) return RAD_E_STATE;
++        const auto to = std::max<int64_t>(0, old-chunk);
++        const auto before = wanted(old), next = wanted(to);
++        const auto delta = bytes(next)-pool.committed();
++        if (!matches(before) || next.empty() || delta < 0 || delta > 256*Mi ||
++            bytes(next) > pool.reserved_bytes()) return RAD_E_STATE;
++        // Charge the entire physical delta (including rounded final padding)
++        // against the configured GPU and host limits before changing the map.
++        if (!allow(delta)) {
++            deferred = true;
++            // A budget refusal is not a map failure. Keep the existing loan,
++            // let the normal scheduler evict prefixes or fail just the row.
++            // Keep admission room: zero would mean waiting for a fleet grant
++            // that does not exist. set_reclaim refuses any real growth here.
++            return RAD_OK;
++        }
++        deferred = false;
++        int rc = kv.flex_back(old, to);
++        if (rc >= 0) rc = matches(next) ? kv.set_loan(to) : RAD_E_STATE;
++        if (rc < 0) {
++            if (kv.loan_tokens() != old || release(old, before) < 0) return RAD_E_STATE;
++            return rc;
++        }
++        kv.set_flex_room(to);
++        return valid() ? RAD_OK : RAD_E_STATE;
++    }
++    int trim(bool idle, bool paused) {
++        if (!idle || !paused) return RAD_E_STATE;
++        request = deferred = false;
++        const auto to = std::min(kv.flex_floor_loan(), kv.spare_tokens());
++        if (to <= kv.loan_tokens()) return RAD_OK;
++        const auto keep = wanted(to);
++        if (keep.empty() || kv.set_loan(to) < 0 || release(to, keep) < 0) return RAD_E_STATE;
++        kv.set_flex_room(to);
++        return valid() ? RAD_OK : RAD_E_STATE;
++    }
++};
++} // namespace rad
+diff --git a/core/mem/pools.cpp b/core/mem/pools.cpp
+--- a/core/mem/pools.cpp
++++ b/core/mem/pools.cpp
+@@ -111,17 +111,26 @@
+
+ /* ------------------------------------------------------------------ elastic */
+
+-int Pool::init_elastic(std::string_view nm, int64_t bytes, int kind, MemAllocator* a) {
++int Pool::init_elastic(std::string_view nm, int64_t bytes, int kind, MemAllocator* a, bool required) {
+     /* Without virtual memory management this is init(): commits succeed against memory that is
+      * already there and the pool holds its maximum for the whole run. */
+-    if (!VMem::supported() || kind != RAD_MEM_DEVICE)
++    if (!VMem::supported() || kind != RAD_MEM_DEVICE) {
++        if (required) {
++            RAD_ERR("kv-prealloc: device virtual memory required");
++            return RAD_E_UNSUPPORTED;
++        }
+         return init(nm, bytes, kind, a);
++    }
+
+     reset(nm, bytes, kind, a);
+     if (bytes_ <= 0) return RAD_OK;
+
+     const int rc = vm_.reserve(bytes_, RAD_ALIGN_POOL);
+     if (rc < 0 && !VMem::supported()) {
++        if (required) {
++            RAD_ERR("kv-prealloc: could not reserve virtual address range");
++            return rc;
++        }
+         /* The device layer found it cannot reserve at all (it has said why, once) and turned
+          * virtual memory management off for the run: carve this pool whole, as above. */
+         return init(nm, bytes, kind, a);
+@@ -224,7 +233,7 @@
+      * expert plane can promote into, so the split follows actual demand. There is no fixed-pool
+      * option: it would hold every block whether used or not while experts stream over the link.
+      * Without virtual memory management init_elastic() allocates the range whole. */
+-    if ((s = kv_.init_elastic("vram_kv", std::max(kv, cfg.kv_reserve), RAD_MEM_DEVICE, device)) < 0)
++    if ((s = kv_.init_elastic("vram_kv", std::max(kv, cfg.kv_reserve), RAD_MEM_DEVICE, device, cfg.kv_prealloc)) < 0)
+         st = s;
+     /* Mapped, not merely pinned. The host pool holds the mover's staging buffers and O_DIRECT
+      * landing zone, and the zero-copy execution site (spec §5.1), where kernels read weights over
+diff --git a/core/mem/pools.h b/core/mem/pools.h
+--- a/core/mem/pools.h
++++ b/core/mem/pools.h
+@@ -95,6 +95,8 @@
+      * the whole range like init() and commit()/decommit() succeed as no-ops, so callers run
+      * unchanged against a fixed pool that holds its maximum (allowed by spec §6). */
+     bool    elastic()   const { return elastic_; }
++    int64_t reserved_bytes() const { return elastic_ ? vm_.size() : bytes_; }
++    bool backed(int64_t off, int64_t n) const { return elastic_ && vm_.is_committed(off, n); }
+     int64_t committed() const { return elastic_ ? vm_.committed() : bytes_; }
+
+     /* Back [off, off+bytes) so a kernel may touch it. Rounds outward to the commit granule and is
+@@ -112,7 +114,7 @@
+     /* Reserve the address range and back nothing. `bytes` is the maximum the pool may ever hold
+      * and what reserve() carves against; committed() is what it costs the card. Falls back to a
+      * whole allocation without virtual memory management. */
+-    int init_elastic(std::string_view nm, int64_t bytes, int kind, MemAllocator* a);
++    int init_elastic(std::string_view nm, int64_t bytes, int kind, MemAllocator* a, bool required);
+
+     friend class Pools;
+     int init(std::string_view nm, int64_t bytes, int kind, MemAllocator* a);
+diff --git a/core/rad_core.h b/core/rad_core.h
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1251,6 +1251,7 @@
+      * and index keys, which E4M3 entries hold exactly). i8, i6r, i4r and GLM-5.3's fp8 change the
+      * model's output slightly, so the dtype is explicit and bf16 is the default. No "auto": it
+      * would always resolve to bf16 and only add another name. */
++    bool kv_prealloc = false;  /* opt-in, dedicated TP1 elastic KV */
+     std::string kv_cache_dtype = "bf16";
+     std::string state_cache_dtype = "f32";   /* --state-cache-dtype: f32 | f16 */
+     /* --kv-resident N: tokens of the sparse attention group's context its VRAM ring holds
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -2758,7 +2758,7 @@
+
+     /* Pre-reclaim the KV loan once at admission for a lone multi-chunk prefill so later chunks do
+      * not repeatedly drain the in-flight pipeline via mover.reclaim(). */
+-    if (running_.empty() && r.n_computed + want < target && kv_->can_ever_fit(target))
++    if (!cfg_.kv_prealloc && running_.empty() && r.n_computed + want < target && kv_->can_ever_fit(target))
+         (void)kv_->prereclaim(r.id, target);
+
+     /* Counted once per admission, here, where it is known to have happened. */
+diff --git a/core/sched/scheduler.h b/core/sched/scheduler.h
+--- a/core/sched/scheduler.h
++++ b/core/sched/scheduler.h
+@@ -271,6 +271,10 @@
+     /* The step loop's idle wait. wake_seq() before a step() that finds nothing, then
+      * wait_idle(seen, max): it returns at once if anything woke the loop since `seen` (a request
+      * added or cancelled, or wake()), else after `max` at the latest. */
++    /* Only under locked(), after the step thread drained all streams. */
++    bool prealloc_idle_locked() const {
++        return running_.empty() && waiting_.empty() && !step_open_ && !next_open_;
++    }
+     uint64_t wake_seq();
+     void     wait_idle(uint64_t seen, std::chrono::microseconds max);
+     void     wake();
