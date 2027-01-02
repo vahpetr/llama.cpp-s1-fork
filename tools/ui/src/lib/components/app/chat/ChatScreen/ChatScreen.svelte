@@ -234,7 +234,7 @@
 
 			if (gate === 'blocked') {
 				toast.warning(
-					'The context reserve is reached and auto-compaction is off: use "Compact now" first.'
+					'This message would exceed the available context. Shorten it or compact first.'
 				);
 
 				return false;
@@ -245,18 +245,28 @@
 				const target = 'convId' in compacted ? compacted.convId : originId;
 
 				if (conversationsStore.activeConversation?.id !== target) {
-					draftMessagesStore.saveDraftMessage(target, message, files ?? []);
+					draftMessagesStore.saveDraftMessage(target, message, plainFiles ?? []);
 
 					return true;
 				}
 
 				if (!('convId' in compacted)) return false;
+
+				// Avoid starting a second compaction inside sendMessage. Keep the editor intact.
+				if (chatStore.sendGate(target, message, result?.extras, true) !== 'send') {
+					draftMessagesStore.saveDraftMessage(target, message, plainFiles ?? []);
+					toast.warning('Cannot send after compaction. Check the context and attachments.');
+
+					return false;
+				}
 			}
 		}
 
 		handleSendLikeScroll();
 
-		await chatStore.sendMessage(message, result?.extras);
+		const refused = await chatStore.sendMessage(message, result?.extras, plainFiles);
+
+		if (refused?.unsent) return conversationsStore.activeConversation?.id !== refused.convId;
 
 		return true;
 	}

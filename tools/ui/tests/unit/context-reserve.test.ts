@@ -35,6 +35,8 @@ import { clearImEndCacheForTest } from '$lib/services/im-end-token';
 import { AgenticGates } from '$lib/stores/agentic/gates.svelte';
 import { agenticStore } from '$lib/stores/agentic/index.svelte';
 import { draftMessagesStore } from '$lib/stores/chat/drafts.svelte';
+import { mcpResourceStore } from '$lib/stores/mcp/resources.svelte';
+import { mcpStore } from '$lib/stores/mcp/index.svelte';
 import { chatStore } from '$lib/stores/chat/index.svelte';
 import { conversationsStore } from '$lib/stores/conversations/index.svelte';
 import { modelsStore } from '$lib/stores/models/index.svelte';
@@ -1269,6 +1271,76 @@ describe('W1 hardening (sol review)', () => {
 			respond
 		);
 	}
+
+	// [TAG_WEBUI_BUDGET] Keep unsent text and files together through compaction.
+	for (const source of ['text', 'MCP']) {
+		it('pending budget: stops once and keeps the draft after compaction with oversized ' + source, async () => {
+			const h = setupFullChat(() => {
+				chatStore.injectPendingMessage('c1', 'queued separately');
+
+				return sse(SUMMARY);
+			});
+			const consume = vi.spyOn(mcpStore, 'consumeResourceAttachmentsAsExtras');
+			const large = 'UNSENT'.repeat(10000);
+			const pending = source === 'text' ? large : 'Read the resource';
+			const resources = vi.spyOn(mcpResourceStore, 'toMessageExtras');
+			if (source === 'MCP') resources.mockReturnValue([{ content: large } as never]);
+
+			await chatStore.sendMessage(pending);
+
+			expect(h.bodies).toHaveLength(1);
+			expect(JSON.stringify(h.bodies[0])).not.toContain('UNSENT');
+			expect(conversationsStore.activeConversation?.id).toBe('conv-1');
+			expect(draftMessagesStore.getDraftMessage('conv-1').message).toBe(pending);
+			expect(consume).not.toHaveBeenCalled();
+			expect(chatStore.consumePendingMessage('conv-1')?.content).toBe('queued separately');
+			expect(chatStore.compaction).toBeNull();
+			expect(chatStore.isChatLoadingInternal('conv-1')).toBe(false);
+			resources.mockReturnValue([]);
+			expect(chatStore.sendGate('conv-1', 'short')).toBe('send');
+			draftMessagesStore.clearDraftMessage('conv-1');
+		});
+	}
+
+	it('pending budget: a fitting message reaches the continuation once', async () => {
+		const h = setupFullChat((_b, n) => sse(n === 1 ? SUMMARY : 'reply'));
+		await chatStore.sendMessage('FITTING');
+
+		expect(h.bodies).toHaveLength(2);
+		expect(JSON.stringify(h.bodies[0])).not.toContain('FITTING');
+		expect(JSON.stringify(h.bodies[1]).split('FITTING')).toHaveLength(2);
+		expect(conversationsStore.activeConversation?.id).toBe('conv-1');
+	});
+
+	it('pending budget: a new chat cannot compact an oversized first input', async () => {
+		const h = setupFullChat(() => sse(SUMMARY));
+		conversationsStore.activeMessages = [];
+		const large = 'UNSENT'.repeat(10000);
+		expect(chatStore.sendGate('c1', large)).toBe('blocked');
+		conversationsStore.activeConversation = null;
+		expect(chatStore.sendGate(undefined, 'short')).toBe('send');
+		const refused = await chatStore.sendMessage(large);
+		expect(refused?.unsent).toBe(true);
+		expect(draftMessagesStore.getDraftMessage(undefined).message).toBe(large);
+		expect(h.bodies).toHaveLength(0);
+		draftMessagesStore.clearDraftMessage(undefined);
+	});
+
+	it('pending budget: queued files and direct extras survive refusal', async () => {
+		const h = setupFullChat(() => sse(SUMMARY));
+		const files = [{ name: 'upload.txt' }] as ChatUploadedFile[];
+		const extras = [{ content: 'UNSENT'.repeat(10000) } as never];
+		chatStore.setChatLoading('c1', true);
+		await chatStore.sendMessage('attached', extras, files);
+		chatStore.setChatLoading('c1', false);
+		const queued = chatStore.consumePendingMessage('c1')!;
+		expect(queued.files).toEqual(files);
+		const refused = await chatStore.sendMessage(queued.content, queued.extras, queued.files);
+		expect(refused?.extras).toBe(extras);
+		expect(draftMessagesStore.getDraftMessage('conv-1').files).toEqual(files);
+		expect(h.bodies).toHaveLength(1);
+		draftMessagesStore.clearDraftMessage('conv-1');
+	});
 
 	it('#1: a failed auto-compaction after switching to B sends nothing into B; A keeps the draft', async () => {
 		const h = setupFullChat(() => {

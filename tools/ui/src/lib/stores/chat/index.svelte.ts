@@ -38,6 +38,7 @@ import { type ChatFlowsHost, ChatMessageFlows } from '$lib/stores/chat/flows.sve
 import { chatProcessingStore } from '$lib/stores/chat/processing.svelte';
 import { type ChatStreamHost, ChatStreamManager } from '$lib/stores/chat/streams.svelte';
 import { conversationsStore } from '$lib/stores/conversations/index.svelte';
+import { mcpResourceStore } from '$lib/stores/mcp/resources.svelte';
 import { mcpStore } from '$lib/stores/mcp/index.svelte';
 import { modelsStore } from '$lib/stores/models/index.svelte';
 import { serverStore } from '$lib/stores/server.svelte';
@@ -105,6 +106,12 @@ export interface CompactionState {
 	tokens: number;
 }
 
+interface PendingInput {
+	content: string;
+	extras?: DatabaseMessageExtra[];
+	files?: ChatUploadedFile[];
+}
+
 export type CompactionResult =
 	| { convId: string; partialId?: string }
 	| { cancelled: true }
@@ -154,7 +161,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	/** Reactive: queued pending messages for non-agentic streaming */
 	private pendingMessages = new SvelteMap<
 		string,
-		{ content: string; extras?: DatabaseMessageExtra[] }
+		PendingInput
 	>();
 	private preEncodeAbortController: AbortController | null = null;
 
@@ -468,7 +475,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 	consumePendingMessage(
 		convId: string
-	): { content: string; extras?: DatabaseMessageExtra[] } | null {
+	): PendingInput | null {
 		const msg = this.pendingMessages.get(convId);
 
 		if (!msg) return null;
@@ -776,8 +783,13 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return this.pendingMessages.has(convId);
 	}
 
-	injectPendingMessage(convId: string, content: string, extras?: DatabaseMessageExtra[]): void {
-		this.pendingMessages.set(convId, { content, extras });
+	injectPendingMessage(
+		convId: string,
+		content: string,
+		extras?: DatabaseMessageExtra[],
+		files?: ChatUploadedFile[]
+	): void {
+		this.pendingMessages.set(convId, { content, extras, files });
 	}
 
 	isChatLoading(convId: string): boolean {
@@ -948,25 +960,48 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * refuse (auto-compaction off and not even a minimal reply fits above the reserve).
 	 */
 	sendGate(
-		convId: string,
+		convId: string | undefined,
 		content: string,
-		extras?: DatabaseMessageExtra[]
+		extras?: DatabaseMessageExtra[],
+		afterCompaction = false
 	): 'send' | 'compact' | 'blocked' {
-		if (conversationsStore.activeConversation?.id !== convId) return 'send';
+		if (conversationsStore.activeConversation?.id !== convId) {
+			return afterCompaction ? 'blocked' : 'send';
+		}
 
-		const messages = conversationsStore.activeMessages as DatabaseMessage[];
+		if (
+			afterCompaction &&
+			(!convId || this.isChatLoadingInternal(convId) || agenticStore.isRunning(convId))
+		) {
+			return 'blocked';
+		}
+
+		const messages = (convId ? conversationsStore.activeMessages : []) as DatabaseMessage[];
 		const model = serverStore.isRouterMode
 			? modelsStore.selectedModelName || getConversationModel(messages)
 			: null;
 		const st = this.contextState(messages, model, convId);
 
-		if (!st) return 'send';
+		if (!st) return afterCompaction ? 'blocked' : 'send';
 
 		const pending = estimateMessageTokens({
 			content,
-			extra: extras,
+			extra: [...(extras ?? []), ...mcpResourceStore.toMessageExtras()],
 			role: MessageRole.USER
 		} as DatabaseMessage);
+
+		// The first message has no history to compact, even with a system prompt or tools.
+		if (!convId || st.used === 0) {
+			const system = !convId ? settingsStore.config.systemMessage?.toString().trim() : '';
+			const fixed = system
+				? estimateMessageTokens({ content: system, role: MessageRole.SYSTEM } as DatabaseMessage)
+				: 0;
+			const minimum = st.cfg.autoCompact
+				? st.budget.preTurnMin
+				: st.budget.reserve + CONTEXT_RESERVE.MIN_REPLY_TOKENS;
+
+			return st.nCtx - st.used - fixed - pending < minimum ? 'blocked' : 'send';
+		}
 
 		if (st.cfg.autoCompact) {
 			return shouldCompactBeforeTurn({
@@ -984,7 +1019,11 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			: 'send';
 	}
 
-	async sendMessage(content: string, extras?: DatabaseMessageExtra[]): Promise<void> {
+	async sendMessage(
+		content: string,
+		extras?: DatabaseMessageExtra[],
+		files?: ChatUploadedFile[]
+	): Promise<undefined | (PendingInput & { unsent: true; convId?: string })> {
 		if (!content.trim() && (!extras || extras.length === 0)) return;
 
 		const activeConv = conversationsStore.activeConversation;
@@ -998,7 +1037,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		// If non-agentic streaming is active, queue as a pending message to send after completion
 		if (activeConv && this.isChatLoadingInternal(activeConv.id)) {
-			this.injectPendingMessage(activeConv.id, content, extras);
+			this.injectPendingMessage(activeConv.id, content, extras, files);
 
 			return;
 		}
@@ -1011,6 +1050,13 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		// cancelled, or the open conversation changed meanwhile, it is not sent anywhere else - it
 		// stays the input draft of its own conversation. (The chat screen runs this gate before it
 		// clears the input, so there a failed compaction just leaves the message in the box.)
+		if (!activeConv && this.sendGate(undefined, content, extras) !== 'send') {
+			toast.warning('The first message exceeds the available context.');
+			draftMessagesStore.saveDraftMessage(undefined, content, files ?? []);
+
+			return { unsent: true, content, extras, files };
+		}
+
 		if (activeConv) {
 			const gate = this.sendGate(activeConv.id, content, extras);
 
@@ -1018,19 +1064,20 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				toast.warning(
 					'The context reserve is reached and auto-compaction is off: use "Compact now" first.'
 				);
-				this.keepAsDraft(activeConv.id, content, extras);
+				this.keepAsDraft(activeConv.id, content, extras, files);
 
-				return;
+				return { unsent: true, convId: activeConv.id, content, extras, files };
 			}
 
 			if (gate === 'compact') {
 				const result = await this.compactConversation(activeConv.id, { auto: true });
 				const target = 'convId' in result ? result.convId : activeConv.id;
 
-				if (!('convId' in result) || conversationsStore.activeConversation?.id !== target) {
-					this.keepAsDraft(target, content, extras);
+				// The summary, retained tail and pending attachments may still exceed the budget.
+				if (!('convId' in result) || this.sendGate(target, content, extras, true) !== 'send') {
+					this.keepAsDraft(target, content, extras, files);
 
-					return;
+					return { unsent: true, convId: target, content, extras, files };
 				}
 			}
 		}
@@ -1977,12 +2024,12 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 */
 	private async deliverQueued(
 		convId: string,
-		pending: { content: string; extras?: DatabaseMessageExtra[] }
+		pending: PendingInput
 	): Promise<void> {
 		if (conversationsStore.activeConversation?.id === convId) {
-			await this.sendMessage(pending.content, pending.extras);
+			await this.sendMessage(pending.content, pending.extras, pending.files);
 		} else {
-			this.keepAsDraft(convId, pending.content, pending.extras);
+			this.keepAsDraft(convId, pending.content, pending.extras, pending.files);
 		}
 	}
 
@@ -2117,10 +2164,15 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	/** W1: keep an unsent message as the input draft of its own conversation. */
-	private keepAsDraft(convId: string, content: string, extras?: DatabaseMessageExtra[]): void {
-		draftMessagesStore.saveDraftMessage(convId, content, []);
+	private keepAsDraft(
+		convId: string,
+		content: string,
+		extras?: DatabaseMessageExtra[],
+		files?: ChatUploadedFile[]
+	): void {
+		draftMessagesStore.saveDraftMessage(convId, content, files ?? []);
 		toast.info(
-			extras && extras.length > 0
+			!files?.length && extras && extras.length > 0
 				? 'The message was not sent; its text is kept as the draft of its conversation (attachments must be added again).'
 				: 'The message was not sent; it is kept as the draft of its conversation.'
 		);
@@ -2684,7 +2736,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			return;
 		}
 
-		this.keepAsDraft(target, pending.content, pending.extras);
+		this.keepAsDraft(target, pending.content, pending.extras, pending.files);
 	}
 
 	/** Tool definitions an agentic request of the conversation sends: its frozen list, else the enabled tools. */

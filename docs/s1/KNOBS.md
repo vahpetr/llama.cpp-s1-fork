@@ -1499,3 +1499,13 @@ Shared or tiered pools and unsupported devices are outside this mode.
 The [host regression](../../tools/rad1-direct/test-kv-prealloc.sh) checks
 allocation, scheduler decisions and rollback using synthetic tokens.
 It cannot establish numerical equivalence or speed at the full window.
+
+## Web UI context checks
+
+`[TAG_WEBUI_BUDGET]` · 0640 · client policy
+
+The Web UI estimates the pending request against the known context window.
+After a summary it checks the new conversation again before sending.
+When a request still exceeds the estimate, shorten it and retry manually.
+An unknown window or a later server-side template change can invalidate
+the estimate. This check applies to the interactive chat send flow.
